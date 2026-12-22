@@ -1,0 +1,301 @@
+"""DRF endpoints for the winget extension, mounted at /api/winget/."""
+
+import json
+import logging
+import mimetypes
+from pathlib import Path
+
+from asset.asset_group.models import AssetGroup
+from asset.inventory_base.models import InventoryBase
+from django.core.files.base import ContentFile
+from django.db.models import Count
+from django.utils import timezone
+from filemanager.models import FileManager
+from rest_framework import viewsets
+from rest_framework.decorators import action
+from rest_framework.filters import OrderingFilter, SearchFilter
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from permission.permissions import DefaultModelPermissions
+
+from .ingestion import ingest_asset, prune_stale
+from .models import (
+    WingetInstalled,
+    WingetJob,
+    WingetMachineState,
+    WingetPackage,
+    WingetSettings,
+)
+from .serializers import (
+    DeploymentResultSerializer,
+    WingetInstalledSerializer,
+    WingetJobSerializer,
+    WingetMachineStateSerializer,
+    WingetPackageSerializer,
+    WingetSettingsSerializer,
+)
+from .services import (
+    build_deployment_package,
+    create_job,
+    refresh_job_status,
+    resolve_target_assets,
+)
+
+logger = logging.getLogger("extensions.winget")
+
+RUNNER_FILE = "Invoke-WingetAction.ps1"
+COLLECTOR_FILE = "Invoke-WingetInventory.ps1"
+
+
+def _package_dir():
+    return Path(__file__).resolve().parent
+
+
+def _store_script(file_name, linked_model="DeploymentAction"):
+    """Create a FileManager entry holding a script shipped with the extension."""
+    source = _package_dir() / "scripts" / file_name
+    content = source.read_bytes()
+    fm = FileManager.objects.create(
+        name=file_name,
+        filesize=len(content),
+        mimetype=mimetypes.guess_type(file_name)[0] or "application/octet-stream",
+        linked_model=linked_model,
+    )
+    fm.file.save(file_name, ContentFile(content), save=True)
+    return fm
+
+
+class WingetPackageViewSet(viewsets.ModelViewSet):
+    permission_classes = [DefaultModelPermissions]
+    serializer_class = WingetPackageSerializer
+    filter_backends = [SearchFilter, OrderingFilter]
+    search_fields = ["package_id", "name", "publisher"]
+    ordering_fields = ["package_id", "name", "updated_at"]
+    queryset = WingetPackage.objects.all()
+
+
+class WingetMachineStateViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_classes = [DefaultModelPermissions]
+    serializer_class = WingetMachineStateSerializer
+    filter_backends = [SearchFilter, OrderingFilter]
+    search_fields = ["asset__name"]
+    ordering_fields = ["last_scan", "pending_upgrade_count"]
+    queryset = WingetMachineState.objects.select_related("asset").all()
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        asset = self.request.query_params.get("asset")
+        if asset:
+            queryset = queryset.filter(asset_id=asset)
+        return queryset
+
+
+class WingetInstalledViewSet(viewsets.ReadOnlyModelViewSet):
+    permission_classes = [DefaultModelPermissions]
+    serializer_class = WingetInstalledSerializer
+    filter_backends = [SearchFilter, OrderingFilter]
+    search_fields = ["package_id", "name", "asset__name"]
+    ordering_fields = ["package_id", "name", "last_seen", "installed_version"]
+    queryset = (
+        WingetInstalled.objects.select_related("asset", "package").all()
+    )
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        params = self.request.query_params
+        asset = params.get("asset")
+        if asset:
+            queryset = queryset.filter(asset_id=asset)
+        upgradable = params.get("upgradable")
+        if upgradable is not None:
+            queryset = queryset.filter(is_upgradable=(upgradable == "true"))
+        return queryset
+
+
+class WingetJobViewSet(viewsets.ModelViewSet):
+    permission_classes = [DefaultModelPermissions]
+    serializer_class = WingetJobSerializer
+    filter_backends = [SearchFilter, OrderingFilter]
+    search_fields = ["package_id", "created_by__username"]
+    ordering_fields = ["created_at", "updated_at", "status"]
+    queryset = WingetJob.objects.select_related(
+        "deployment_package", "created_by"
+    ).all()
+
+    def create(self, request, *args, **kwargs):
+        """Create a job, snapshot its targets and build+assign the package."""
+        type_ = request.data.get("type")
+        if type_ not in ("upgrade_all", "install", "upgrade"):
+            return Response({"type": ["must be upgrade_all, install or upgrade"]}, 400)
+        target_type = request.data.get("target_type")
+        if target_type not in ("machine", "tag", "multi_tag"):
+            return Response(
+                {"target_type": ["must be machine, tag or multi_tag"]}, 400
+            )
+        target_ids = request.data.get("target_ids") or []
+        if not target_ids:
+            return Response({"target_ids": ["required"]}, 400)
+        package_id = request.data.get("package_id") or ""
+        if type_ in ("install", "upgrade") and not package_id:
+            return Response({"package_id": ["required for install/upgrade"]}, 400)
+
+        job = create_job(
+            type_,
+            package_id,
+            target_type,
+            target_ids,
+            user=request.user if request.user.is_authenticated else None,
+        )
+        if not job.asset_ids:
+            return Response(
+                {"target_ids": ["no machines resolve for this target"]}, 400
+            )
+        file_entry = _store_script(RUNNER_FILE)
+        build_deployment_package(job, file_entry, RUNNER_FILE)
+        return Response(WingetJobSerializer(job).data, 201)
+
+    @action(detail=True, methods=["post"])
+    def refresh(self, request, pk=None):
+        """Re-aggregate deployment results into the job status."""
+        job = self.get_object()
+        status = refresh_job_status(job)
+        return Response(WingetJobSerializer(job).data)
+
+    @action(detail=True, methods=["get"])
+    def results(self, request, pk=None):
+        """Deployment Results of the package generated for this job."""
+        job = self.get_object()
+        if not job.deployment_package_id:
+            return Response([])
+        results = job.deployment_package.result.select_related("asset").all()
+        return Response(DeploymentResultSerializer(results, many=True).data)
+
+    @action(detail=True, methods=["post"])
+    def retry(self, request, pk=None):
+        """Re-run a failed/partial job: new job, same snapshot of targets."""
+        old = self.get_object()
+        if old.status not in ("failed", "partial"):
+            return Response({"detail": "only failed or partial jobs can be retried"}, 400)
+        job = WingetJob.objects.create(
+            type=old.type,
+            package_id=old.package_id,
+            target_type="machine",
+            target_ids=old.asset_ids,
+            created_by=request.user if request.user.is_authenticated else None,
+            status="pending",
+        )
+        job.asset_ids = old.asset_ids
+        file_entry = _store_script(RUNNER_FILE)
+        build_deployment_package(job, file_entry, RUNNER_FILE)
+        return Response(WingetJobSerializer(job).data, 201)
+
+
+class WingetSettingsView(APIView):
+    # DefaultModelPermissions maps GET->view / PUT->change on winget.wingetsettings
+    permission_classes = [DefaultModelPermissions]
+    queryset = WingetSettings.objects.all()
+
+    def get(self, request):
+        return Response(WingetSettingsSerializer(WingetSettings.load()).data)
+
+    def put(self, request):
+        settings = WingetSettings.load()
+        serializer = WingetSettingsSerializer(settings, data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        # keep the automation Scheduler row in sync with the toggle
+        from .automation_task import sync_scheduler_row
+
+        sync_scheduler_row(settings)
+        return Response(serializer.data)
+
+
+class WingetDashboardView(APIView):
+    """Aggregated statistics for the dashboard pies and drill-down."""
+
+    permission_classes = [DefaultModelPermissions]
+    queryset = WingetMachineState.objects.all()
+
+    def get(self, request):
+        machines = WingetMachineState.objects.all()
+        missing = [m for m in machines if m.winget_available and m.pending_upgrade_count > 0]
+        up_to_date = [m for m in machines if m.winget_available and m.pending_upgrade_count == 0]
+        unavailable = [m for m in machines if not m.winget_available]
+
+        top = (
+            WingetInstalled.objects.filter(is_upgradable=True)
+            .values("package_id", "name")
+            .annotate(count=Count("asset"))
+            .order_by("-count")[:10]
+        )
+        return Response(
+            {
+                "machines": {
+                    "missing_updates": len(missing),
+                    "up_to_date": len(up_to_date),
+                    "unavailable": len(unavailable),
+                },
+                "top_packages": list(top),
+                "missing_detail": [
+                    {
+                        "asset": m.asset_id,
+                        "asset_name": m.asset.name,
+                        "pending_upgrade_count": m.pending_upgrade_count,
+                        "last_scan": m.last_scan,
+                    }
+                    for m in sorted(
+                        missing, key=lambda m: -m.pending_upgrade_count
+                    )
+                ],
+            }
+        )
+
+
+class WingetSearchView(APIView):
+    """Search the local winget source index (refreshed by management command)."""
+
+    permission_classes = [DefaultModelPermissions]
+    queryset = WingetPackage.objects.all()
+
+    def get(self, request):
+        query = (request.query_params.get("q") or "").strip().lower()
+        index_path = _package_dir() / "scripts" / "winget-index.json"
+        if not index_path.exists():
+            return Response({"results": [], "index_available": False})
+        try:
+            index = json.loads(index_path.read_text())
+        except ValueError:
+            return Response({"results": [], "index_available": False})
+        results = [
+            entry
+            for entry in index
+            if query in entry.get("PackageIdentifier", "").lower()
+            or query in entry.get("Name", "").lower()
+            or query in entry.get("Publisher", "").lower()
+        ][:50]
+        return Response({"results": results, "index_available": True})
+
+
+class WingetIngestView(APIView):
+    """Force ingestion of an asset's winget section (admin/debug helper)."""
+
+    permission_classes = [DefaultModelPermissions]
+    queryset = WingetJob.objects.all()
+
+    def post(self, request):
+        asset_id = request.data.get("asset")
+        asset = InventoryBase.objects.filter(id=asset_id).first()
+        if not asset:
+            return Response({"asset": ["not found"]}, 404)
+        state = ingest_asset(asset)
+        return Response(WingetMachineStateSerializer(state).data)
+
+
+class WingetPruneView(APIView):
+    permission_classes = [DefaultModelPermissions]
+    queryset = WingetJob.objects.all()
+
+    def post(self, request):
+        deleted = prune_stale()
+        return Response({"deleted": deleted})

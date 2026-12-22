@@ -1,0 +1,169 @@
+from django.conf import settings
+from django.db import models
+
+
+class WingetPackage(models.Model):
+    """Managed winget catalog entry (close-before-install flags, notes)."""
+
+    package_id = models.CharField(max_length=255, unique=True)
+    name = models.CharField(max_length=255, blank=True, default="")
+    publisher = models.CharField(max_length=255, blank=True, default="")
+    close_before_install = models.BooleanField(default=False)
+    process_list = models.CharField(max_length=1024, blank=True, default="")
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["package_id"]
+
+    def process_names(self):
+        return [
+            p.strip()
+            for p in (self.process_list or "").split(",")
+            if p.strip()
+        ]
+
+    def __str__(self):
+        return self.package_id
+
+
+class WingetMachineState(models.Model):
+    """Per-machine winget state (availability, versions, last payload)."""
+
+    asset = models.OneToOneField(
+        "inventory_base.InventoryBase",
+        on_delete=models.CASCADE,
+        related_name="winget_state",
+    )
+    winget_available = models.BooleanField(default=False)
+    winget_version = models.CharField(max_length=64, blank=True, default="")
+    last_scan = models.DateTimeField(null=True, blank=True)
+    pending_upgrade_count = models.IntegerField(default=0)
+    last_payload = models.JSONField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["-last_scan"]
+
+    def __str__(self):
+        return f"winget state of asset #{self.asset_id}"
+
+
+class WingetInstalled(models.Model):
+    """Per machine / package installed state with upgrade availability."""
+
+    asset = models.ForeignKey(
+        "inventory_base.InventoryBase",
+        on_delete=models.CASCADE,
+        related_name="winget_installed",
+    )
+    package = models.ForeignKey(
+        WingetPackage,
+        on_delete=models.CASCADE,
+        related_name="installations",
+    )
+    package_id = models.CharField(max_length=255)
+    name = models.CharField(max_length=255, blank=True, default="")
+    installed_version = models.CharField(max_length=128, blank=True, default="")
+    available_version = models.CharField(max_length=128, blank=True, default="")
+    scope = models.CharField(max_length=16, blank=True, default="")
+    is_upgradable = models.BooleanField(default=False)
+    user_scope_only = models.BooleanField(default=False)
+    last_seen = models.DateTimeField(auto_now=True)
+    first_seen = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["package_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["asset", "package_id"], name="unique_asset_winget_package"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.package_id}@{self.asset_id}"
+
+
+class WingetJob(models.Model):
+    """One GUI/automation-triggered deployment job."""
+
+    TYPE_CHOICES = (
+        ("upgrade_all", "Upgrade all pending packages"),
+        ("install", "Install a package"),
+        ("upgrade", "Upgrade one package"),
+    )
+    TARGET_CHOICES = (
+        ("machine", "Single machine"),
+        ("tag", "One asset group (tag)"),
+        ("multi_tag", "Union of several tags"),
+    )
+    STATUS_CHOICES = (
+        ("pending", "Pending"),
+        ("packaged", "Package created"),
+        ("assigned", "Assigned to targets"),
+        ("done", "Done"),
+        ("partial", "Partially successful"),
+        ("failed", "Failed"),
+    )
+
+    type = models.CharField(max_length=32, choices=TYPE_CHOICES)
+    package_id = models.CharField(max_length=255, blank=True, default="")
+    target_type = models.CharField(max_length=16, choices=TARGET_CHOICES)
+    target_ids = models.JSONField(default=list, blank=True)
+    asset_ids = models.JSONField(default=list, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="winget_jobs",
+    )
+    automated = models.BooleanField(default=False)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default="pending")
+    deployment_package = models.ForeignKey(
+        "deployment.package.Package",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="winget_jobs",
+    )
+    close_processes = models.JSONField(default=list, blank=True)
+    result_summary = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.type}:{self.package_id or '*'} -> {self.target_type}"
+
+
+class WingetSettings(models.Model):
+    """Singleton extension settings."""
+
+    auto_upgrade_enabled = models.BooleanField(default=False)
+    auto_upgrade_scope_type = models.CharField(
+        max_length=16, choices=WingetJob.TARGET_CHOICES, default="tag"
+    )
+    auto_upgrade_scope_ids = models.JSONField(default=list, blank=True)
+    auto_upgrade_hour = models.TimeField(default="02:00")
+    close_before_install_default = models.BooleanField(default=True)
+    close_grace_period = models.IntegerField(default=30)
+    log_retention_days = models.IntegerField(default=30)
+    winget_source = models.CharField(max_length=128, default="winget")
+    index_refresh_interval_hours = models.IntegerField(default=24)
+    last_index_refresh = models.DateTimeField(null=True, blank=True)
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def __str__(self):
+        return "Winget settings"

@@ -1,0 +1,93 @@
+# Winget extension for OCS Inventory 3.0
+
+Winget inventory, deployment, update management and automation for
+OCS Inventory **3.0** (Backend/Frontend Rework). Self-contained extension:
+Django `backend/` app + Vue `frontend/` module. **No core file is modified.**
+
+## Features
+
+- **Inventory** — winget-known installed packages and pending upgrades per
+  machine, collected through the v3 **Template system** (a PowerShell section
+  named `Winget` with JSON output — the Dart agent runs it at every inventory,
+  no agent fork needed).
+- **Deployment** — search the (locally refreshed) winget catalog or enter a
+  PackageId, then deploy to a machine, a tag (asset group), or a union of
+  multiple tags. Everything goes through the v3 **deployment engine**:
+  one generated package (STORE runner + COMMAND invoke) with one Result
+  (assignment) per target machine, machine set snapshotted at trigger time.
+- **Update management** — one-click "Upgrade all (winget)" per machine
+  (machine detail slot), per tag / multi-tag (Winget page target picker),
+  per-row upgrades for single packages.
+- **Automation** — scheduled automatic upgrades via the v3 **automation
+  scheduler** (`manage.py automation`), configured on the Settings tab.
+  This is the v3 replacement of the v2 scheduledTasks PHP plugin.
+- **Analytics** — Dashboard with apexcharts pies; clicking the
+  "updates missing" slice drills down to the affected machines with
+  per-machine pending-upgrade counts and an "Upgrade all" button.
+- **Process handling** — per-package `close_before_install` flag +
+  `process_list` (e.g. `PDF24`, `ms-teams`); jobs covering flagged packages
+  close those processes first (graceful close, grace period, then stop) and
+  the confirmation modal names the processes.
+
+## Requirements
+
+- OCS Inventory 3.0.0+ (Server Backend Rework + Server Frontend Rework)
+- Windows agents with the v3 Dart agent; winget (App Installer) optional —
+  machines without winget report as unavailable and inventory is unaffected.
+
+## Installation
+
+### Backend
+
+```bash
+cp -r backend/winget /path/to/ocsinventory-backend/extensions/
+python manage.py extensions install winget
+python manage.py extensions enable winget
+# restart the application server
+```
+
+Then provision the template section, collector bootstrap package and
+automation row:
+
+```bash
+python manage.py winget_setup                    # template section + scheduler row
+python manage.py winget_setup --assign-to-group 1 # optional: rollout the collector
+python manage.py winget_refresh_index             # optional: package search index
+```
+
+### Frontend
+
+```bash
+cp -r frontend/winget /path/to/ocsinventory-frontend/public/extensions/
+```
+
+Reload the console; a top-level "Winget" menu entry appears
+(permission-gated on `winget_view_wingetpackage`).
+
+## Permissions
+
+Standard Django model permissions of the extension's models are enforced
+(`DefaultModelPermissions`):
+
+- `winget.view_wingetpackage` — see the Winget page
+- `winget.view_wingetinstalled` / `winget.view_wingetmachinestate` — inventory data
+- `winget.add_wingetjob` — trigger installs/upgrades
+- `winget.change_wingetsettings` — settings tab
+
+## Compatibility statement (v2 scheduledTasks)
+
+The v2 [scheduledTasks](https://github.com/PluginsOCSInventory-NG/scheduledTasks)
+plugin is a PHP plugin for OCS 2.x and cannot run on v3. This extension's
+scheduled mode is the v3-native replacement; do not reuse the v2 plugin's
+agent scripts.
+
+## Known limitations
+
+- `DeploymentAction.command` is limited to 200 chars by the core model;
+  the runner script path/arguments are kept minimal for this reason.
+- The automation runner imports tasks from the core `automation.tasks`
+  package; this extension registers its task class at runtime in
+  `AppConfig.ready()` (see `docs/FINDINGS.md` (d)) — no core file is touched.
+- Server-side winget search uses a locally refreshed JSON index (winget can
+  only search on clients). `winget_refresh_index` downloads a community
+  export; a custom `--url` can be passed.

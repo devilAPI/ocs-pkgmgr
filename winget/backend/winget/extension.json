@@ -1,0 +1,7 @@
+{
+    "name": "Winget",
+    "version": "1.0.0",
+    "author": "OCS Winget Extension Team",
+    "description": "Winget inventory, deployment, update management and automation for OCS Inventory 3.0.",
+    "django_app": "winget"
+}

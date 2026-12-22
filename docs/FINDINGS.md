@@ -1,0 +1,70 @@
+# Phase 0 Findings — Winget Extension on OCS Inventory 3.0
+
+Written after reading the actual v3 sources (cloned shallow into `vendor/`):
+
+- `OCSInventory-NG/OCSInventory-Server-Backend-Rework` (Django/DRF backend)
+- `OCSInventory-NG/OCSInventory-Server-Frontend-Rework` (Vue 3 SPA)
+- `OCSInventory-NG/OCSInventory-Agent-Rework` (Dart agent)
+- `OCSInventory-NG/OCSInventory-rework-extensions` (reference: `sample-extension`, `active-directory`)
+
+This note answers questions (a)–(f) of the plan. **Where the plan and the code disagree, the code wins.** Deviations are marked **DEVIATION**.
+
+---
+
+## (a) Extension folder / manifest / migration / enrollment mechanics
+
+Confirmed, and fully documented in `sample-extension/README.md`:
+
+- Extension = self-contained folder with `backend/<django_app>/` and optional `frontend/<name>/`.
+- Backend app contains `extension.json` (`name`, `version`, `author`, `description`, `django_app`), optional `config.json` (static settings read from disk), `models.py`, `migrations/`, `urls.py`, `views.py`, `serializer.py`, `apps.py`, `management/commands/`.
+- Install: copy the folder into the server's `EXTENSIONS_DIR` (`extensions/`), then `python manage.py extensions install <folder>` — this writes a `.installed` marker, registers the row, applies migrations, and self-restarts. Enable with `extensions enable <folder>`; app server restart required for routes to be mounted. `extensions list` verifies.
+- **API URL mounting (DEVIATION from plan §2):** enabled extensions are mounted by `ocsinventory_backend/urls.py` at `path(f"{ext.django_app}/", include(f"extensions.{ext.django_app}.urls"))` — i.e. `/api/winget/...` (backend app name = route prefix), **not** `/api/extensions/winget/...`. The frontend `api.withBase` + `api.http` handles the base path.
+- Extension models attach to core data with plain `ForeignKey("inventory_base.InventoryBase", on_delete=CASCADE, related_name=...)` (sample: `SampleComment`). Extensions must never add fields to core models. Machine deletion cascades automatically via `on_delete=CASCADE` — no custom purge hook needed (DEVIATION from plan §3 "confirm what v3 exposes": the FK cascade covers it).
+- Automation-rule context: an extension `AppConfig.ready()` may wrap a trigger resolver (`automation.rule.context.RESOLVER_REGISTRY`), stacking on other extensions.
+- Frontend: files copied into `public/extensions/<name>/`; entry point `plugin.js` sets `window.OCS_EXTENSIONS["<name>"] = { async register(api) {...} }`. The loader fetches enabled extensions from `/api/extensions/enabled/` then loads each `plugin.js`.
+
+## (b) Dart agent custom data collection — **Template system is confirmed usable**
+
+- The agent fetches server-side Templates over the API (`lib/core/inventory.dart`, `getRemoteTemplate`) and executes their **Sections** locally via `Commands.processTarget` (`lib/core/inventory/commands.dart`, default timeout 120s).
+- `inventory.section.models.Section` supports `retrieval_method ∈ {FILE, BASH, PW, CMD, SNMP_WALK, SNMP_GET}` with `retrieval_output ∈ {PTXT, JSON, TBLE, REGX, GREP}`. A `PW` (PowerShell) section with `JSON` output can run our collector **without forking the agent**.
+- Per-asset results are stored by the server in `asset.InventorySection` → `asset.InventoryField.value` (per template Section/Field).
+- **Decision:** the extension's `install` management command creates/updates a Windows Template section `Winget` whose target is a PowerShell invocation, with one field carrying the collector's JSON payload. The collector ships as `Invoke-WingetInventory.ps1`, deployed to `%ProgramData%\OCSInventory\winget\` by a one-time deployment package created at extension install; the template command invokes that script. Fallback (if a deployment can't be pre-seeded): the section target embeds a minimal inline PowerShell that downloads/uses the script.
+
+## (c) Deployment API surface — programmatic creation confirmed
+
+- Models: `deployment.package.models.Package` (name, description, target_os WIN/LIN/MAC), `deployment.action.models.DeploymentAction` (package FK, name, priority, `action_type`, `command` (max 200 chars), `file` FK to `FileManager`, original_file_name), `deployment.result.models.Result` (package FK, `asset` FK or `group` FK, name, status 0=success/1=waiting notification/2=notified/3=error, comment, date_created).
+- **Assignment = Result rows.** `PackageSerializer.create` supports nested `actions_list` and `result` creation in **one POST** to `/api/deployment/packages/` — creating a package with a nested `result` list of `{asset: id}` (status defaults to "waiting notification") is exactly how packages get assigned. Results per package per asset are then updated by the agent flow.
+- Agent deployment flow (`lib/core/deployment.dart`): `checkDownload` → `getActions` → `executeActions` with `action_type` switch: **COMMAND** (execute command), **STORE** (store file), **LAUNCH** (launch a file). The agent posts back status per package/asset.
+- Our generated packages: Action 1 `STORE` the runner `Invoke-WingetAction.ps1` (or rely on the pre-seeded copy — we still store to be self-contained), then `COMMAND`/`LAUNCH` `powershell -ExecutionPolicy Bypass -File ...Invoke-WingetAction.ps1 -Mode ...`.
+- Result retrieval: `/api/deployment/results/?package=<id>` (ResultViewSet, `AssetScopeMixin`, `DefaultModelPermissions`).
+- **DEVIATION (documented):** `DeploymentAction.command` is `max_length=200` — long PowerShell invocations must stay under 200 chars; hence the file-based runner rather than inline script.
+
+## (d) Automation / scheduling
+
+- `automation.scheduler.models.Scheduler` (name, description, active, recurrence hourly/daily/weekly/monthly, hour, day_of_week/month, last_execution, is_protected) is executed by `python manage.py automation` (`mgmt/management/commands/automation.py`), which imports `automation.tasks.<Scheduler.name>` and calls `task_instance.execute()`.
+- **DEVIATION/limitation found:** the task module path is hard-coded to the core `automation.tasks.` package. An extension cannot add a file there without touching core. Solution without core patches: in our `AppConfig.ready()` we register our task module into `sys.modules` under the name `automation.tasks.wingetAutoUpgrade` (a runtime registration, no core file modified), and a management command (`winget_setup`) creates the `Scheduler` row named `wingetAutoUpgrade` (inactive by default; Settings toggle flips `active`). `manage.py automation` then picks it up like any core task. This is documented as the integration seam; if the platform later adds an extension task registry, migrate to it.
+- Rules engine actions are only `set` (field assignments) — not usable for creating deployment packages, so the scheduler path above is the right one.
+
+## (e) Frontend conventions
+
+- `pluginApi` (`src/extensions/pluginApi.js`) exposes: `addRoute`, `addMenuItem`, `addMenuChildItem(group, item)`, `registerSlot`, `mergeI18n`, `hasPermissions`, `http` (axios client), `getComponent(name)` (core: `Datatable`, `AppLayout`, `PageHeader`, `Alert`, `Loader`), `importModule`, `withBase`.
+- Extension components are runtime-compiled Vue options objects with in-file `template` strings using core CSS classes (`container-xl`, `page-body`, bootstrap-style classes) — see `ADConfig.js`.
+- **Charting (plan §5 said "verify, else vendor Chart.js"):** the core bundles **apexcharts + vue3-apexcharts** and registers it globally in `main.js` (`app.use(VueApexCharts)`), so `<apexchart>` is available in extension templates directly. No vendoring needed. Pie drill-down: `dataPointSelection` event → navigate to drill-down route.
+- Machine detail injection: `registerSlot("inventory.asset.detail.afterAccountInfo", ...)` (used by the AD extension) gives a widget slot on the asset detail page.
+- i18n: `mergeI18n(locale, json)` per locale; keys namespaced under `winget.*`.
+- Routes must set `meta: { layout: AppLayout, requireAuth: true }`; gate rendering with `hasPermissions`.
+
+## (f) Target platform
+
+- Backend/Frontend/Agent-Rework are active, v3-only (agent incompatible with 2.x). `requirements_psql.txt` confirms PostgreSQL is a first-class target. The plan's "v3-only" premise is **confirmed**; building proceeds against these sources.
+- Tags: `asset.asset_group.models.AssetGroup` (static or dynamic, M2M to `InventoryBase`) — these are the "tags" of the plan. Multi-tag targeting = union of `AssetGroup.assets` snapshotted into the job at trigger time.
+
+---
+
+## Decisions carried into implementation
+
+1. Inventory: Template section `Winget` (PW/JSON) → collector script → `InventoryField` JSON → ingestion in extension (signal on `InventorySection` post_save / periodic sweep) → `WingetInstalled` / `WingetMachineState`.
+2. Deployment: one POST to `/api/deployment/packages/` with nested `actions_list` (STORE runner + COMMAND invoke) and nested `result` (one per target asset, snapshotted). Job model tracks this.
+3. Automation: `sys.modules` task registration + `Scheduler` row `wingetAutoUpgrade`, toggled from Settings; visible in automation History.
+4. Frontend: single `Winget` menu entry with tabs (Dashboard, Installed, Search & deploy, Jobs, Settings) + asset-detail slot; apexcharts for pies.
+5. No core file modified anywhere.

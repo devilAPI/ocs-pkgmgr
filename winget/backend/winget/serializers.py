@@ -1,0 +1,141 @@
+from django.contrib.auth.models import User
+from rest_framework import serializers
+
+from asset.inventory_base.models import InventoryBase
+from deployment.result.models import Result
+
+from .models import (
+    WingetInstalled,
+    WingetJob,
+    WingetMachineState,
+    WingetPackage,
+    WingetSettings,
+)
+
+
+class WingetPackageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = WingetPackage
+        fields = [
+            "id",
+            "package_id",
+            "name",
+            "publisher",
+            "close_before_install",
+            "process_list",
+            "notes",
+            "created_at",
+            "updated_at",
+        ]
+
+
+class WingetMachineStateSerializer(serializers.ModelSerializer):
+    asset_name = serializers.CharField(source="asset.name", read_only=True)
+
+    class Meta:
+        model = WingetMachineState
+        fields = [
+            "id",
+            "asset",
+            "asset_name",
+            "winget_available",
+            "winget_version",
+            "last_scan",
+            "pending_upgrade_count",
+            "last_error",
+        ]
+
+
+class WingetInstalledSerializer(serializers.ModelSerializer):
+    asset_name = serializers.CharField(source="asset.name", read_only=True)
+    close_before_install = serializers.BooleanField(
+        source="package.close_before_install", read_only=True, default=False
+    )
+    process_list = serializers.CharField(
+        source="package.process_list", read_only=True, default=""
+    )
+
+    class Meta:
+        model = WingetInstalled
+        fields = [
+            "id",
+            "asset",
+            "asset_name",
+            "package",
+            "package_id",
+            "name",
+            "installed_version",
+            "available_version",
+            "scope",
+            "is_upgradable",
+            "user_scope_only",
+            "close_before_install",
+            "process_list",
+            "last_seen",
+        ]
+
+
+class WingetJobSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(
+        source="created_by.username", read_only=True, default=""
+    )
+    deployment_package_name = serializers.CharField(
+        source="deployment_package.name", read_only=True, default=""
+    )
+    targets = serializers.SerializerMethodField()
+
+    class Meta:
+        model = WingetJob
+        fields = [
+            "id",
+            "type",
+            "package_id",
+            "target_type",
+            "target_ids",
+            "asset_ids",
+            "targets",
+            "created_by",
+            "created_by_name",
+            "automated",
+            "status",
+            "deployment_package",
+            "deployment_package_name",
+            "close_processes",
+            "result_summary",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "status",
+            "deployment_package",
+            "result_summary",
+            "asset_ids",
+        ]
+
+    def get_targets(self, obj):
+        return len(obj.asset_ids or [])
+
+
+class WingetSettingsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = WingetSettings
+        fields = [
+            "auto_upgrade_enabled",
+            "auto_upgrade_scope_type",
+            "auto_upgrade_scope_ids",
+            "auto_upgrade_hour",
+            "close_before_install_default",
+            "close_grace_period",
+            "log_retention_days",
+            "winget_source",
+            "index_refresh_interval_hours",
+            "last_index_refresh",
+        ]
+
+
+class DeploymentResultSerializer(serializers.ModelSerializer):
+    asset_name = serializers.CharField(source="asset.name", read_only=True)
+
+    class Meta:
+        model = Result
+        fields = ["id", "asset", "asset_name", "status", "comment", "date_created"]
