@@ -62,7 +62,7 @@ export async function createComponent(api) {
 				this.loading = true
 				try {
 					if (this.targetType === "machine") {
-						const res = await this.$api.generic.get("/asset/inventorybase/", {
+						const res = await this.$api.generic.get("/asset/bases/", {
 							limit: 500,
 						})
 						this.assets = (res?.results ?? res ?? []).map((a) => ({
@@ -70,7 +70,7 @@ export async function createComponent(api) {
 							label: a.name,
 						}))
 					} else {
-						const res = await this.$api.generic.get("/group/assetgroups/", {
+						const res = await this.$api.generic.get("/asset/groups/", {
 							limit: 500,
 						})
 						this.groups = (res?.results ?? res ?? []).map((g) => ({
@@ -124,7 +124,7 @@ export async function createComponent(api) {
 							<button type="button" class="btn-close" @click="visible = false"></button>
 						</div>
 						<div class="modal-body">
-							<Alert v-if="errored" variant="danger">{{ errormsg }}</Alert>
+							<Alert v-if="errored" variant="warning">{{ errormsg }}</Alert>
 							<p v-if="packageId">
 								<strong>{{ $t('winget.package') }}:</strong> {{ packageId }}
 							</p>
@@ -169,10 +169,10 @@ export async function createComponent(api) {
 						<div class="modal-footer">
 							<Loader v-if="loading" />
 							<button class="btn btn-secondary" @click="visible = false">
-								{{ $t('generic.cancel') }}
+								{{ $t('winget.cancel') }}
 							</button>
 							<button class="btn btn-primary" :disabled="loading" @click="submit">
-								{{ $t('generic.confirm') }}
+								{{ $t('winget.confirm') }}
 							</button>
 						</div>
 					</div>

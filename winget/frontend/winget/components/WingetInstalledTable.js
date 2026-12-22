@@ -121,6 +121,8 @@ export async function createComponent(api) {
 					:rowheader="rowheader"
 					translationkey="winget."
 					:canrefresh="true"
+					:cansearch="false"
+					:hascustomactions="true"
 					:canexport="true"
 					:candelete="false"
 					title="winget/installed"

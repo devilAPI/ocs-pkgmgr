@@ -117,6 +117,8 @@ export async function createComponent(api) {
 					translationkey="winget."
 					:badgecells="['status']"
 					:canrefresh="true"
+					:cansearch="false"
+					:hascustomactions="true"
 					:canexport="true"
 					:candelete="false"
 					title="winget/jobs"

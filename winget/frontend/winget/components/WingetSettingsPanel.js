@@ -37,7 +37,7 @@ export async function createComponent(api) {
 				try {
 					this.settings = await this.$api.generic.get("/winget/settings/")
 					this.scopeIdsText = (this.settings.auto_upgrade_scope_ids || []).join(", ")
-					const res = await this.$api.generic.get("/group/assetgroups/", {
+					const res = await this.$api.generic.get("/asset/groups/", {
 						limit: 500,
 					})
 					this.groups = res?.results ?? res ?? []

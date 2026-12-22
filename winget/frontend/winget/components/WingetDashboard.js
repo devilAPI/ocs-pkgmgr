@@ -154,8 +154,10 @@ export async function createComponent(api) {
 								:rowheader="drilldownHeader"
 								translationkey="winget."
 								:canrefresh="false"
+								:cansearch="false"
 								:canexport="false"
 								:candelete="false"
+								:hascustomactions="true"
 								title="winget/dashboard_drilldown"
 							>
 								<template v-slot:cell(actions)="slotProps">
