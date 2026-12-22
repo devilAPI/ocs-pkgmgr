@@ -74,6 +74,25 @@ Standard Django model permissions of the extension's models are enforced
 - `winget.add_wingetjob` — trigger installs/upgrades
 - `winget.change_wingetsettings` — settings tab
 
+## Agent fleet rollout (GPO / Intune / Ansible)
+
+Roll the OCS v3 agent + winget collector out to Windows fleets with one
+command on the server:
+
+```bash
+python manage.py winget_rollout --url https://ocs.example.com --username agent-svc \
+    [--certificate C:\path\ca.pem] [--tag workstations] [--agent-version 3.1.0]
+```
+
+It produces a self-contained `winget-rollout/` bundle: the official agent
+MSI (3.1.0+ ships an MSI), the collector/runner scripts, a staging `.cmd`,
+a one-shot `install-agent.cmd` (silent `msiexec` with the `OCS_*`
+properties; the password is read from the `OCS_AGENT_PW` environment
+variable at deploy time, never stored in the bundle), an Ansible playbook
+and a `README-ROLLOUT.md` with GPO / Intune / Ansible instructions.
+Share the bundle and deploy it — every machine then reports winget
+inventory through the template section on its first scan.
+
 ## Compatibility statement (v2 scheduledTasks)
 
 The v2 [scheduledTasks](https://github.com/PluginsOCSInventory-NG/scheduledTasks)
