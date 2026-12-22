@@ -51,64 +51,67 @@ def groups(assets):
     return [g1, g2]
 
 
-PAYLOAD = {
-    "winget_available": True,
-    "winget_version": "1.7.0",
-    "error": "",
-    "installed": [
-        {"id": "7zip.7zip", "name": "7-Zip", "version": "24.08", "scope": "machine"},
-        {
-            "id": "PDF24.PDF24Creator",
-            "name": "PDF24 Creator",
-            "version": "11.15.1",
-            "scope": "user",
-        },
-    ],
-    "upgrades": [
-        {
-            "id": "PDF24.PDF24Creator",
-            "name": "PDF24 Creator",
-            "installed_version": "11.15.1",
-            "available_version": "11.20.0",
-        }
-    ],
-}
+# row list format produced by the collector / template section
+ROWS = [
+    {
+        "id": "7zip.7zip",
+        "name": "7-Zip",
+        "version": "24.08",
+        "available_version": "",
+        "is_upgradable": False,
+        "scope": "machine",
+        "winget_available": "True",
+        "winget_version": "1.7.0",
+        "error": "",
+    },
+    {
+        "id": "PDF24.PDF24Creator",
+        "name": "PDF24 Creator",
+        "version": "11.15.1",
+        "available_version": "11.20.0",
+        "is_upgradable": True,
+        "scope": "user",
+        "winget_available": "True",
+        "winget_version": "1.7.0",
+        "error": "",
+    },
+]
 
 
 class TestIngestion:
     def test_ingest_populates_state_and_rows(self, assets):
-        state = ingest_asset(assets[0], payload=PAYLOAD)
+        state = ingest_asset(assets[0], rows=ROWS)
         assert state.winget_available is True
         assert state.winget_version == "1.7.0"
         assert state.pending_upgrade_count == 1
         assert WingetInstalled.objects.filter(asset=assets[0]).count() == 2
-        pdf = WingetInstalled.objects.get(asset=assets[0], package_id="PDF24.PDF24Creator")
+        pdf = WingetInstalled.objects.get(asset=assets[0], package_identifier="PDF24.PDF24Creator")
         assert pdf.is_upgradable is True
         assert pdf.available_version == "11.20.0"
         assert pdf.user_scope_only is True
 
     def test_catalog_autodiscovery(self, assets):
-        ingest_asset(assets[0], payload=PAYLOAD)
+        ingest_asset(assets[0], rows=ROWS)
         assert WingetPackage.objects.filter(package_id="7zip.7zip").exists()
         assert WingetPackage.objects.filter(package_id="PDF24.PDF24Creator").exists()
 
     def test_prune_on_rescan(self, assets):
-        ingest_asset(assets[0], payload=PAYLOAD)
-        smaller = {
-            "winget_available": True,
-            "winget_version": "1.7.0",
-            "installed": [
-                {"id": "7zip.7zip", "name": "7-Zip", "version": "24.08", "scope": "machine"}
-            ],
-            "upgrades": [],
-        }
-        ingest_asset(assets[0], payload=smaller)
+        ingest_asset(assets[0], rows=ROWS)
+        smaller = [ROWS[0]]
+        ingest_asset(assets[0], rows=smaller)
         assert WingetInstalled.objects.filter(asset=assets[0]).count() == 1
 
     def test_unavailable_machine(self, assets):
         state = ingest_asset(
             assets[0],
-            payload={"winget_available": False, "error": "winget (App Installer) not available"},
+            rows=[
+                {
+                    "id": "",
+                    "winget_available": "False",
+                    "winget_version": "",
+                    "error": "winget (App Installer) not available",
+                }
+            ],
         )
         assert state.winget_available is False
         assert state.pending_upgrade_count == 0
@@ -168,7 +171,10 @@ class TestJobPackages:
         package = build_deployment_package(job, file_entry=None)
         assert package.target_os == "WIN"
         actions = DeploymentAction.objects.filter(package=package).order_by("priority")
-        assert [a.action_type for a in actions] == ["STORE", "COMMAND"]
+        assert [a.action_type for a in actions] == ["STORE", "EXEC"]
+        # STORE points at the runner destination dir, EXEC at the absolute path
+        assert actions[0].command.endswith("winget")
+        assert "Invoke-WingetAction.ps1" in actions[1].command
         results = Result.objects.filter(package=package)
         assert results.count() == 2
         assert all(r.status == 1 for r in results)

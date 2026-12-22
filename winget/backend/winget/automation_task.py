@@ -24,7 +24,7 @@ def run_auto_upgrade():
     from asset.asset_group.models import AssetGroup
 
     from .ingestion import ingest_all_stale
-    from .models import WingetMachineState, WingetSettings
+    from .models import WingetJob, WingetMachineState, WingetSettings
     from .services import build_deployment_package
     from .views import RUNNER_FILE, _store_script
 

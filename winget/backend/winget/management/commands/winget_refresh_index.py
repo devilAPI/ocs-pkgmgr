@@ -20,8 +20,7 @@ logger = logging.getLogger("extensions.winget")
 
 # The community-maintained winget-pkgs index export (JSON list of packages).
 DEFAULT_INDEX_URL = (
-    "https://raw.githubusercontent.com/zerwinget/winget-pkgs-index/master/"
-    "winget-pkgs-index.json"
+    "https://raw.githubusercontent.com/svrooij/winget-pkgs-index/main/index.json"
 )
 
 
@@ -60,11 +59,20 @@ class Command(BaseCommand):
             self.stdout.write(self.style.ERROR("unexpected index format"))
             return
 
+        # normalize to the schema used by the search endpoint
+        normalized = [
+            {
+                "PackageIdentifier": e.get("PackageIdentifier") or e.get("PackageId", ""),
+                "Name": e.get("Name", ""),
+                "Version": e.get("Version", ""),
+                "Publisher": e.get("Publisher", ""),
+            }
+            for e in entries
+            if e.get("PackageIdentifier") or e.get("PackageId")
+        ]
         out = Path(__file__).resolve().parents[2] / "scripts" / "winget-index.json"
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(
-            json.dumps(entries[:50000]), encoding="utf-8"
-        )
+        out.write_text(json.dumps(normalized[:50000]), encoding="utf-8")
         settings.last_index_refresh = timezone.now()
         settings.save(update_fields=["last_index_refresh"])
         self.stdout.write(

@@ -37,7 +37,7 @@ function Get-FunctionSource {
 }
 
 Write-Host "== extracting parser functions =="
-$parserSource = Get-FunctionSource -Path $collector -Names @('Convert-WingetList', 'Convert-WingetUpgrade')
+$parserSource = Get-FunctionSource -Path $collector -Names @('Find-TableHeader', 'Convert-WingetList', 'Convert-WingetUpgrade')
 Invoke-Expression ($parserSource -join "`n")
 
 Write-Host "== fixture: winget list with installed + msstore entries =="
@@ -76,6 +76,19 @@ Assert-That ($upgrades.Count -eq 2) 'upgrade fixture parses 2 upgrades'
 Assert-That ($upgrades[0].available_version -eq '130.0.2849.68') 'available version column'
 Assert-That ($upgrades[1].installed_version -eq '11.15.1') 'installed version column'
 Assert-That ($upgrades[1].id -eq 'PDF24.PDF24Creator') 'upgrade id column'
+
+
+Write-Host "== fixture: warning lines before the table (SYSTEM context) =="
+$warnList = @(
+    'Failed when searching source; results will not be included: OpenUEM'
+) + $listFixture
+$warnInstalled = Convert-WingetList -Lines $warnList
+Assert-That ($warnInstalled.Count -eq 3) 'list with warning prefix parses 3 packages'
+Assert-That ($warnInstalled[0].id -eq '7zip.7zip') 'warning-prefix id column intact'
+$warnUp = @('winget: A source could not be found...') + $upgradeFixture
+$warnUpgrades = Convert-WingetUpgrade -Lines $warnUp
+Assert-That ($warnUpgrades.Count -eq 2) 'upgrade with warning prefix parses 2 upgrades'
+Assert-That ($warnUpgrades[1].available_version -eq '11.20.0') 'warning-prefix upgrade columns intact'
 
 Write-Host "== fixture: empty upgrade output (already up to date) =="
 $emptyUpgrade = @('No available upgrade found.')

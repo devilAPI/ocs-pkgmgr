@@ -42,6 +42,47 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+
+function Find-WingetExe {
+    # winget (App Installer) is a per-user Store app: its execution alias is
+    # not on PATH in service/SYSTEM contexts, and C:\Program Files\WindowsApps
+    # cannot be enumerated even by SYSTEM. Resolve it robustly:
+    # 1. PATH (interactive sessions)
+    # 2. current user's LOCALAPPDATA alias
+    # 3. any user profile's WindowsApps alias (exact glob, no enumeration)
+    $exe = Get-Command winget.exe -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty Source
+    # per-user execution aliases (WindowsApps reparse points) cannot be
+    # executed by another account - e.g. the OCS agent service running as
+    # SYSTEM ("The file cannot be accessed by the system") - so prefer the
+    # real package binary under WindowsApps, which every account can run.
+    if (-not $exe) {
+        try {
+            $pkgDir = Get-ChildItem 'C:\Program Files\WindowsApps' `
+                -Filter 'Microsoft.DesktopAppInstaller*_x64__*' `
+                -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($pkgDir) {
+                $candidate = Join-Path $pkgDir.FullName 'winget.exe'
+                if (Test-Path $candidate) { $exe = $candidate }
+            }
+        } catch { }
+    }
+    if (-not $exe -and $env:LOCALAPPDATA) {
+        $candidate = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+        if (Test-Path $candidate) { $exe = $candidate }
+    }
+    if (-not $exe) {
+        try {
+            $found = Get-Item 'C:\Users\*\AppData\Local\Microsoft\WindowsApps\winget.exe' `
+                -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $exe = $found.FullName }
+        } catch { }
+    }
+    return $exe
+}
+
+$script:WingetExe = Find-WingetExe
+
 $LogDir = Join-Path $env:ProgramData 'OCSInventory\winget\logs'
 if (-not (Test-Path $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
@@ -93,15 +134,16 @@ function Stop-ListedProcesses {
 
 function Test-Winget {
     try {
-        $out = & winget --version 2>$null
-        return ($LASTEXITCODE -eq 0 -and $out)
+        if (-not $script:WingetExe) { return $false }
+        $out = & $script:WingetExe --version 2>$null
+        return ($LASTEXITCODE -eq 0 -and "$out")
     } catch { return $false }
 }
 
 function Invoke-WingetCommand {
     param([string[]]$WingetArgs)
-    Write-Log ("running: winget " + ($WingetArgs -join ' '))
-    $output = & winget @WingetArgs 2>&1
+    Write-Log ("running: " + $script:WingetExe + " " + ($WingetArgs -join ' '))
+    $output = & $script:WingetExe @WingetArgs 2>&1
     $code = $LASTEXITCODE
     foreach ($line in $output) { Write-Log "winget: $line" }
     return @{ Code = $code; Output = $output }
@@ -110,6 +152,8 @@ function Invoke-WingetCommand {
 # --- main ----------------------------------------------------------------------
 $commonArgs = @(
     '--silent',
+    '--source',
+    'winget',
     '--accept-package-agreements',
     '--accept-source-agreements',
     '--disable-interactivity'
@@ -130,7 +174,7 @@ if ($CloseProcesses) {
 
 # Idempotency pre-check: is the target state already present?
 if ($Mode -eq 'Install' -and $PackageId) {
-    $installed = & winget list --id $PackageId --exact --disable-interactivity 2>$null
+    $installed = & $script:WingetExe list --id $PackageId --exact --source winget --disable-interactivity 2>$null
     if ($LASTEXITCODE -eq 0 -and @($installed).Count -gt 2) {
         Write-Log "package '$PackageId' already installed - nothing to do"
         Write-Output "ALREADY-INSTALLED: $PackageId"
@@ -141,9 +185,18 @@ if ($Mode -eq 'Install' -and $PackageId) {
 switch ($Mode) {
     'Install' {
         $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact', '--scope', 'machine') + $commonArgs)
+        # per-user-only packages do not support --scope machine: retry as-is
+        if ($result.Code -ne 0 -and $result.Code -ne 3010) {
+            Write-Log "machine scope failed (exit $($result.Code)), retrying without --scope" 'Warning'
+            $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact') + $commonArgs)
+        }
     }
     'Upgrade' {
         $result = Invoke-WingetCommand -WingetArgs (@('upgrade', '--id', $PackageId, '--exact', '--scope', 'machine') + $commonArgs)
+        if ($result.Code -ne 0 -and $result.Code -ne 3010) {
+            Write-Log "machine scope failed (exit $($result.Code)), retrying without --scope" 'Warning'
+            $result = Invoke-WingetCommand -WingetArgs (@('upgrade', '--id', $PackageId, '--exact') + $commonArgs)
+        }
     }
     'UpgradeAll' {
         $result = Invoke-WingetCommand -WingetArgs (@('upgrade', '--all', '--include-unknown') + $commonArgs)
@@ -152,6 +205,12 @@ switch ($Mode) {
 
 $code = $result.Code
 $comment = Get-LogTail
+# winget upgrade --all exits 0xffff when there is nothing to upgrade
+if ($Mode -eq 'UpgradeAll' -and ($code -eq 65535 -or $code -eq -1)) {
+    Write-Log 'no applicable upgrade found - already up to date'
+    Write-Output "SUCCESS: no applicable upgrade (already up to date)"
+    exit 0
+}
 if ($code -eq 0) {
     Write-Log "success"
     Write-Output "SUCCESS: $comment"

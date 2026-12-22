@@ -13,6 +13,40 @@ from .models import (
 )
 
 
+class WingetInstalledSerializer(serializers.ModelSerializer):
+    asset_name = serializers.CharField(source="asset.name", read_only=True)
+    # the model field is package_identifier (the 'package' FK owns package_id);
+    # keep the API field name stable for the frontend
+    package_id = serializers.CharField(source="package_identifier")
+    close_before_install = serializers.SerializerMethodField()
+    process_list = serializers.SerializerMethodField()
+
+    class Meta:
+        model = WingetInstalled
+        fields = [
+            "id",
+            "asset",
+            "asset_name",
+            "package",
+            "package_id",
+            "name",
+            "installed_version",
+            "available_version",
+            "scope",
+            "is_upgradable",
+            "user_scope_only",
+            "close_before_install",
+            "process_list",
+            "last_seen",
+        ]
+
+    def get_close_before_install(self, obj):
+        return bool(obj.package and obj.package.close_before_install)
+
+    def get_process_list(self, obj):
+        return obj.package.process_list if obj.package else ""
+
+
 class WingetPackageSerializer(serializers.ModelSerializer):
     class Meta:
         model = WingetPackage
@@ -43,35 +77,6 @@ class WingetMachineStateSerializer(serializers.ModelSerializer):
             "last_scan",
             "pending_upgrade_count",
             "last_error",
-        ]
-
-
-class WingetInstalledSerializer(serializers.ModelSerializer):
-    asset_name = serializers.CharField(source="asset.name", read_only=True)
-    close_before_install = serializers.BooleanField(
-        source="package.close_before_install", read_only=True, default=False
-    )
-    process_list = serializers.CharField(
-        source="package.process_list", read_only=True, default=""
-    )
-
-    class Meta:
-        model = WingetInstalled
-        fields = [
-            "id",
-            "asset",
-            "asset_name",
-            "package",
-            "package_id",
-            "name",
-            "installed_version",
-            "available_version",
-            "scope",
-            "is_upgradable",
-            "user_scope_only",
-            "close_before_install",
-            "process_list",
-            "last_seen",
         ]
 
 

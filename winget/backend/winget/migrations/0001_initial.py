@@ -75,7 +75,7 @@ class Migration(migrations.Migration):
                         auto_created=True, primary_key=True, serialize=False
                     ),
                 ),
-                ("package_id", models.CharField(max_length=255)),
+                ("package_identifier", models.CharField(max_length=255)),
                 ("name", models.CharField(blank=True, default="", max_length=255)),
                 (
                     "installed_version",
@@ -107,7 +107,7 @@ class Migration(migrations.Migration):
                     ),
                 ),
             ],
-            options={"ordering": ["package_id"]},
+            options={"ordering": ["package_identifier"]},
         ),
         migrations.CreateModel(
             name="WingetJob",
@@ -224,7 +224,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name="wingetinstalled",
             constraint=models.UniqueConstraint(
-                fields=("asset", "package_id"), name="unique_asset_winget_package"
+                fields=("asset", "package_identifier"), name="unique_asset_winget_package"
             ),
         ),
     ]

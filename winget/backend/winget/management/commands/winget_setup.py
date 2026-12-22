@@ -63,9 +63,11 @@ class Command(BaseCommand):
             )
             self.stdout.write(f"created template {template.name} ({template.id})")
 
+        # the agent executes the target without shell expansion: use a
+        # fixed absolute path (no env vars, no quoting, no & operator)
         command = (
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command "
-            f"& '{COLLECTOR_LOCAL_PATH}'"
+            "powershell -NoProfile -ExecutionPolicy Bypass -File "
+            f"{COLLECTOR_LOCAL_PATH}"
         )
         section, created = Section.objects.update_or_create(
             name=SECTION_NAME,
@@ -80,19 +82,39 @@ class Command(BaseCommand):
         verb = "created" if created else "updated"
         self.stdout.write(f"{verb} template section '{SECTION_NAME}'")
 
-        field, created = Field.objects.update_or_create(
-            section=section,
-            name="payload",
-            defaults={
-                "retrieval_value": "$",
-                "retrieval_method": None,
-                "retrieval_output": None,
-                "order": 1,
-            },
-        )
-        self.stdout.write(
-            f"{'created' if created else 'updated'} section field 'payload'"
-        )
+        # one field per JSON key of the collector's row objects; the agent
+        # iterates the JSON array rows and extracts each key per row, and the
+        # server stores one InventorySection per row with these fields.
+        field_specs = [
+            ("PACKAGE_ID", "id", 1),
+            ("NAME", "name", 2),
+            ("VERSION", "version", 3),
+            ("AVAILABLE_VERSION", "available_version", 4),
+            ("IS_UPGRADABLE", "is_upgradable", 5),
+            ("SCOPE", "scope", 6),
+            ("WINGET_AVAILABLE", "winget_available", 7),
+            ("WINGET_VERSION", "winget_version", 8),
+            ("ERROR", "error", 9),
+        ]
+        for name, retrieval_value, order in field_specs:
+            _, created = Field.objects.update_or_create(
+                section=section,
+                name=name,
+                defaults={
+                    "retrieval_value": retrieval_value,
+                    "retrieval_method": None,
+                    "retrieval_output": None,
+                    "order": order,
+                },
+            )
+            self.stdout.write(
+                f"{'created' if created else 'updated'} section field '{name}'"
+            )
+        # drop any stale fields from earlier setup versions
+        valid_names = {name for name, _, _ in field_specs}
+        for stale in Field.objects.filter(section=section).exclude(name__in=valid_names):
+            stale.delete()
+            self.stdout.write(f"removed stale section field '{stale.name}'")
 
     def _ensure_scheduler_row(self):
         from extensions.winget.automation_task import sync_scheduler_row

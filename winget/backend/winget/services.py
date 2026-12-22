@@ -3,9 +3,20 @@
 Creates packages through the v3 deployment engine models (the same tables the
 `/api/deployment/packages/` endpoint writes; nested create via the serializer
 would be equivalent — see docs/FINDINGS.md (c)).
+
+Package layout (verified live against the v3 agent):
+- Action 1 (STORE): the agent downloads the attached file into the directory
+  named by the action's `command` field (the directory must exist — the
+  collector bootstrap/template create it). We store the runner into
+  C:\\ProgramData\\OCSInventory\\winget\\ so generated packages refresh the
+  staged copy.
+- Action 2 (EXEC): runs the runner from its absolute path. The agent's EXEC
+  working directory is the agent install dir, so absolute paths are required.
+- one Result row per target asset (assignment, "waiting notification").
 """
 
 import logging
+from pathlib import PureWindowsPath
 
 from asset.asset_group.models import AssetGroup
 from asset.inventory_base.models import InventoryBase
@@ -19,8 +30,10 @@ from .models import WingetJob, WingetPackage
 
 logger = logging.getLogger("extensions.winget")
 
-WINGET_EXIT_CODE_OK = 0
-WINGET_EXIT_CODE_REBOOT = 0x80070003  # returned via mapped comment, see runner
+RUNNER_LOCAL_PATH = (
+    r"C:\ProgramData\OCSInventory\winget\Invoke-WingetAction.ps1"
+)
+RUNNER_DEST_DIR = str(PureWindowsPath(RUNNER_LOCAL_PATH).parent)
 
 
 def resolve_target_assets(job):
@@ -70,12 +83,19 @@ def _close_processes_for(job):
     return names
 
 
-def runner_command(job, runner_file_name="Invoke-WingetAction.ps1"):
-    """Build the command line for the runner (max 200 chars in core model)."""
-    parts = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
-    parts.append(runner_file_name)
-    parts.append("-Mode")
-    parts.append({"install": "Install", "upgrade": "Upgrade", "upgrade_all": "UpgradeAll"}[job.type])
+def runner_command(job):
+    """Build the EXEC command line for the runner (max 200 chars in core)."""
+    parts = [
+        "powershell",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        RUNNER_LOCAL_PATH,
+        "-Mode",
+        {"install": "Install", "upgrade": "Upgrade", "upgrade_all": "UpgradeAll"}[
+            job.type
+        ],
+    ]
     if job.type in ("install", "upgrade"):
         parts.append("-PackageId")
         parts.append(job.package_id)
@@ -84,9 +104,6 @@ def runner_command(job, runner_file_name="Invoke-WingetAction.ps1"):
         parts.append("-CloseProcesses")
         parts.append(",".join(close))
     command = " ".join(parts)
-    if len(command) > 200:
-        # fall back without -NoProfile to save characters
-        command = command.replace("-NoProfile ", "")
     if len(command) > 200:
         raise ValueError("runner command exceeds the 200-char core limit")
     return command
@@ -117,7 +134,7 @@ def build_deployment_package(job, file_entry, runner_file_name="Invoke-WingetAct
         name="Store winget runner",
         priority=1,
         action_type="STORE",
-        command="",
+        command=RUNNER_DEST_DIR,
         file=file_entry,
         original_file_name=runner_file_name,
     )
@@ -125,8 +142,8 @@ def build_deployment_package(job, file_entry, runner_file_name="Invoke-WingetAct
         package=package,
         name="Run winget action",
         priority=2,
-        action_type="COMMAND",
-        command=runner_command(job, runner_file_name),
+        action_type="EXEC",
+        command=runner_command(job),
         file=None,
         original_file_name=None,
     )

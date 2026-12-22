@@ -95,8 +95,8 @@ class WingetInstalledViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [DefaultModelPermissions]
     serializer_class = WingetInstalledSerializer
     filter_backends = [SearchFilter, OrderingFilter]
-    search_fields = ["package_id", "name", "asset__name"]
-    ordering_fields = ["package_id", "name", "last_seen", "installed_version"]
+    search_fields = ["package_identifier", "name", "asset__name"]
+    ordering_fields = ["package_identifier", "name", "last_seen", "installed_version"]
     queryset = (
         WingetInstalled.objects.select_related("asset", "package").all()
     )
@@ -225,7 +225,7 @@ class WingetDashboardView(APIView):
 
         top = (
             WingetInstalled.objects.filter(is_upgradable=True)
-            .values("package_id", "name")
+            .values("package_identifier", "name")
             .annotate(count=Count("asset"))
             .order_by("-count")[:10]
         )

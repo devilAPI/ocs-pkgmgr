@@ -63,7 +63,9 @@ class WingetInstalled(models.Model):
         on_delete=models.CASCADE,
         related_name="installations",
     )
-    package_id = models.CharField(max_length=255)
+    # winget PackageIdentifier (string); named package_identifier because the
+    # 'package' FK already owns the implicit package_id attribute
+    package_identifier = models.CharField(max_length=255)
     name = models.CharField(max_length=255, blank=True, default="")
     installed_version = models.CharField(max_length=128, blank=True, default="")
     available_version = models.CharField(max_length=128, blank=True, default="")
@@ -74,15 +76,15 @@ class WingetInstalled(models.Model):
     first_seen = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ["package_id"]
+        ordering = ["package_identifier"]
         constraints = [
             models.UniqueConstraint(
-                fields=["asset", "package_id"], name="unique_asset_winget_package"
+                fields=["asset", "package_identifier"], name="unique_asset_winget_package"
             )
         ]
 
     def __str__(self):
-        return f"{self.package_id}@{self.asset_id}"
+        return f"{self.package_identifier}@{self.asset_id}"
 
 
 class WingetJob(models.Model):
@@ -122,7 +124,7 @@ class WingetJob(models.Model):
     automated = models.BooleanField(default=False)
     status = models.CharField(max_length=16, choices=STATUS_CHOICES, default="pending")
     deployment_package = models.ForeignKey(
-        "deployment.package.Package",
+        "package.Package",
         on_delete=models.SET_NULL,
         null=True,
         blank=True,

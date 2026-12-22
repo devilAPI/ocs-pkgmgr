@@ -1,12 +1,15 @@
 """Ingestion of the agent's Winget template section into winget tables.
 
 The Dart agent runs the Template section "Winget" (a PowerShell command with
-JSON output — see docs/FINDINGS.md (b)) and the server stores the payload in
-asset.InventorySection / asset.InventoryField for that section. This module
-parses the JSON payload into WingetMachineState + WingetInstalled rows.
+JSON output) and PUTs the rows as `template_inventory` data; the server
+creates one asset.InventorySection row per package with one InventoryField
+per template field (PACKAGE_ID, NAME, VERSION, AVAILABLE_VERSION,
+IS_UPGRADABLE, SCOPE, WINGET_AVAILABLE, WINGET_VERSION, ERROR). Machine-level
+state is repeated on every row by the collector (see
+Invoke-WingetInventory.ps1). This module turns those rows into
+WingetMachineState + WingetInstalled entries.
 """
 
-import json
 import logging
 
 from asset.inventory_base.models import InventoryBase
@@ -22,107 +25,115 @@ SECTION_NAME = "Winget"
 # days after which an installation row not refreshed by a scan is pruned
 STALE_DAYS = 35
 
+# template field name -> payload key
+FIELD_KEYS = {
+    "PACKAGE_ID": "id",
+    "NAME": "name",
+    "VERSION": "version",
+    "AVAILABLE_VERSION": "available_version",
+    "IS_UPGRADABLE": "is_upgradable",
+    "SCOPE": "scope",
+    "WINGET_AVAILABLE": "winget_available",
+    "WINGET_VERSION": "winget_version",
+    "ERROR": "error",
+}
 
-def get_winget_payload(asset):
-    """Return the parsed winget payload for an asset, or None."""
+
+def _as_bool(value):
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
+def get_winget_rows(asset):
+    """Return the stored winget rows for an asset as a list of dicts."""
+    rows = []
     sections = InventorySection.objects.filter(
         base=asset, template_section__name=SECTION_NAME
-    ).select_related("template_section")
+    ).prefetch_related("fields__template_field")
     for section in sections:
+        row = {}
         for field in section.fields.all():
-            value = (field.value or "").strip()
-            if not value:
-                continue
-            try:
-                data = json.loads(value)
-            except (ValueError, TypeError):
-                logger.warning("winget: non-JSON payload on asset %s", asset.id)
-                continue
-            if isinstance(data, dict):
-                return data
-    return None
+            key = field.template_field.name if field.template_field else None
+            if key in FIELD_KEYS:
+                row[FIELD_KEYS[key]] = field.value or ""
+        if row:
+            rows.append(row)
+    return rows
 
 
-def upsert_catalog_entries(installed_entries):
-    """Make sure every seen package has a catalog row (auto-discovered)."""
-    for entry in installed_entries:
-        pid = entry.get("id") or entry.get("package_id")
-        if not pid:
-            continue
-        WingetPackage.objects.get_or_create(
-            package_id=pid,
-            defaults={
-                "name": entry.get("name", "")[:255],
-                "publisher": entry.get("publisher", "")[:255],
-            },
-        )
+def upsert_catalog_entry(entry):
+    """Return the (auto-created) catalog row for one installed/upgrade entry."""
+    pid = entry.get("id") or entry.get("package_id")
+    if not pid:
+        return None
+    pkg, _ = WingetPackage.objects.get_or_create(
+        package_id=pid,
+        defaults={
+            "name": (entry.get("name") or "")[:255],
+            "publisher": (entry.get("publisher") or "")[:255],
+        },
+    )
+    return pkg
 
 
-def ingest_asset(asset, payload=None):
-    """Update WingetMachineState and WingetInstalled for one asset."""
-    if payload is None:
-        payload = get_winget_payload(asset)
+def ingest_asset(asset, rows=None):
+    """Update WingetMachineState and WingetInstalled for one asset.
+
+    `rows` is the list of row dicts from the template section (see module
+    docstring); when None it is read from the stored InventorySection rows.
+    """
+    if rows is None:
+        rows = get_winget_rows(asset)
 
     state, _ = WingetMachineState.objects.get_or_create(asset=asset)
 
-    if payload is None:
+    if not rows:
         state.winget_available = False
         state.last_error = "no winget section data reported"
         state.save()
         return state
 
-    available = bool(payload.get("winget_available", True))
+    # machine-level state is repeated on every row by the collector
+    first = rows[0]
+    available = _as_bool(first.get("winget_available", False))
+    winget_version = str(first.get("winget_version", ""))[:64]
+    error = str(first.get("error", ""))[:2000]
+
     state.winget_available = available
-    state.winget_version = str(payload.get("winget_version", ""))[:64]
-    state.last_error = str(payload.get("error", ""))[:2000]
-    state.last_payload = payload
+    state.winget_version = winget_version
+    state.last_error = error
+    state.last_payload = {"rows": rows}
     state.last_scan = timezone.now()
 
-    installed_entries = payload.get("installed") or []
-    updatable = payload.get("upgrades") or []
-    updatable_by_id = {u.get("id") or u.get("package_id"): u for u in updatable}
-
-    if available:
-        upsert_catalog_entries(installed_entries + updatable)
-
     seen_ids = set()
-    for entry in installed_entries:
-        pid = entry.get("id") or entry.get("package_id")
+    package_rows = [r for r in rows if r.get("id")]
+    if available:
+        for row in package_rows:
+            upsert_catalog_entry(row)
+
+    for row in package_rows:
+        pid = row.get("id")
         if not pid:
             continue
         seen_ids.add(pid)
-        upgrade = updatable_by_id.get(pid, {})
-        scope = entry.get("scope", "") or ""
+        scope = str(row.get("scope", ""))[:16]
         WingetInstalled.objects.update_or_create(
             asset=asset,
-            package_id=pid,
+            package_identifier=pid,
             defaults={
-                "name": (entry.get("name") or "")[:255],
-                "installed_version": (entry.get("version") or "")[:128],
-                "available_version": (upgrade.get("available_version") or "")[:128],
-                "scope": scope[:16],
-                "is_upgradable": bool(upgrade),
+                "package": upsert_catalog_entry(row),
+                "name": (row.get("name") or "")[:255],
+                "installed_version": (row.get("version") or "")[:128],
+                "available_version": (row.get("available_version") or "")[:128],
+                "is_upgradable": _as_bool(row.get("is_upgradable", False)),
+                "scope": scope,
                 "user_scope_only": scope == "user",
-            },
-        )
-    # upgrades seen for packages not in installed list (e.g. per-user only)
-    for pid, upgrade in updatable_by_id.items():
-        if pid in seen_ids:
-            continue
-        seen_ids.add(pid)
-        WingetInstalled.objects.update_or_create(
-            asset=asset,
-            package_id=pid,
-            defaults={
-                "name": (upgrade.get("name") or pid)[:255],
-                "installed_version": (upgrade.get("installed_version") or "")[:128],
-                "available_version": (upgrade.get("available_version") or "")[:128],
-                "is_upgradable": True,
             },
         )
 
     # prune rows not present in this scan
-    WingetInstalled.objects.filter(asset=asset).exclude(package_id__in=seen_ids).delete()
+    WingetInstalled.objects.filter(asset=asset).exclude(
+        package_identifier__in=seen_ids
+    ).delete()
 
     state.pending_upgrade_count = (
         WingetInstalled.objects.filter(asset=asset, is_upgradable=True).count()
@@ -142,7 +153,7 @@ def ingest_all_stale():
         "base_id", flat=True
     )
     count = 0
-    for asset in InventoryBase.objects.filter(id__in=asset_ids):
+    for asset in InventoryBase.objects.filter(id__in=asset_ids).distinct():
         try:
             ingest_asset(asset)
             count += 1
