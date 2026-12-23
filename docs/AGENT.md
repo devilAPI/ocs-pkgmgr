@@ -12,39 +12,86 @@ OS templates (it never creates templates of its own):
 
 | Section | Templates | Command |
 |---|---|---|
-| `PkgMgr WIN` | Windows (WIN) | `powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\OCSInventory\pkgmgr\winget-collector.ps1` |
+| `PkgMgr WIN` | Windows (WIN) | `powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\OCSInventory\pkgmgr\pkgmgr-collector.ps1` |
 | `PkgMgr LIN` | Debian (DEB), RHEL (RHEL) | `/bin/bash /usr/local/lib/ocs-pkgmgr/collector.sh` |
 | `PkgMgr MAC` | macOS (MAC) | `/bin/bash /usr/local/lib/ocs-pkgmgr/brew-collector.sh` |
+
+The WIN section invokes `pkgmgr-collector.ps1`, a wrapper that combines
+`winget-collector.ps1` and `brew-collector.ps1` (Homebrew on WSL2): it runs
+both as separate bounded processes and emits one combined JSON array — a
+failed provider never suppresses the other provider's rows.
 
 Each collector emits one JSON row per installed/upgradeable package plus
 machine-level state, mapped to template fields `PACKAGE_ID`, `NAME`,
 `VERSION`, `AVAILABLE_VERSION`, `IS_UPGRADABLE`, `SOURCE`, `MANAGER`,
-`SCOPE`, `PM_AVAILABLE`, `PM_VERSION`, `ERROR`. The server ingests the rows
-into `PkgMachineState` / `PkgInstalled` (`backend/pkgmgr/ingestion.py`);
-agent-reported ids are validated at ingestion (plain tokens only).
+`SCOPE`, `PM_AVAILABLE`, `PM_VERSION`, `ERROR`, `MANAGER_AVAILABLE`,
+`MANAGER_VERSION`, `MANAGER_ERROR`. The final three fields are optional
+during rolling upgrades; the server prefers them over the legacy `pm_*`
+fields. The server ingests the rows into `PkgMachineState` / `PkgInstalled`
+(`backend/pkgmgr/ingestion.py`); agent-reported ids are validated at
+ingestion (bounded ordinary tokens or exactly one safe `@scope/package`
+form).
 
 Behavior guarantees:
 
 - No package manager on the machine → `pm_available: false` row, exit 0 —
   **inventory is never broken**.
-- Scans are cached locally for one day; `-NoCache` forces a rescan.
+- Scans are cached locally for one day; `-NoCache` forces a rescan. Winget
+  uses `last-scan.json` and Brew uses `brew-last-scan.json`, so one
+  provider cannot consume the other provider's cache.
+- Windows WSL capture uses bounded UTF-8/UTF-16LE/UTF-16BE decoding,
+  including BOM-less output. Ambiguous winget scope metadata becomes
+  `scope=unknown` with a warning; it does not mark winget unavailable or
+  discard valid package rows.
 - On Linux the collector probes apt, pacman, flatpak, snap, dnf, pkg and
-  brew and reports one row per manager that is present; on Windows it
-  reports winget; on macOS / Linuxbrew, brew formulae + casks.
+  brew and reports one row per manager that is present; on Windows the
+  combined wrapper reports winget rows plus brew-on-WSL2 rows; on macOS /
+  Linuxbrew, brew formulae + casks.
+- WSL distros are per-user: the Windows agent must execute the collector
+  and the brew runner in the Windows user's context — SYSTEM may not
+  access the user's default distro. Real WSL/brew, macOS and FreeBSD
+  machines remain untested (fixture coverage only).
 
 ## Provisioning the collectors
 
 The template sections invoke the collectors from fixed local paths. Roll
-them out with the one-time bootstrap packages:
+them out with the bootstrap packages:
 
 ```bash
 python manage.py pkgmgr_setup --assign-to-group <asset_group_id>
 ```
 
-This creates one deployment package per OS (STORE collector + register
-scripts) assigned to the chosen asset group. Alternatively ship the scripts
-through any software-distribution channel to the paths in
+This creates one deployment package per OS assigned to the chosen asset
+group. The WIN bootstrap stages **both collectors** (`winget-collector.ps1`,
+`brew-collector.ps1`), **both runners** (`winget-runner.ps1`,
+`brew-runner.ps1`) **and the wrapper** (`pkgmgr-collector.ps1`) into
+`C:\ProgramData\OCSInventory\pkgmgr\`; LIN stages `collector.sh` +
+`runner.sh`, MAC stages `brew-collector.sh` + `brew-runner.sh` into
+`/usr/local/lib/ocs-pkgmgr/`. Alternatively ship the scripts through any
+software-distribution channel to the paths in
 `backend/pkgmgr/config.json`.
+
+The Windows bootstrap validates the full staging tree before making
+changes and repairs ACLs on every directory and file with explicit .NET
+ACLs. Full control is limited to SYSTEM, Administrators and the current
+agent identity; inherited Users write access is removed. It deliberately
+does not use the fragile recursive `icacls /inheritance:r` sequence, which
+can leave child files with empty DACLs.
+
+`pkgmgr_setup` **reconciles** the existing bootstrap actions/files:
+unchanged successful Results are preserved, and only real content/action
+changes re-arm the affected Results. Safe upgrade flow when scripts
+changed:
+
+```bash
+python manage.py pkgmgr_setup --bootstrap-only --assign-to-group <id>
+# wait for successful bootstrap Results on the target machines, then:
+python manage.py pkgmgr_setup --assign-to-group <id>
+```
+
+The first run stages the new scripts without touching templates/schedulers;
+the second (normal) run switches the template sections and scheduler rows
+to them.
 
 ## Deployment (generated packages)
 
@@ -53,9 +100,13 @@ package generated by the extension (same tables the
 `/api/deployment/packages/` endpoint writes):
 
 - Action 1 (**STORE**): the OS runner
-  (`win/winget-runner.ps1`, `linux/runner.sh`, `macos/brew-runner.sh`) into
+  (`win/winget-runner.ps1` or `win/brew-runner.ps1` on Windows,
+  `linux/runner.sh`, `macos/brew-runner.sh`) into
   the stage dir (`C:\ProgramData\OCSInventory\pkgmgr\` /
   `/usr/local/lib/ocs-pkgmgr/`)
+  Runner selection on Windows is explicit: `manager=brew` selects
+  `brew-runner.ps1` (WSL2); jobs without an explicit manager remain
+  winget-only (`winget-runner.ps1`) — there is no combined runner.
 - Action 2 (**EXEC**): the runner from its absolute path with
   `-Mode <Install|Upgrade|UpgradeAll|Uninstall|Reinstall>
   [-PackageId <id>] [-Manager <hint>] [-CloseProcesses|-StopServices a,b,c]`
@@ -74,6 +125,14 @@ The runners:
 4. Exit contract: **0** success · **3010** reboot required · **1** action
    failure (Result comment carries the log tail) · **2** no usable package
    manager on the machine.
+
+Core Result statuses are only **0/1/2/3** — the extension does not add a
+reboot status. Exit 3010 arrives as a status-3 Result and is identified by
+the bounded `REBOOT-REQUIRED:` comment marker (exact, case-sensitive prefix
+within the first 64 characters); reboot-required Results are not retried as
+ordinary failures. On Unix, exit statuses are eight bits, so exit 3010 is
+observed modulo 256 (as 194) — the `REBOOT-REQUIRED:` marker mirrored to
+stderr is authoritative there.
 
 ## Scheduling
 

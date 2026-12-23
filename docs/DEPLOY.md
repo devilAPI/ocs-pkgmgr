@@ -40,12 +40,46 @@ Then restart the application server so the new app is loaded.
 
 `pkgmgr_setup` attaches the inventory template sections ("PkgMgr WIN/LIN/MAC")
 to the core OS templates — it never creates templates of its own. Without it
-the extension runs but no agent reports package data. Optional:
+the extension runs but no agent reports package data. The WIN section invokes
+the combined `pkgmgr-collector.ps1` wrapper (winget + WSL2 brew); the
+bootstrap packages stage both collectors, both runners and the wrapper on
+Windows (`collector.sh`/`runner.sh` on Linux, `brew-collector.sh`/
+`brew-runner.sh` on macOS). Optional:
 
 ```bash
 /opt/venv/bin/python manage.py pkgmgr_setup --assign-to-group 1   # collector bootstrap packages
-/opt/venv/bin/python manage.py pkgmgr_refresh_index               # search indexes (winget + brew)
+/opt/venv/bin/python manage.py pkgmgr_refresh_index               # winget search index
 ```
+
+(The brew search index is refreshed from the Settings tab — that API call
+refreshes both the winget and the brew index; the management command above
+refreshes the winget index only.)
+
+`pkgmgr_setup` **reconciles** existing bootstrap actions/files: unchanged
+successful Results are preserved and only real content/action changes
+re-arm the affected Results. When upgrading script content, use the safe
+flow — stage first, verify, then switch:
+
+```bash
+/opt/venv/bin/python manage.py pkgmgr_setup --bootstrap-only --assign-to-group 1
+# wait until the bootstrap Results are successful on the target machines
+/opt/venv/bin/python manage.py pkgmgr_setup --assign-to-group 1
+```
+
+On Windows, the bootstrap validates the staging tree before changing it
+and applies explicit .NET ACLs recursively. Only SYSTEM, Administrators
+and the agent identity receive full control; inherited Users write access
+is removed. After a script upgrade, verify both the bootstrap Result and
+the collector output before enabling the new template. A forced ingestion
+check for one asset is:
+
+```bash
+/opt/venv/bin/python manage.py pkgmgr_ingest --asset <id> --force
+```
+
+The Windows collectors use separate winget/Brew cache files and bounded
+UTF-8/UTF-16 decoding. A WSL error or ambiguous winget scope must not
+produce NUL-filled JSON or discard otherwise valid inventory rows.
 
 ## 3. Install the frontend part
 
@@ -85,7 +119,9 @@ tar.xz + `install-linux.sh`, all provider collector/runner scripts,
 publisher digest from the GitHub release API before any installer script
 is generated; both generated installers re-verify before changing
 anything on the target. macOS gets provider scripts only (brew, beta,
-untested) - no macOS agent archive is bundled.
+untested): no macOS agent archive is bundled — deliberately, even though
+upstream publishes a macOS agent asset; install the agent manually on
+macOS.
 
 ```bash
 cd /opt/ocs-backend && /opt/venv/bin/python manage.py pkgmgr_rollout \
@@ -101,6 +137,12 @@ fleet rollout.
 
 - **Update**: replace `extensions/pkgmgr` with the new tarball contents, run
   `manage.py extensions apply-migrations pkgmgr`, restart the server, copy
-  the frontend files again.
+  the frontend files again, then run `manage.py pkgmgr_setup` — it
+  reconciles the bootstrap packages (unchanged successful Results are
+  preserved; only real script/action changes re-arm affected Results). If
+  the collector/runner scripts changed, use the safe flow from §2:
+  `pkgmgr_setup --bootstrap-only --assign-to-group <id>`, wait for
+  successful bootstrap Results, then a normal `pkgmgr_setup` to switch
+  templates/schedulers.
 - **Remove**: `manage.py extensions uninstall pkgmgr` (add `--erase-data` to
   also drop the extension's tables), remove the frontend folder.

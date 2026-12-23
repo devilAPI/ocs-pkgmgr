@@ -6,13 +6,14 @@
   <strong>One extension, every package manager.</strong><br>
   Inventory, deploy, update and automate software across a mixed-OS fleet
   from the native OCS v3 console — winget on Windows, apt / pacman / yay /
-  flatpak / snap / dnf / pkg / Homebrew on Linux, FreeBSD and macOS.
+  flatpak / snap / dnf / pkg on Linux and FreeBSD, Homebrew on Linux,
+  macOS and Windows (through WSL2).
 </p>
 
 <p align="center">
   <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/OCS%20Inventory-3.x-blue" alt="OCS v3"></a>
   <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/type-v3%20extension-informational" alt="v3 extension"></a>
-  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-500%2B%20fixture%20checks-success" alt="tests"></a>
+  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-1978%20checks-success" alt="tests"></a>
   <a href="https://github.com/devilAPI/ocs-pkgmgr/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="license"></a>
 </p>
 
@@ -30,7 +31,7 @@
 | ⬆️ **Update management** | One-click *upgrade all* per machine / tag / multi-tag, idempotent by design |
 | ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope, recurrence and e-mail notification |
 | 📊 **Analytics** | Dashboard with semantic update-status buckets (no updates → 50+), per-provider split, top pending packages — click a slice to drill down to the machines |
-| 🔎 **Search & deploy** | Real upstream search: Debian sources API, AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports and a cached Homebrew index — deploy straight from the results |
+| 🔎 **Search & deploy** | Real upstream search: packages.debian.org (binary packages), AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports and a cached Homebrew index — deploy straight from the results |
 | 🗂 **Repositories** | Roll out custom package repositories (apt / pacman / dnf / flatpak / winget) per machine or tag; existing client configurations are never touched unless you explicitly override |
 | 🧹 **Retention** | Automatic cleanup of jobs, generated deployment packages and stale inventory rows |
 | 🌐 **i18n** | English, French and German |
@@ -40,15 +41,23 @@
 | Provider | OS | Status | Search source |
 |---|---|---|---|
 | winget | Windows | stable | cached community index |
-| apt | Debian / Ubuntu | stable | Debian sources API |
+| apt | Debian / Ubuntu | stable | packages.debian.org (binary packages) |
 | pacman + yay | Arch | stable | AUR RPC |
 | flatpak | Linux | stable | Flathub |
 | snap | Linux | stable | Snap Store |
 | dnf | Fedora / RHEL | beta | src.fedoraproject.org |
 | pkg | FreeBSD | beta | FreeBSD ports |
-| brew | Linux (Linuxbrew) + macOS | beta | cached formulae.brew.sh index |
+| brew | Linux, macOS, Windows (WSL2) | beta | cached formulae.brew.sh index |
 
-Every provider can be disabled in Settings — its tabs and endpoints disappear.
+Every provider can be disabled in Settings — its tabs and dashboard/search choices disappear. Enabled providers keep their tabs even when they have no inventory data yet.
+
+Status notes: winget / apt / pacman / flatpak / snap are stable; dnf / pkg
+are beta; brew is beta on Linux, macOS and Windows (through WSL2). **Real
+WSL/brew, macOS and FreeBSD machines remain untested** — those providers are
+covered by fixture-based tests only. On Windows, jobs without an explicit
+manager stay winget-only; `manager=brew` explicitly selects the WSL2 brew
+runner, and WSL distros are per-user (the SYSTEM account may not access the
+user's distro).
 
 ## Why it fits OCS v3
 
@@ -141,15 +150,25 @@ updates): [`docs/DEPLOY.md`](docs/DEPLOY.md) — full usage documentation:
 ## Tests
 
 ```bash
-bash tests/test-pkgmgr-linux.sh     # provider scripts   (225 checks)
-bash tests/test-pkgmgr-repos.sh    # repo registration  (103 checks)
-bash tests/test-pkgmgr-macos.sh    # brew runner        (108 checks)
-bash tests/test-pkgmgr-win.ps1      # winget runner      ( 74 checks)
-# backend (against a running OCS server, 32 tests):
+bash tests/test-pkgmgr-linux.sh       # provider scripts     (464 checks)
+bash tests/test-pkgmgr-macos.sh       # brew/macOS scripts   (312 checks)
+bash tests/test-pkgmgr-repos.sh       # repo registration    (239 checks)
+bash tests/test-pkgmgr-install.sh     # install.sh           ( 91 checks)
+python3 tests/test-pkgmgr-rollout.py  # rollout bundle       (167 checks)
+node tests/test-frontend-fixes.mjs    # frontend regressions ( 43 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win.ps1          # winget runner (268 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-brew.ps1     # fake-WSL brew  (216 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-bootstrap.ps1 # Windows ACLs  ( 10 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-encoding.ps1  # UTF-8/UTF-16  ( 15 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-scope.ps1     # scope fallback (  5 checks)
+# backend (PostgreSQL, against a running OCS server, 148 tests):
 python -m pytest extensions/pkgmgr -q
 ```
 
-All suites are fixture-based — no root, no VM, no live package manager needed.
+The current integrated state passes **1,978 checks** across these suites,
+plus the locale-key verification (`node tests/verify_locales.mjs`). All
+provider suites are fixture-based — no root, no VM, no live package manager
+needed (the backend suite runs against a PostgreSQL-backed OCS server).
 
 ## Repository layout
 
@@ -160,7 +179,8 @@ pkgmgr/                the extension (deployable as-is)
                        automation, collectors/runners for every OS)
   frontend/pkgmgr/     Vue module (components, locales en/fr/de)
 tests/                 fixture-based test suites (bash + PowerShell)
-docs/                  design notes, agent-side behavior, deployment
+docs/                  design notes, agent-side behavior, deployment,
+                       performance review
 AGENTS.md              conventions for (AI) contributors
 release.sh             build the release tarball
 ```

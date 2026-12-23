@@ -3,6 +3,18 @@
 Design-phase recon for what became the pkgmgr extension (it started
 as a winget-only extension and grew into the multi-provider one).
 
+> **Currency note:** this is a Phase-0 record — the winget-only names below
+> are the originals, kept for history. The shipped extension uses
+> `pkgmgr_setup` (not `winget_setup`), scheduler rows `pkgmgrAutoUpgrade` /
+> `pkgmgrInventoryIngest` (not `wingetAutoUpgrade`), i18n keys under
+> `pkgmgr.*` (not `winget.*`), API routes in the core-mounted `pkgmgr/`
+> namespace (on the test rig `/pkgmgr/...`; an `/api` deployment prefix
+> produces `/api/pkgmgr/...`), models `PkgInstalled` / `PkgMachineState`
+> (not `WingetInstalled` /
+> `WingetMachineState`), and the template sections `PkgMgr WIN` / `PkgMgr
+> LIN` / `PkgMgr MAC` (not a single `Winget` section). Nothing below
+> describes the current multi-provider state; see `pkgmgr/README.md`.
+
 Written after reading the actual v3 sources (cloned shallow into `vendor/`):
 
 - `OCSInventory-NG/OCSInventory-Server-Backend-Rework` (Django/DRF backend)
@@ -110,3 +122,29 @@ teleports and survives tab switches and machine-to-machine navigation, the
 job modal opens from inside the tab, machines without pkgmgr data show an
 info message, and the synthetic category does not leak to the category
 configuration page or any other consumer.
+
+---
+
+## Final integration verification addendum
+
+The integrated `review/integration` state at `b7bdd05` passed **1,978
+checks**: 148 PostgreSQL backend, 43 frontend, 464 Linux, 312 macOS, 268
+Windows winget, 216 fake-WSL Brew, 239 repository, 167 rollout, 91
+installer, 10 Windows bootstrap/ACL, 15 encoding and 5 scope checks. The
+three locale files also have identical 222-key sets.
+
+Live rig verification on Windows asset 3 found 28 unique winget packages
+and 3 pending upgrades after agent inventory plus forced ingestion. The
+standalone and combined collectors emitted valid JSON with no NUL bytes or
+`\u0000` escapes, both with `-NoCache` and from cache. Brew correctly
+reported that WSL is not installed; this is not a real WSL/Brew test. Job
+preview returned HTTP 200 without creating a job, retry-preview returned
+HTTP 409 for a pending Result, and a real APT binary search returned HTTP
+200 with 22 results.
+
+Windows bootstrap now uses validated, explicit .NET ACLs rather than the
+unsafe recursive inheritance reset. WSL output decoding handles UTF-8 and
+UTF-16LE/BE, and ambiguous winget scope degrades to `unknown` metadata.
+Real WSL/Brew, macOS and FreeBSD remain untested; no production WSGI or
+concurrency benchmark has been run. See `PERFORMANCE.md` for measured
+versus hypothesised performance statements.

@@ -6,14 +6,19 @@ extension, multiple **providers**:
 
 | Provider | OS | Status | Runner |
 |---|---|---|---|
-| winget | Windows | stable | PowerShell (`winget-collector.ps1` / `winget-runner.ps1`) |
+| winget | Windows | stable | PowerShell (`winget-collector.ps1` / `winget-runner.ps1`, combined by the `pkgmgr-collector.ps1` wrapper) |
 | apt | Debian/Ubuntu | stable | bash (`collector.sh` / `runner.sh`) |
 | pacman + yay | Arch | stable | bash (`collector.sh` / `runner.sh`) |
 | flatpak | Linux | stable | bash (`collector.sh` / `runner.sh`) |
 | snap | Linux | stable | bash (`collector.sh` / `runner.sh`) |
 | dnf | Fedora/RHEL | beta | bash (`collector.sh` / `runner.sh`) |
 | pkg | FreeBSD | beta | bash (`collector.sh` / `runner.sh`) |
-| brew (formulae + casks) | Linux (Linuxbrew) + macOS | beta | bash (`collector.sh`/`runner.sh` on Linux, `brew-collector.sh`/`brew-runner.sh` on macOS) |
+| brew (formulae + casks) | Linux, macOS, Windows (WSL2) | beta | bash (`collector.sh`/`runner.sh` on Linux, `brew-collector.sh`/`brew-runner.sh` on macOS), PowerShell (`brew-collector.ps1`/`brew-runner.ps1` on Windows through WSL2) |
+
+Status: winget / apt / pacman / flatpak / snap are stable; dnf / pkg are
+beta; brew is beta on Linux, macOS and Windows (through WSL2). **Real
+WSL/brew, macOS and FreeBSD machines remain untested** — those providers
+are covered by fixture-based tests only.
 
 Self-contained extension: Django `backend/` app + Vue `frontend/` module.
 **No core file is modified.** All providers share the same jobs, Schedule
@@ -25,9 +30,12 @@ rollout and Settings.
 - **Inventory** — installed packages and pending upgrades per machine per
   package manager, collected through the v3 **Template system**. The
   extension attaches JSON sections to the core OS templates:
-  `PkgMgr WIN` (all Windows templates), `PkgMgr LIN` (Debian- and
-  RHEL-based Linux templates — the collector auto-detects apt, pacman,
-  flatpak, snap, dnf, pkg on the machine), `PkgMgr MAC` (macOS / brew).
+  `PkgMgr WIN` (all Windows templates — the combined `pkgmgr-collector.ps1`
+  wrapper invokes both `winget-collector.ps1` and the WSL2
+  `brew-collector.ps1`; a failed provider never suppresses the other's
+  rows), `PkgMgr LIN` (Debian- and RHEL-based Linux templates — the
+  collector auto-detects apt, pacman, flatpak, snap, dnf, pkg and brew on
+  the machine), `PkgMgr MAC` (macOS / brew).
   The Dart agent runs them at every inventory — no agent fork needed.
 - **Deployment** — install any package id to a machine, a tag (asset
   group), or a union of multiple tags, through the v3 **deployment
@@ -45,10 +53,11 @@ rollout and Settings.
   pie and top-10 pending packages; clicking the "updates missing" slice
   drills down to the affected machines with per-machine pending-upgrade
   counts and an "Upgrade all" button.
-- **Per-provider tabs** — every package manager that reported data gets
-  its own tab (winget, apt, pacman/yay, flatpak, snap, dnf, pkg,
-  Homebrew) with its installed-packages table; providers without data
-  don't clutter the tab bar.
+- **Per-provider tabs** — every enabled package manager gets its own tab
+  (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, Homebrew) with its
+  installed-packages table, including providers with no inventory data
+  yet. Disabled providers are hidden from the tab bar and omitted from
+  dashboard/provider search choices.
 - **Process handling** — per-package `close_before_install` flag +
   `process_list` (e.g. `PDF24`, `ms-teams`); jobs covering flagged
   packages stop those processes/services first and the confirmation
@@ -83,6 +92,27 @@ core OS templates (Windows, Linux Debian/RHEL, MacOS). Older versions of
 this command created an orphan `LIN` template; the current version heals
 that automatically (deletes the orphan, re-attaches the sections).
 
+The WIN template section invokes the combined wrapper
+`C:\ProgramData\OCSInventory\pkgmgr\pkgmgr-collector.ps1`. The bootstrap
+packages stage everything the wrapper and the runners need: on Windows both
+collectors (`winget-collector.ps1`, `brew-collector.ps1`), both runners
+(`winget-runner.ps1`, `brew-runner.ps1`) and the wrapper
+(`pkgmgr-collector.ps1`); on Linux `collector.sh` + `runner.sh`; on macOS
+`brew-collector.sh` + `brew-runner.sh`.
+
+`pkgmgr_setup` **reconciles** the existing bootstrap packages, actions and
+file entries instead of recreating them: unchanged successful Results are
+preserved, and only real content/action changes re-arm the affected
+Results. Safe upgrade flow when the collector/runner scripts changed:
+
+```bash
+# 1. stage the new scripts without touching templates/schedulers
+python manage.py pkgmgr_setup --bootstrap-only --assign-to-group <id>
+# 2. wait until the bootstrap Results are successful on the target machines
+# 3. switch templates/schedulers to the new scripts
+python manage.py pkgmgr_setup --assign-to-group <id>
+```
+
 ### Frontend
 
 ```bash
@@ -113,7 +143,10 @@ per-tag restriction layer.
 ## Per-provider notes
 
 - **winget (Windows)** — collector/runner live in
-  `C:\ProgramData\OCSInventory\pkgmgr\`; per-user-only packages are
+  `C:\ProgramData\OCSInventory\pkgmgr\`; the `PkgMgr WIN`
+  template section invokes the combined `pkgmgr-collector.ps1` wrapper,
+  which runs the winget collector and the WSL2 brew collector as separate
+  bounded processes. Per-user-only packages are
   flagged (`user_scope_only`) for GUI warnings; msstore source rows are
   ignored by default.
 - **apt (Debian)** — uses `apt list --installed` /
@@ -129,7 +162,7 @@ per-tag restriction layer.
 - **dnf (beta)** — Fedora/RHEL/Alma/Rocky; `dnf list installed` +
   `dnf check-update`.
 - **pkg (beta)** — FreeBSD `pkg` with `pkg audit -F` for pending updates.
-- **brew (beta, Linux + macOS)** — brew refuses to run as root: collector
+- **brew (beta, Linux, macOS + Windows/WSL2)** — brew refuses to run as root: collector
   and runner delegate to a non-root user (`OCS_PKGMGR_BREW_USER`, else the
   owner of the brew binary; `sudo -u` on macOS, `runuser` on Linux). On
   **Linux (Linuxbrew)** the regular `PkgMgr LIN` section collects it
@@ -140,8 +173,13 @@ per-tag restriction layer.
   `UpgradeAll` runs `brew update` (non-fatal) + `brew upgrade --greedy`.
   A machine without brew or without a usable non-root user reports
   `pm_available=false` with the reason — inventory is unaffected.
-  On **Windows** brew only exists inside WSL and is not inventoried by
-  the Windows agent.
+  On **Windows** brew runs inside the user's WSL2 distro (beta): the
+  combined `PkgMgr WIN` collector includes brew rows, and `manager=brew`
+  explicitly selects `brew-runner.ps1` — Windows jobs without an explicit
+  manager remain winget-only (there is no combined runner). WSL distros
+  are per-user: inventory/deployment must run in the Windows user's
+  context, because SYSTEM may not access the user's distro. Real WSL/brew
+  machines remain untested.
 - **Repository / origin reporting (`source`)** — the Linux collector sets
   `source` to the package's true origin where the manager exposes it
   cheaply (one extra invocation per scan, never per package): pacman rows
@@ -178,8 +216,10 @@ deploy time, never stored in the bundle), `SHA256SUMS` +
 `README-ROLLOUT.md`. Downloads are verified against the publisher digest
 from the GitHub release API; local archives (`--msi` / `--linux-archive`)
 need a sibling `.sha256` or an explicit `--*-sha256` digest. macOS gets
-provider scripts only (brew, beta, untested) - no macOS agent archive and
-no Ansible playbook are generated.
+provider scripts only (brew, beta, untested): the bundle deliberately
+includes no macOS agent archive and no Ansible playbook, even though
+upstream publishes a macOS agent asset — install the agent manually on
+macOS.
 
 ## Package retention / cleanup
 
@@ -212,13 +252,21 @@ not reuse the v2 plugin's agent scripts.
 - `DeploymentAction.command` is limited to 200 chars by the core model;
   runner paths/arguments are kept minimal for this reason.
 - Server-side winget search uses a locally refreshed JSON index (winget
-  can only search on clients); Linux/macOS searches use the ingested
-  catalog plus free-text package ids.
-- FreeBSD and macOS agents have not been live-tested — no such machine is
-  available on the test rig. Both providers are covered by fixture-based
-  tests with fake managers (`tests/test-pkgmgr-linux.sh` including
-  Linuxbrew fixtures, `tests/test-pkgmgr-macos.sh`, 75 checks); treat
-  them as beta. Linux is live-tested on Debian (apt end-to-end including
+  can only search on clients). The other providers search the ingested
+  catalog plus a live upstream source — packages.debian.org **binary**
+  packages (apt, not sources.debian.org source packages), AUR RPC
+  (pacman), Flathub (flatpak), Snap Store (snap), src.fedoraproject.org
+  (dnf, beta), FreeBSD ports (pkg, beta) — and brew uses a cached
+  formulae.brew.sh index. Upstream results are cached in PostgreSQL
+  (shared across all workers, short TTL) and the per-user search throttle
+  is DB-backed too; concurrent cache misses can still duplicate upstream
+  I/O.
+- FreeBSD, macOS and real WSL/brew machines have not been live-tested —
+  no such machine is available on the test rig. They are covered by
+  fixture-based tests with fake managers (`tests/test-pkgmgr-linux.sh`
+  including Linuxbrew fixtures, `tests/test-pkgmgr-macos.sh`,
+  `tests/test-pkgmgr-win-brew.ps1` with a fake `wsl.exe`); treat them as
+  beta. Linux is live-tested on Debian (apt end-to-end including
   an upgrade_all job).
 
 ## Failsafes
@@ -233,19 +281,58 @@ not reuse the v2 plugin's agent scripts.
   `Start-Process`/`WaitForExit`; bash watchdog killing the whole process
   group — portable, macOS `timeout`-free). Runners purge their action
   logs after `log_retention_days`.
+- Windows bootstrap validates the complete staging tree before changing
+  ACLs, then applies explicit .NET ACLs to every directory and file. It
+  grants only SYSTEM, Administrators and the agent identity full control;
+  inherited Users write access is removed without the fragile recursive
+  `icacls /inheritance:r` sequence.
+- WSL output is read through bounded buffers with UTF-8, UTF-16LE and
+  UTF-16BE decoding (including BOM-less Windows redirection), so a WSL
+  error cannot turn into NUL-filled JSON. Winget and Brew use separate
+  cache files. Ambiguous winget scope metadata degrades to `scope=unknown`
+  with a log warning instead of failing the inventory scan.
 - All runners are idempotent: already-satisfied installs/upgrades report
   success ("already up to date"), re-running a package is safe.
-- The automation task builds packages in chunks of 500 targets, prunes
-  stale rows, and marks only the failing chunk's job failed — it never
-  raises into the scheduler.
+- Manual (synchronous) job requests are capped at **500 targets** per
+  request — larger scopes are rejected with HTTP **413**. Scheduled
+  automation is not subject to that synchronous cap: it chunks larger
+  scopes into jobs of 500 targets, prunes stale rows, and marks only the
+  failing chunk's job failed — it never raises into the scheduler.
+  Result rows are inserted in batches of 100, never in one fleet-sized
+  SQL statement.
+- Search results and the per-user search throttle are stored in
+  **PostgreSQL** (not the process-local Django cache), so completed
+  results and throttle counters are shared across all workers; concurrent
+  misses can still duplicate upstream I/O (the cache shares completed
+  results, it does not coalesce in-flight requests).
+- Core Result statuses remain only **0/1/2/3**. Reboot-required is
+  identified by the bounded `REBOOT-REQUIRED:` comment marker (exact
+  case-sensitive prefix within the first 64 characters) on a status-3
+  Result — not by a new status — and is never retried as an ordinary
+  failure. On Unix an exit code 3010 arrives modulo 256 (observed as
+  194), so the stderr marker is authoritative there.
 - Each generated package owns its runner script file entry; entries
   orphaned by failed builds are garbage-collected on the next job.
 
 ## Tests
 
-- Backend: `pytest extensions/pkgmgr` (17 tests) — ingestion, target
-  resolution, runner commands per OS, multi-OS package building, status
-  aggregation, settings, cleanup.
-- Providers: `tests/test-pkgmgr-win.ps1` (44), `tests/test-pkgmgr-linux.sh`
-  (73), `tests/test-pkgmgr-macos.sh` (75) — fixture-based, no real
-  package manager required.
+- Backend (PostgreSQL): `pytest extensions/pkgmgr` (**148 tests**) —
+  ingestion, target resolution, runner commands per OS, multi-OS package
+  building, status aggregation, settings, cleanup, search cache/throttle,
+  bootstrap reconciliation.
+- Frontend regressions: `node tests/test-frontend-fixes.mjs` (**43**).
+- Providers: `tests/test-pkgmgr-linux.sh` (**464**),
+  `tests/test-pkgmgr-macos.sh` (**312**), `tests/test-pkgmgr-win.ps1`
+  (**268**, winget), `tests/test-pkgmgr-win-brew.ps1` (**216**, fake-WSL
+  brew) — fixture-based, no real package manager required.
+- Windows hardening: `tests/test-pkgmgr-win-bootstrap.ps1` (**10**),
+  `tests/test-pkgmgr-win-encoding.ps1` (**15**) and
+  `tests/test-pkgmgr-win-scope.ps1` (**5**).
+- Repository registration: `tests/test-pkgmgr-repos.sh` (**239**);
+  rollout bundle: `python3 tests/test-pkgmgr-rollout.py` (**167**);
+  installer: `tests/test-pkgmgr-install.sh` (**91**).
+
+**Integrated total: 1,978 passing checks**, plus `verify_locales.mjs`
+(222 identical keys in each of en/fr/de). Live rig smoke also covered
+Windows agent ingestion (28 unique winget rows, 3 pending upgrades), a
+job preview, the pending-Result retry guard and a real APT binary search.
