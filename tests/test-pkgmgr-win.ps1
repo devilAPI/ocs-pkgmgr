@@ -17,9 +17,11 @@ $collector = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-collector
 $runner = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-runner.ps1'
 
 $script:Failures = 0
+$script:Passes = 0
 function Assert-That {
     param([bool]$Condition, [string]$Name)
     if ($Condition) {
+        $script:Passes++
         Write-Host "  ok  - $Name"
     } else {
         Write-Host "FAIL  - $Name" -ForegroundColor Red
@@ -56,7 +58,10 @@ Assert-AstParses -Path $collector
 Assert-AstParses -Path $runner
 
 Write-Host "== extracting parser functions =="
-$parserSource = Get-FunctionSource -Path $collector -Names @('Find-TableHeader', 'Convert-WingetList', 'Convert-WingetUpgrade')
+$parserSource = Get-FunctionSource -Path $collector -Names @(
+    'Test-PackageSegment', 'Test-PackageToken', 'Find-TableHeader',
+    'Convert-WingetList', 'Convert-WingetUpgrade', 'Test-CachePayload'
+)
 Invoke-Expression ($parserSource -join "`n")
 
 Write-Host "== fixture: winget list with installed + msstore entries =="
@@ -78,7 +83,8 @@ $installed = Convert-WingetList -Lines $listFixture
 Assert-That ($installed.Count -eq 3) 'list fixture parses 3 packages'
 Assert-That ($installed[0].id -eq '7zip.7zip') 'list fixture id column'
 Assert-That ($installed[0].version -eq '24.08') 'list fixture version column'
-Assert-That ($installed[1].scope -eq 'msstore') 'list fixture msstore / per-user scope column'
+Assert-That ($installed[1].scope -eq 'unknown') 'list fixture does not treat Source as scope'
+Assert-That ($installed[1].source -eq 'msstore') 'list fixture retains package Source separately'
 Assert-That ($installed[2].name -eq 'Windows Terminal') 'list fixture name column'
 
 Write-Host "== fixture: winget upgrade table =="
@@ -116,12 +122,99 @@ Assert-That ((Convert-WingetUpgrade -Lines $emptyUpgrade).Count -eq 0) 'empty up
 Write-Host "== fixture: malformed table is tolerated =="
 Assert-That ((Convert-WingetList -Lines @('one line')).Count -eq 0) 'short input yields no rows, no throw'
 
+function Get-TokenLabel {
+    param([object]$Value)
+    if ($null -eq $Value) { return '<null>' }
+    $text = "$Value"
+    if ($text.Length -eq 0) { return "''" }
+    $text = $text -replace "`r", '<CR>' -replace "`n", '<LF>'
+    if ($text.Length -gt 60) { return $text.Substring(0, 57) + '...' }
+    return $text
+}
+
+function Assert-PackageContractVectors {
+    param([string]$Label)
+    $contract255 = 'a'.PadRight(255, 'a')
+    $contract256 = 'a'.PadRight(256, 'a')
+    $scoped255 = '@' + 's'.PadRight(121, 's') + '/' + 'p'.PadRight(132, 'p')
+    $scoped256 = '@' + 's'.PadRight(122, 's') + '/' + 'p'.PadRight(132, 'p')
+    $valid = @('pkg', 'name+test', 'name:test', 'name~test', 'name@test',
+        '@scope/pkg', '@scope.name/pkg.name', '.pkg', $contract255, $scoped255)
+    foreach ($token in $valid) {
+        Assert-That (Test-PackageToken -Token $token) "$Label accepts package [$(Get-TokenLabel $token)]"
+    }
+    $invalid = @('', $contract256, $scoped256, '-y', '--purge', '~root',
+        '/tmp/x', '../tmp/x', '../../tmp/x', '..\tmp\x', '@scope\pkg',
+        '@scope', '@', '@@scope/package', '@scope/@package', '@scope/-package',
+        '@scope/~package', '@scope/pkg/extra', '@scope//pkg', '@/pkg', '@scope/',
+        '@../..', '@scope/../x', '@scope/.', '@scope/..', '@./pkg', '@../pkg',
+        '.', '..', 'name space', "name`n", 'päckage')
+    foreach ($token in $invalid) {
+        Assert-That (-not (Test-PackageToken -Token $token)) "$Label rejects package [$(Get-TokenLabel $token)]"
+    }
+    Assert-That (-not (Test-PackageToken -Token $null)) "$Label rejects a null package ID"
+    Assert-That (-not (Test-PackageToken -Token 7)) "$Label rejects a non-string package ID"
+}
+
+function Assert-ProcessContractVectors {
+    param([string]$Label)
+    $contract255 = 'a'.PadRight(255, 'a')
+    $contract256 = 'a'.PadRight(256, 'a')
+    foreach ($token in @('svc', 'name-test', 'name_test', 'name.test', 'Name123', $contract255)) {
+        Assert-That (Test-ProcessToken -Value $token) "$Label accepts service [$(Get-TokenLabel $token)]"
+    }
+    $invalid = @('', $contract256, '-svc', '~svc', '.svc', '.', '..', '@svc',
+        'name+test', 'name:test', 'name~test', 'name@test', 'approved@+:~',
+        '@scope/pkg', '../svc', '/svc', '..\svc', 'name space', "name`n", 'svc*')
+    foreach ($token in $invalid) {
+        Assert-That (-not (Test-ProcessToken -Value $token)) "$Label rejects service [$(Get-TokenLabel $token)]"
+    }
+    Assert-That (-not (Test-ProcessToken -Value $null)) "$Label rejects a null process name"
+    Assert-That (-not (Test-ProcessToken -Value 7)) "$Label rejects a non-string process name"
+}
+
+Write-Host "== collector: shared package contract and unsafe-row fixtures =="
+Assert-PackageContractVectors 'Windows collector'
+$script:InvalidPackageIdCount = 0
+$contractListFixture = @(
+    $listHeader,
+    ('-' * 110),
+    ((Pad-Cell 'Scoped' 0 $listCols) + (Pad-Cell '@scope/pkg' 45 $listCols) + (Pad-Cell '1.0' 78 $listCols) + 'winget'),
+    ((Pad-Cell 'Plus' 0 $listCols) + (Pad-Cell 'name+test' 45 $listCols) + (Pad-Cell '1.0' 78 $listCols) + 'winget'),
+    ((Pad-Cell 'DoubleAt' 0 $listCols) + (Pad-Cell '@@scope/package' 45 $listCols) + (Pad-Cell '1.0' 78 $listCols) + 'winget'),
+    ((Pad-Cell 'Traversal' 0 $listCols) + (Pad-Cell '../bad' 45 $listCols) + (Pad-Cell '1.0' 78 $listCols) + 'winget')
+)
+$contractRows = @(Convert-WingetList -Lines $contractListFixture)
+Assert-That ($contractRows.Count -eq 2) 'collector keeps valid scoped/special package rows only'
+Assert-That ($script:InvalidPackageIdCount -eq 2) 'collector counts rejected IDs as ambiguous input'
+Assert-That (@($contractRows | Where-Object { $_.id -eq '@scope/pkg' }).Count -eq 1) 'collector preserves a valid scoped ID'
+Assert-That (@($contractRows | Where-Object { $_.id -eq 'name+test' }).Count -eq 1) 'collector preserves a valid non-leading + ID'
+
+$contractCacheDir = Join-Path ([System.IO.Path]::GetTempPath()) ('ocs-contract-cache-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $contractCacheDir | Out-Null
+$contractCachePath = Join-Path $contractCacheDir 'last-scan.json'
+$cacheRow = [pscustomobject]@{
+    id = '@scope/pkg'; error = ''; manager_error = ''; manager = 'winget'
+    manager_available = $true; manager_version = 'v1.7.1'
+}
+ConvertTo-Json -InputObject @($cacheRow) -Compress | Set-Content -LiteralPath $contractCachePath
+Assert-That (Test-CachePayload -Path $contractCachePath) 'cache accepts a healthy row with a valid scoped ID'
+$cacheRow.id = '@@scope/package'
+ConvertTo-Json -InputObject @($cacheRow) -Compress | Set-Content -LiteralPath $contractCachePath
+Assert-That (-not (Test-CachePayload -Path $contractCachePath)) 'cache rejects an unsafe leading-@ ID'
+$cacheRow.id = 7
+ConvertTo-Json -InputObject @($cacheRow) -Compress | Set-Content -LiteralPath $contractCachePath
+Assert-That (-not (Test-CachePayload -Path $contractCachePath)) 'cache rejects a non-string ID'
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $contractCacheDir
+
 Write-Host "== collector source: pkgmgr row schema =="
 $collectorSource = Get-Content $collector -Raw
 Assert-That ($collectorSource -match 'pm_available') 'collector source contains pm_available'
 Assert-That ($collectorSource -match 'pm_version') 'collector source contains pm_version'
-Assert-That ($collectorSource -match '"manager"') 'collector source contains "manager"'
-Assert-That ($collectorSource -match '"source"') 'collector source contains "source"'
+Assert-That ($collectorSource -match 'manager_available') 'collector source contains manager_available'
+Assert-That ($collectorSource -match 'manager_version') 'collector source contains manager_version'
+Assert-That ($collectorSource -match 'manager_error') 'collector source contains manager_error'
+Assert-That ($collectorSource -match 'source =') 'collector source contains package source field'
 Assert-That ($collectorSource -notmatch 'winget_available') 'collector no longer emits winget_available keys'
 Assert-That ($collectorSource -notmatch 'winget_version') 'collector no longer emits winget_version keys'
 Assert-That ($collectorSource -match [regex]::Escape('OCSInventory\pkgmgr')) 'collector references the pkgmgr cache dir'
@@ -165,15 +258,30 @@ Assert-That ($runnerSource -match '--accept-package-agreements') 'runner accepts
 Assert-That ($runnerSource -match '\[ValidateRange\(1, 3650\)\]') 'runner validates LogRetentionDays (1..3650)'
 Assert-That ($runnerSource -match '\[ValidateRange\(0, 3600\)\]') 'runner validates CloseGracePeriodSeconds (0..3600)'
 Assert-That ($runnerSource -match '\[ValidateRange\(30, 86400\)\]') 'runner validates the server-controlled TimeoutSeconds (30..86400)'
-Assert-That ($runnerSource -match [regex]::Escape('^[A-Za-z0-9_. -]+$')) 'runner rejects wildcard/unsafe process names in Stop-ListedProcesses'
+$sharedProcessRegex = '^[A-Za-z0-9_.-]+\z'
+Assert-That ($runnerSource -match [regex]::Escape($sharedProcessRegex)) 'runner uses the narrow shared process-token regex'
+Assert-That ($runnerSource -match 'function Test-ProcessToken') 'runner has an independent process-token validator'
+Assert-That ('name-test' -match $sharedProcessRegex) 'ordinary process tokens remain accepted'
+Assert-That ('approved@+:~' -notmatch $sharedProcessRegex) 'package-only @ + : ~ process tokens are rejected'
+Assert-That ('bad*' -notmatch $sharedProcessRegex) 'wildcard process tokens remain rejected'
 Assert-That ($runnerSource -match 'Test-WingetIdInstalled') 'runner parses the winget list table for the installed pre-check (no line counting)'
 Assert-That ($runnerSource -match [regex]::Escape('OCSInventory\pkgmgr\logs')) 'runner logs to the pkgmgr log dir'
 Assert-That ($runnerSource -match [regex]::Escape('winget-action-')) 'runner keeps the winget-action-*.log prefix'
 
+Write-Host "== runner: shared package/process contract vectors =="
+$runnerTokenSource = Get-FunctionSource -Path $runner -Names @(
+    'Test-PackageSegment', 'Test-PackageToken', 'Test-ProcessToken'
+)
+Invoke-Expression ($runnerTokenSource -join "`n")
+Assert-PackageContractVectors 'Windows runner'
+Assert-ProcessContractVectors 'Windows runner'
+
 Write-Host "== runner: exit code semantics / reboot table =="
 Assert-That ($runnerSource -match '3010') 'runner maps reboot-required exit 3010'
-Assert-That ($runnerSource -match '0x80190010') 'runner treats 0x80190010 as reboot-required'
-Assert-That ($runnerSource -match '-1978335189') 'runner treats -1978335189 as reboot-required'
+$rebootLine = @($runnerSource -split "`n" | Where-Object { $_ -like '$rebootCodes =*' }) -join ' '
+Assert-That ($rebootLine -match '0x8A150109' -and $rebootLine -match '3010') 'runner retains documented reboot constants'
+Assert-That ($rebootLine -notmatch '0x80190010' -and $rebootLine -notmatch '1978335189') 'contradicted HRESULTs are not guessed as reboot required'
+Assert-That ($runnerSource -match '-1978335189') 'runner classifies documented UPDATE_NOT_APPLICABLE separately'
 Assert-That ($runnerSource -match '65535') 'runner treats UpgradeAll 65535 as already up to date'
 $exitMapOk = ($runnerSource -match 'exit 2' -and $runnerSource -match 'exit 3010' -and $runnerSource -match 'exit 1' -and $runnerSource -match 'exit 0')
 Assert-That $exitMapOk 'runner has 0 / 3010 / 1 / 2 exit codes'
@@ -258,12 +366,14 @@ exit 1
     # run the real runner against the fake winget in a child pwsh
     function Invoke-RunnerFixture {
         param([string[]]$RunnerArgs, [string]$CallsFile)
-        Remove-Item -ErrorAction SilentlyContinue $CallsFile
+        $stderrFile = "$CallsFile.stderr"
+        Remove-Item -ErrorAction SilentlyContinue $CallsFile, $stderrFile
         $env:FAKE_WINGET_CALLS = $CallsFile
-        $out = & $pwshExe -NoProfile -File $runner @RunnerArgs 2>$null
+        $out = & $pwshExe -NoProfile -File $runner @RunnerArgs 2>$stderrFile
         $code = $LASTEXITCODE
         $calls = if (Test-Path $CallsFile) { @(Get-Content $CallsFile) } else { @() }
-        return @{ Code = $code; Output = @($out); Calls = $calls }
+        $stderr = if (Test-Path $stderrFile) { Get-Content -Raw $stderrFile } else { '' }
+        return @{ Code = $code; Output = @($out); Calls = $calls; StdErr = "$stderr" }
     }
     $fwCalls = Join-Path $fwDir 'calls.log'
     $env:ProgramData = $fwDir          # action logs stay inside the temp dir
@@ -277,6 +387,44 @@ exit 1
 
     $savedPath = $env:PATH
     $env:PATH = "${fwDir}:$env:PATH"
+
+    Write-Host "== runner: safe-token and path-traversal runtime fixtures =="
+    $long255 = 'a'.PadRight(255, 'a')
+    $long256 = 'a'.PadRight(256, 'a')
+    $invalidPackageTokens = @(
+        '-y', '--purge', '~root', '../../tmp/x', '@../..', '@scope/../x',
+        '@scope/.', '/tmp/x', '../tmp/x', '..\tmp\x', '@scope\pkg',
+        '@scope/pkg/extra', '@scope//pkg', '@/pkg', '@scope/', '.', '..',
+        '@scope', '@', '@@scope/package', '@scope/@package', '@scope/-package',
+        '@scope/~package', '@./pkg', '@../pkg', '@scope/..', $long256
+    )
+    foreach ($token in $invalidPackageTokens) {
+        $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Install', '-PackageId', $token) -CallsFile $fwCalls
+        $ok = ($r.Code -eq 2 -and
+            (($r.Output -join ' ') -match 'FAILURE exit=2') -and
+            ($r.StdErr -match 'FAILURE exit=2') -and $r.Calls.Count -eq 0)
+        Assert-That $ok "unsafe PackageId [$token] exits 2 on stdout/stderr before any winget call"
+    }
+    foreach ($token in @('@scope/pkg', 'name+test', 'name:test', 'name~test', 'name@test', '.pkg', $long255)) {
+        $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Install', '-PackageId', $token) -CallsFile $fwCalls
+        $ok = ($r.Code -eq 0 -and (($r.Output -join ' ') -match 'SUCCESS') -and
+            -not $r.StdErr -and ($r.Calls -join "`n").Contains("winget install --id $token --exact"))
+        Assert-That $ok "valid PackageId [$token] is preserved through the winget call"
+    }
+    foreach ($token in @('-y', '--purge', '~root', '../svc', '@scope/pkg', '..\svc', '.', '..',
+        'name+test', 'name:test', 'name~test', 'name@test', 'approved@+:~', '@svc', '.svc', $long256)) {
+        $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'UpgradeAll', '-CloseProcesses', $token) -CallsFile $fwCalls
+        $ok = ($r.Code -eq 2 -and
+            (($r.Output -join ' ') -match 'FAILURE exit=2') -and
+            ($r.StdErr -match 'FAILURE exit=2') -and $r.Calls.Count -eq 0)
+        Assert-That $ok "unsafe CloseProcesses token [$token] exits 2 before discovery or process handling"
+    }
+    foreach ($token in @('svc', 'name-test', 'name_test', 'name.test', 'Name123', $long255)) {
+        $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'UpgradeAll', '-CloseProcesses', $token) -CallsFile $fwCalls
+        $ok = ($r.Code -eq 0 -and (($r.Output -join ' ') -match 'SUCCESS') -and
+            -not $r.StdErr -and ($r.Calls -join "`n").Contains('winget upgrade --all --include-unknown'))
+        Assert-That $ok "valid CloseProcesses token [$token] is not silently skipped"
+    }
 
     # Uninstall happy path: right command, no --scope, exit 0
     $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Uninstall', '-PackageId', '7zip.7zip') -CallsFile $fwCalls
@@ -313,8 +461,9 @@ exit 1
 }
 
 if ($script:Failures -gt 0) {
-    Write-Host "`n$($script:Failures) assertion(s) FAILED" -ForegroundColor Red
+    Write-Host "`n$($script:Passes) passed, $($script:Failures) failed" -ForegroundColor Red
     exit 1
 }
-Write-Host "`nAll pkgmgr winget provider tests passed." -ForegroundColor Green
+Write-Host "`n$($script:Passes) passed, 0 failed"
+Write-Host "All pkgmgr winget provider tests passed." -ForegroundColor Green
 exit 0

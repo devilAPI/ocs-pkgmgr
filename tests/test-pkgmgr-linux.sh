@@ -28,7 +28,7 @@ WORK="$(mktemp -d)" || exit 1
 trap 'rm -rf "$WORK"' EXIT
 
 # tools the scripts need inside the sandbox PATH (deliberately NO managers)
-COREUTILS="bash date find mkdir cat tr awk grep sed sort head tail sleep rm mv id runuser timeout python3"
+COREUTILS="bash date find mkdir cat tr awk grep sed sort head tail sleep rm mv chmod mktemp pkill id runuser timeout python3"
 
 new_sandbox() { # $1 sandbox name -> sets SB BIN CACHE LOGS STATE ERRF
   SB="$WORK/$1"
@@ -748,16 +748,19 @@ if bash -n "$COLLECTOR"; then ok 'collector.sh passes bash -n'; else bad 'collec
 if bash -n "$RUNNER"; then ok 'runner.sh passes bash -n'; else bad 'runner.sh bash -n'; fi
 if bash -n "$0"; then ok 'test script passes bash -n'; else bad 'test script bash -n'; fi
 
-echo '== 1. no managers: one state-only row =='
+echo '== 1. no managers: explicit state for every supported manager =='
 new_sandbox c1
 run_collector
 if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
 if [ ! -s "$ERRF" ]; then ok 'collector writes nothing to stderr'; else bad 'collector wrote to stderr'; fi
 if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
-pyassert 'len(rows) == 1' 'one state-only row'
+pyassert 'len(rows) == 7' 'seven supported-manager state rows'
+pyassert "all(r['id'] == '' for r in rows)" 'all no-manager rows are state-only'
+pyassert "{r['manager'] for r in rows} == {'apt','dnf','pacman','pkg','flatpak','snap','brew'}" 'every supported manager is represented'
+pyassert "all(r['manager_available'] is False for r in rows)" 'undetected managers are explicitly unavailable'
 pyassert "rows[0]['id'] == '' and rows[0]['name'] == '' and rows[0]['version'] == '' and rows[0]['available_version'] == ''" 'state-only row has empty id/name/version/available_version'
 pyassert "rows[0]['pm_available'] is False and rows[0]['is_upgradable'] is False" 'state-only row: pm_available=false, is_upgradable=false'
-pyassert "sorted(rows[0].keys()) == sorted(['id','name','version','available_version','is_upgradable','source','manager','scope','pm_available','pm_version','error'])" 'row has exactly the 11 schema keys'
+pyassert "sorted(rows[0].keys()) == sorted(['id','name','version','available_version','is_upgradable','source','manager','scope','pm_available','pm_version','error','manager_available','manager_version','manager_error'])" 'row has exactly the 14 schema keys'
 
 echo '== 2. fake apt: rows, upgradable version, held package =='
 new_sandbox c2
@@ -765,12 +768,14 @@ apt_set
 run_collector
 if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
 if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
-pyassert 'len(rows) == 4' 'four dpkg packages reported'
-pyassert "all(r['manager'] == 'apt' and r['source'] == 'repo' and r['scope'] == 'machine' for r in rows)" 'all rows have manager=apt source=repo'
+pyassert "len([r for r in rows if r['id']]) == 4" 'four dpkg package rows reported'
+pyassert "all(r['manager'] == 'apt' and r['source'] == 'repo' and r['scope'] == 'machine' for r in rows if r['id'])" 'all apt package rows have manager=apt source=repo'
+pyassert "any(r['id'] == '' and r['manager'] == 'apt' and r['manager_available'] is True for r in rows) or any(r['id'] and r['manager'] == 'apt' and r['manager_available'] is True for r in rows)" 'apt manager state is carried by its rows'
+pyassert "any(r['id'] == '' and r['manager'] == 'dnf' and r['manager_available'] is False for r in rows)" 'absent dnf has an explicit unavailable state'
 pyassert "len([r for r in rows if r['id'] == 'firefox']) == 1 and [r for r in rows if r['id'] == 'firefox'][0]['available_version'] == '126.0.1' and [r for r in rows if r['id'] == 'firefox'][0]['is_upgradable'] is True" 'firefox row: upgradable with available_version 126.0.1'
 pyassert "len([r for r in rows if r['id'] == 'heldpkg']) == 1 and [r for r in rows if r['id'] == 'heldpkg'][0]['is_upgradable'] is False and [r for r in rows if r['id'] == 'heldpkg'][0]['available_version'] == ''" 'held package NOT upgradable'
 pyassert "rows[0]['pm_available'] is True and rows[0]['pm_version'] == '2.7.14'" 'pm_available=true, pm_version from primary manager (apt)'
-pyassert "list(rows[0].keys()) == ['id','name','version','available_version','is_upgradable','source','manager','scope','pm_available','pm_version','error']" 'row keys in exact schema order'
+pyassert "list(rows[0].keys()) == ['id','name','version','available_version','is_upgradable','source','manager','scope','pm_available','pm_version','error','manager_available','manager_version','manager_error']" 'row keys in exact schema order'
 
 echo '== 2b. fake apt: true origin for the upgradable set only =='
 new_sandbox c2b
@@ -798,9 +803,11 @@ pyassert "any(r['id'] == 'org.mozilla.firefox' and r['manager'] == 'flatpak' and
 pyassert "sum(1 for r in rows if r['id'] == 'org.mozilla.firefox') == 1" 'duplicate user-install flatpak skipped (one row)'
 pyassert "any(r['id'] == 'org.gnome.Calculator' and r['manager'] == 'flatpak' and r['scope'] == 'user' for r in rows)" 'flatpak user install tagged scope=user'
 pyassert "any(r['id'] == 'firefox' and r['manager'] == 'snap' and r['source'] == 'snap' and r['available_version'] == '126.0' and r['is_upgradable'] is True for r in rows)" 'snap row with manager=snap source=snap and new version'
-pyassert "not any(r['id'] in ('core20', 'snapd', 'bare', 'gnome-42-2208') for r in rows)" 'snapd infrastructure snaps skipped'
+pyassert "not any(r['id'] in ('snapd', 'bare') for r in rows)" 'only exact snapd/bare infrastructure snaps skipped'
+pyassert "any(r['id'] == 'core20' and r['manager'] == 'snap' for r in rows) and any(r['id'] == 'gnome-42-2208' and r['manager'] == 'snap' for r in rows)" 'core20 and gnome user/base snaps are retained'
 pyassert "rows[0]['pm_available'] is True and rows[0]['pm_version'] == '6.1.0'" 'pm_version from pacman (highest priority present)'
-pyassert "not any(r['manager'] == 'apt' for r in rows)" 'no apt rows without apt'
+pyassert "not any(r['manager'] == 'apt' and r['id'] for r in rows)" 'no apt PACKAGE rows without apt'
+pyassert "any(r['manager'] == 'apt' and r['id'] == '' and r['manager_available'] is False for r in rows)" 'absent apt has explicit state-only unavailable row'
 
 echo '== 4. pacman AUR pending (yay + OCS_PKGMGR_BUILD_USER) =='
 new_sandbox c4
@@ -953,7 +960,7 @@ mk_brew
 run_collector
 if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
 if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
-pyassert "len(rows) == 3 and all(r['manager'] == 'brew' and r['scope'] == 'machine' for r in rows)" 'all rows have manager=brew scope=machine'
+pyassert "len([r for r in rows if r['id']]) == 3 and all(r['manager'] == 'brew' and r['scope'] == 'machine' for r in rows if r['id'])" 'all brew package rows have manager=brew scope=machine'
 pyassert "any(r['id'] == 'wget' and r['name'] == 'wget' and r['source'] == 'homebrew' and r['version'] == '1.21.4' and r['available_version'] == '1.21.5' and r['is_upgradable'] is True for r in rows)" 'brew formula row with pending version'
 pyassert "any(r['id'] == 'ripgrep' and r['source'] == 'homebrew' and r['is_upgradable'] is False and r['available_version'] == '' for r in rows)" 'up-to-date formula NOT marked upgradable'
 pyassert "any(r['id'] == 'firefox' and r['source'] == 'cask' and r['version'] == '125.0.1' and r['is_upgradable'] is False for r in rows)" 'cask row with source=cask'
@@ -1282,6 +1289,417 @@ run_runner -Mode Install -PackageId org.example.Missing
 if [ $RC -eq 1 ]; then ok 'flatpak Install of an unknown app exits 1'; else bad "flatpak unknown Install exit $RC"; fi
 if contains 'FAILURE exit=1'; then ok 'flatpak unknown Install prints FAILURE exit=1'; else bad "flatpak unknown Install output: $OUT"; fi
 if ! called 'flatpak install -y --noninteractive org.example.Missing'; then ok 'no flatpak install for an unknown app'; else bad 'flatpak install performed for an unknown app'; fi
+
+# ---------------------------------------------------------------- regressions
+mk_dpkg_query_fail() {
+  fake dpkg-query <<'EOS'
+#!/bin/bash
+echo "dpkg-query $*" >> "$FAKE_STATE/calls.log"
+echo 'simulated dpkg database failure' >&2
+exit 1
+EOS
+}
+mk_dpkg_query_malformed() {
+  fake dpkg-query <<'EOS'
+#!/bin/bash
+echo "dpkg-query $*" >> "$FAKE_STATE/calls.log"
+echo 'this is not a tab-separated package row'
+exit 0
+EOS
+}
+mk_dpkg_query_hang() {
+  fake dpkg-query <<'EOS'
+#!/bin/bash
+echo "dpkg-query $*" >> "$FAKE_STATE/calls.log"
+sleep 300
+EOS
+}
+mk_flatpak_upgradeall() {
+  fake flatpak <<'EOS'
+#!/bin/bash
+echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo 'Flatpak 1.14.7'; exit 0 ;;
+  remotes) echo 'flathub'; exit 0 ;;
+  update)
+    case " $* " in
+      *' --no-deploy '*)
+        printf '\tID\tArch\tBranch\tRemote\n\t1.)\torg.example.App\tx86_64\tstable\tflathub\n'
+        exit 0
+        ;;
+      *)
+        [ ! -f "$FAKE_STATE/flatpak-fail" ] || exit 7
+        echo 'flatpak upgrade completed'
+        exit 0
+        ;;
+    esac
+    ;;
+  list|info|remote-info) exit 1 ;;
+esac
+exit 0
+EOS
+}
+mk_apt_get_fail() {
+  fake apt-get <<'EOS'
+#!/bin/bash
+echo "apt-get $*" >> "$FAKE_STATE/calls.log"
+[ "$1" = '--version' ] && { echo 'apt 2.7.14 (amd64)'; exit 0; }
+echo 'simulated apt transaction failure' >&2
+exit 42
+EOS
+}
+mk_systemctl_stuck() {
+  fake systemctl <<'EOS'
+#!/bin/bash
+echo "systemctl $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  is-active) exit 0 ;; # still active, even after stop/kill
+  stop|kill) exit 0 ;;
+esac
+exit 0
+EOS
+}
+mk_yay_hang() {
+  fake yay <<'EOS'
+#!/bin/bash
+echo "yay $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  -Ss) sleep 300 ;;
+  -Qua) exit 0 ;;
+  -S) exit 0 ;;
+esac
+exit 0
+EOS
+}
+mk_flatpak_custom_remote() {
+  fake flatpak <<'EOS'
+#!/bin/bash
+echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo 'Flatpak 1.14.7'; exit 0 ;;
+  remotes) printf 'custom\n'; exit 0 ;;
+  remote-info)
+    [ "$2" = 'custom' ] || exit 1
+    [ "$3" = 'org.example.Custom' ] || exit 1
+    printf 'ID: org.example.Custom\nVersion: 2.0\n'
+    exit 0
+    ;;
+  list|info) exit 1 ;;
+  update) exit 0 ;;
+  install) echo 'installed custom remote app'; exit 0 ;;
+esac
+exit 1
+EOS
+}
+
+echo '== 36. collector provider states and cache safety =='
+new_sandbox c36healthy
+apt_set
+run_collector --no-cache
+pyassert "any(r['manager'] == 'apt' and r['id'] and r['manager_available'] is True and r['manager_version'] == '2.7.14' and r['manager_error'] == '' for r in rows)" 'apt package rows carry complete manager state'
+pyassert "not any(r['manager'] == 'apt' and r['id'] == '' for r in rows)" 'no redundant apt state row beside package rows'
+pyassert "all(any(r['manager'] == m for r in rows) for m in ('apt','dnf','pacman','pkg','flatpak','snap','brew'))" 'complete scan represents every supported provider'
+# Removing the provider is different from a transient failure: a clean sweep
+# must explicitly mark it unavailable.
+rm -f "$BIN/dpkg" "$BIN/dpkg-query" "$BIN/apt" "$BIN/apt-mark" "$BIN/apt-get" "$BIN/apt-cache"
+run_collector --no-cache
+pyassert "any(r['manager'] == 'apt' and r['id'] == '' and r['manager_available'] is False and r['manager_error'] == '' for r in rows)" 'removed apt provider is explicitly unavailable'
+pyassert "not any(r['manager'] == 'apt' and r['id'] for r in rows)" 'removed apt provider has no package rows'
+
+new_sandbox c36transient
+mk_dpkg; mk_dpkg_query_fail; mk_apt_none; mk_apt_mark; mk_apt_get; mk_apt_cache
+run_collector --no-cache
+pyassert "len(rows) == 1 and rows[0]['manager'] == 'apt' and rows[0]['id'] == '' and rows[0]['manager_available'] is True and 'dpkg-query' in rows[0]['manager_error']" 'transient apt failure retains detected state and precise error'
+pyassert "not any(r['manager'] == 'dnf' for r in rows)" 'partial scan does not claim undetected providers are absent'
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'failed scan is not cached'; else bad 'failed scan was cached'; fi
+new_sandbox c36ambiguous
+mk_dpkg; mk_dpkg_query_malformed; mk_apt_none; mk_apt_mark; mk_apt_get; mk_apt_cache
+run_collector --no-cache
+pyassert "any(r['manager'] == 'apt' and 'no parseable' in r['manager_error'] for r in rows)" 'ambiguous package output has a manager-specific error'
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'ambiguous scan is not cached'; else bad 'ambiguous scan was cached'; fi
+
+new_sandbox c36loggrowth
+apt_set
+run_collector --no-cache
+run_collector --no-cache
+if [ "$(find "$LOGS" -maxdepth 1 -type f | wc -l)" -eq 1 ]; then ok 'collector reuses one safely opened fixed log'; else bad 'collector created per-run log files'; fi
+new_sandbox c36concurrent
+apt_set
+( run_collector --no-cache; rc=$?; printf '%s' "$OUT" >"$SB/out1"; echo "$rc" >"$SB/rc1" ) & p1=$!
+( run_collector --no-cache; rc=$?; printf '%s' "$OUT" >"$SB/out2"; echo "$rc" >"$SB/rc2" ) & p2=$!
+wait "$p1"; wait "$p2"
+if [ "$(cat "$SB/rc1")" -eq 0 ] && [ "$(cat "$SB/rc2")" -eq 0 ] && cmp -s "$SB/out1" "$SB/out2"; then ok 'concurrent collectors return identical valid scans'; else bad 'concurrent collector output mismatch'; fi
+if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$CACHE/last-scan.json" 2>/dev/null; then ok 'concurrent cache replacement leaves valid JSON'; else bad 'concurrent cache is invalid'; fi
+if [ -z "$(find "$CACHE" -maxdepth 1 -name '.last-scan.json.*' -print)" ]; then ok 'concurrent cache writes leave no shared temp file'; else bad 'cache temp file leaked'; fi
+
+echo '== 37. multi-manager UpgradeAll and APT safety =='
+new_sandbox c37both
+apt_set; mk_flatpak_upgradeall
+run_runner -Mode UpgradeAll
+if [ $RC -eq 0 ] && contains 'SUCCESS: apt,flatpak UpgradeAll completed'; then ok 'UpgradeAll runs every applicable manager'; else bad "multi-manager UpgradeAll output: $OUT (rc=$RC)"; fi
+if called 'apt-get -y --no-remove upgrade' && called 'flatpak update -y --noninteractive'; then ok 'both provider upgrades were invoked'; else bad 'one provider upgrade was skipped'; fi
+if called 'Dpkg::Options::=--force-confdef' && called 'Dpkg::Options::=--force-confold' && ! called 'dist-upgrade'; then ok 'APT uses non-removing upgrade and explicit conffile policy'; else bad 'APT upgrade policy is missing or unsafe'; fi
+new_sandbox c37hint
+apt_set; mk_flatpak_upgradeall
+run_runner -Mode UpgradeAll -Manager flatpak
+if [ $RC -eq 0 ] && contains 'SUCCESS: flatpak UpgradeAll completed' && ! called 'apt list' && ! called 'apt-get'; then ok 'explicit -Manager restricts UpgradeAll'; else bad "manager-restricted UpgradeAll: $OUT"; fi
+new_sandbox c37second
+mk_dpkg; mk_dpkg_query; mk_apt_none; mk_apt_mark; mk_apt_get; mk_apt_cache; mk_flatpak_upgradeall
+run_runner -Mode UpgradeAll
+if [ $RC -eq 0 ] && called 'flatpak update -y --noninteractive' && ! contains 'ALREADY-UP-TO-DATE'; then ok 'later provider updates are not hidden by first up-to-date manager'; else bad "later provider was skipped: $OUT"; fi
+new_sandbox c37failure
+apt_set; mk_apt_get_fail; mk_flatpak_upgradeall
+run_runner -Mode UpgradeAll
+if [ $RC -eq 1 ] && contains 'FAILURE exit=42' && called 'flatpak update -y --noninteractive'; then ok 'UpgradeAll aggregates failure but continues later providers'; else bad "UpgradeAll failure aggregation: $OUT (rc=$RC)"; fi
+if grep -q 'FAILURE exit=42' "$ERRF"; then ok 'failure marker and log tail reach agent stderr'; else bad 'failure marker missing from stderr'; fi
+new_sandbox c37reboot
+apt_set; mk_flatpak_upgradeall
+touch "$SB/no-reboot"
+run_runner -Mode UpgradeAll
+if [ $RC -eq 194 ] && contains 'REBOOT-REQUIRED' && grep -q 'REBOOT-REQUIRED' "$ERRF"; then ok 'Unix reboot status is 194 (3010 mod 256); stderr marker is authoritative'; else bad "reboot marker/status missing (rc=$RC out=$OUT)"; fi
+new_sandbox c37absent
+apt_set
+run_runner -Mode Upgrade -PackageId newpkg -Manager apt
+if [ $RC -eq 1 ] && contains 'FAILURE' && ! called 'apt-get install -y --only-upgrade newpkg'; then ok 'APT upgrade of an uninstalled package fails before transaction'; else bad "absent APT upgrade reported success: $OUT"; fi
+
+new_sandbox c37customremote
+mk_flatpak_custom_remote
+run_runner -Mode Install -PackageId org.example.Custom -Manager flatpak
+if [ $RC -eq 0 ] && called 'flatpak remote-info custom org.example.Custom' && ! called 'flatpak remote-info flathub'; then ok 'Flatpak probes use configured non-flathub remotes'; else bad "custom Flatpak remote was not used: $OUT"; fi
+
+echo '== 38. timeout, stop, and secure-directory regressions =='
+new_sandbox c38fast
+apt_set
+rm -f "$BIN/timeout"
+T0=$(date +%s); run_runner -Mode Install -PackageId 7zip -Manager apt; T1=$(date +%s)
+if [ $RC -eq 0 ] && [ $((T1-T0)) -le 2 ] && [ ! -s "$ERRF" ]; then ok 'fast command without timeout returns immediately with clean success stderr'; else bad "fast no-timeout command failed or hung: $OUT"; fi
+new_sandbox c38hang
+mk_snap
+rm -f "$BIN/timeout"
+T0=$(date +%s); run_runner -Mode UpgradeAll -Manager snap -TimeoutSeconds 2; T1=$(date +%s)
+if [ $RC -eq 1 ] && contains 'FAILURE exit=124' && [ $((T1-T0)) -le 5 ] && grep -q 'FAILURE exit=124' "$ERRF"; then ok 'hanging command without timeout is killed and reported on stderr'; else bad "no-timeout watchdog failed: $OUT"; fi
+new_sandbox c38collectorhang
+mk_dpkg; mk_dpkg_query_hang; mk_apt_none; mk_apt_mark; mk_apt_get; mk_apt_cache
+rm -f "$BIN/timeout"
+export OCS_PKGMGR_TIMEOUT=2
+T0=$(date +%s); run_collector --no-cache; T1=$(date +%s)
+unset OCS_PKGMGR_TIMEOUT
+if [ $RC -eq 0 ] && [ $((T1-T0)) -le 5 ] && is_single_line_json "$OUT" && pyassert "any('dpkg-query' in r['manager_error'] for r in rows)" 'collector watchdog reports timeout'; then ok 'collector no-timeout hang is bounded without pipe inheritance'; else bad 'collector no-timeout watchdog hung or lost JSON'; fi
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'timed-out collector scan is not cached'; else bad 'timed-out collector scan was cached'; fi
+new_sandbox c38aur
+mk_pacman_aur; mk_yay_hang
+BUILD_USER=builder
+T0=$(date +%s); run_runner -Mode Install -PackageId yay-thing -TimeoutSeconds 2; T1=$(date +%s)
+BUILD_USER=""
+if [ $RC -eq 1 ] && [ $((T1-T0)) -le 5 ] && called 'yay -Ss'; then ok 'AUR helper honors TimeoutSeconds'; else bad "AUR helper ignored timeout: $OUT"; fi
+new_sandbox c38stop
+apt_set; mk_systemctl_stuck
+fake sleep <<'EOS'
+#!/bin/bash
+exit 0
+EOS
+run_runner -Mode Install -PackageId 7zip -StopServices svc-a
+if [ $RC -eq 1 ] && ! called 'apt-get -y install 7zip' && grep -q 'still active' "$LOGS"/pkgmgr-action-*.log; then ok 'StopServices aborts when service remains active'; else bad "stuck service did not abort: $OUT"; fi
+for mode in 0755 0705 0775 0777; do
+  new_sandbox "c38mode$mode"
+  mk_dpkg; mk_dpkg_query; mk_apt_none; mk_apt_mark; mk_apt_get; mk_apt_cache
+  chmod "$mode" "$LOGS"
+  run_runner -Mode UpgradeAll -Manager apt
+  case "$mode" in
+    0755|0705)
+      if [ $RC -eq 0 ] && contains 'ALREADY-UP-TO-DATE'; then ok "log mode $mode is owner-safe"; else bad "safe log mode $mode rejected: $OUT"; fi
+      ;;
+    *)
+      if [ $RC -eq 1 ] && contains 'secure logging unavailable' && ! called 'apt list'; then ok "log mode $mode fails closed before changes"; else bad "unsafe log mode $mode was accepted: $OUT"; fi
+      ;;
+  esac
+done
+new_sandbox c38symlink
+mk_dpkg; mk_dpkg_query; mk_apt_none; mk_apt_mark; mk_apt_get; mk_apt_cache
+mv "$LOGS" "$SB/real-logs"
+ln -s "$SB/real-logs" "$LOGS"
+run_runner -Mode UpgradeAll -Manager apt
+if [ $RC -eq 1 ] && contains 'secure logging unavailable' && ! called 'apt list'; then ok 'symlink log directory fails closed'; else bad 'symlink log directory was followed'; fi
+new_sandbox c38collectorlog
+apt_set
+chmod 0777 "$LOGS"
+run_collector --no-cache
+pyassert "'secure logging unavailable' in rows[0]['error']" 'collector refuses an insecure log directory'
+if ! called 'dpkg-query' && [ ! -e "$CACHE/last-scan.json" ]; then ok 'insecure collector log prevents scan and cache'; else bad 'collector scanned despite insecure log'; fi
+
+echo '== 39. brew prerelease comparison =='
+new_sandbox c39versions
+python3 - "$RUNNER" "$SB/version-functions.sh" <<'PY'
+from pathlib import Path
+import sys
+s=Path(sys.argv[1]).read_text()
+a=s.index('brew_numeric_compare() {')
+b=s.index('\nversion_ge() {',a)+1
+Path(sys.argv[2]).write_text(s[a:b])
+PY
+. "$SB/version-functions.sh"
+if brew_version_ge 1.2.3 1.2.3-beta; then ok 'brew release is newer than its prerelease'; else bad 'brew prerelease ordering is wrong'; fi
+if ! brew_version_ge 1.2.3-beta 1.2.3; then ok 'brew prerelease is older than release'; else bad 'brew prerelease compared as newer'; fi
+if brew_version_ge 1.2.3-beta.10 1.2.3-beta.2; then ok 'brew prerelease numeric segments compare naturally'; else bad 'brew prerelease numeric comparison failed'; fi
+if brew_version_ge 1.2.3_1 1.2.3 && brew_version_ge 1.2.3 1.2.3.0; then ok 'brew revisions and trailing zero segments compare correctly'; else bad 'brew revision comparison failed'; fi
+
+
+echo '== 40. runner token validation and path-traversal rejection =='
+new_sandbox c40tokens
+mk_apt_get
+fake apt-cache <<'EOF'
+#!/bin/bash
+echo "apt-cache $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "policy" ]; then
+  printf '%s:\n' "$2"
+  printf '  Installed: (none)\n  Candidate: 1.0\n'
+  exit 0
+fi
+exit 1
+EOF
+long255=$(python3 -c 'print("a" * 255)')
+long256=$(python3 -c 'print("a" * 256)')
+for token in '-y' '--purge' '~root' '../../tmp/x' '@../..' '@scope/../x' '@scope/.' '/tmp/x' '../tmp/x' '..\tmp\x' '@scope\pkg' '@scope/pkg/extra' '@scope//pkg' '@/pkg' '@scope/' '.' '..' '@scope' '@' '@@scope/package' '@scope/@package' '@scope/-package' '@scope/~package' '@./pkg' '@../pkg' '@scope/..' "$long256"; do
+  : >"$STATE/calls.log"; : >"$ERRF"
+  run_runner -Mode Install -PackageId "$token" -Manager apt
+  if [ $RC -eq 2 ] && contains 'FAILURE exit=2' && grep -q 'FAILURE exit=2' "$ERRF" && [ ! -s "$STATE/calls.log" ]; then
+    ok "unsafe PackageId [$token] exits 2 before any manager call"
+  else
+    bad "unsafe PackageId [$token] was accepted or reached a manager (rc=$RC out=$OUT)"
+  fi
+done
+for token in '@scope/pkg' 'name+test' 'name:test' 'name~test' 'name@test' '.pkg' "$long255"; do
+  : >"$STATE/calls.log"; : >"$ERRF"
+  run_runner -Mode Install -PackageId "$token" -Manager apt
+  if [ $RC -eq 0 ] && contains 'SUCCESS' && [ ! -s "$ERRF" ] && called "apt-get -y install $token"; then
+    ok "valid PackageId [$token] is preserved through the manager call"
+  else
+    bad "valid PackageId [$token] was rejected or changed (rc=$RC out=$OUT)"
+  fi
+done
+for token in '-y' '--purge' '~root' '../svc' '@scope/pkg' '..\svc' '.' '..' 'name+test' 'name:test' 'name~test' 'name@test' 'approved@+:~' '@svc' '.svc' "$long256"; do
+  : >"$STATE/calls.log"; : >"$ERRF"
+  run_runner -Mode Install -PackageId 7zip -Manager apt -StopServices "$token"
+  if [ $RC -eq 2 ] && contains 'FAILURE exit=2' && grep -q 'FAILURE exit=2' "$ERRF" && [ ! -s "$STATE/calls.log" ]; then
+    ok "unsafe StopServices token [$token] exits 2 before any manager call"
+  else
+    bad "unsafe StopServices token [$token] was accepted or reached a manager (rc=$RC out=$OUT)"
+  fi
+done
+mk_systemctl
+for token in 'svc' 'name-test' 'name_test' 'name.test' 'Name123' "$long255"; do
+  : >"$STATE/calls.log"; : >"$ERRF"
+  run_runner -Mode Install -PackageId 7zip -Manager apt -StopServices "$token"
+  if [ $RC -eq 0 ] && contains 'SUCCESS' && [ ! -s "$ERRF" ] && called "systemctl stop $token"; then
+    ok "valid StopServices token [$token] is not silently skipped"
+  else
+    bad "valid StopServices token [$token] was rejected or skipped (rc=$RC out=$OUT)"
+  fi
+done
+
+
+echo '== 41. shared runner/collector token contract vectors =='
+contract255=$(python3 -c 'print("a" * 255)')
+contract256=$(python3 -c 'print("a" * 256)')
+scoped255=$(python3 -c 'print("@" + "s" * 121 + "/" + "p" * 132)')
+scoped256=$(python3 -c 'print("@" + "s" * 122 + "/" + "p" * 132)')
+run_package_contract_vectors() {
+  local label=$1 token shown
+  for token in 'pkg' 'name+test' 'name:test' 'name~test' 'name@test' '@scope/pkg' '@scope.name/pkg.name' '.pkg' "$contract255" "$scoped255"; do
+    shown=$(printf '%q' "$token"); [ ${#shown} -le 60 ] || shown="${shown:0:57}..."
+    if valid_package_token "$token"; then ok "$label accepts package [$shown]"; else bad "$label rejects valid package [$shown]"; fi
+  done
+  for token in '' "$contract256" "$scoped256" '-y' '--purge' '~root' '/tmp/x' '../tmp/x' '../../tmp/x' '..\tmp\x' '@scope\pkg' '@scope' '@' '@@scope/package' '@scope/@package' '@scope/-package' '@scope/~package' '@scope/pkg/extra' '@scope//pkg' '@/pkg' '@scope/' '@../..' '@scope/../x' '@scope/.' '@scope/..' '@./pkg' '@../pkg' '.' '..' 'name space' $'name\n' 'päckage'; do
+    shown=$(printf '%q' "$token"); [ ${#shown} -le 60 ] || shown="${shown:0:57}..."
+    if valid_package_token "$token"; then bad "$label accepts invalid package [$shown]"; else ok "$label rejects package [$shown]"; fi
+  done
+}
+run_service_contract_vectors() {
+  local label=$1 token shown
+  for token in 'svc' 'name-test' 'name_test' 'name.test' 'Name123' "$contract255"; do
+    shown=$(printf '%q' "$token"); [ ${#shown} -le 60 ] || shown="${shown:0:57}..."
+    if valid_service_token "$token"; then ok "$label accepts service [$shown]"; else bad "$label rejects valid service [$shown]"; fi
+  done
+  for token in '' "$contract256" '-svc' '~svc' '.svc' '.' '..' '@svc' 'name+test' 'name:test' 'name~test' 'name@test' 'approved@+:~' '@scope/pkg' '../svc' '/svc' '..\svc' 'name space' $'name\n' 'svc*'; do
+    shown=$(printf '%q' "$token"); [ ${#shown} -le 60 ] || shown="${shown:0:57}..."
+    if valid_service_token "$token"; then bad "$label accepts invalid service [$shown]"; else ok "$label rejects service [$shown]"; fi
+  done
+}
+extract_between() { # file output start-marker end-marker
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+a = s.index(sys.argv[3])
+b = s.index(sys.argv[4], a + len(sys.argv[3]))
+Path(sys.argv[2]).write_text(s[a:b])
+PY
+}
+extract_between "$RUNNER" "$SB/contract-runner-package.sh" 'valid_package_segment() {' 'valid_service_token() {'
+. "$SB/contract-runner-package.sh"
+run_package_contract_vectors 'Linux runner'
+extract_between "$RUNNER" "$SB/contract-runner-service.sh" 'valid_service_token() {' 'validate_runner_tokens() {'
+. "$SB/contract-runner-service.sh"
+run_service_contract_vectors 'Linux runner'
+extract_between "$COLLECTOR" "$SB/contract-collector-package.sh" 'valid_package_segment() {' 'add_row() {'
+. "$SB/contract-collector-package.sh"
+run_package_contract_vectors 'Linux collector'
+
+
+echo '== 42. collector package-ID enforcement and legacy-cache rejection =='
+new_sandbox c42rows
+fake brew <<'EOF'
+#!/bin/bash
+echo "brew $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo 'Homebrew 4.2.21'; exit 0 ;;
+  info) printf '{"formulae":[]}\n'; exit 0 ;;
+  outdated) exit 0 ;;
+  list)
+    for arg in "$@"; do [ "$arg" = '--cask' ] && exit 0; done
+    printf '%s\n' \
+      'name+test 1.0' 'name:test 1.0' 'name~test 1.0' 'name@test 1.0' \
+      '@scope/pkg 1.0' '@scope.name/pkg.name 1.0' '.pkg 1.0' \
+      '@@scope/package 1.0' '@scope/@package 1.0' '@scope 1.0' '../bad 1.0'
+    exit 0
+    ;;
+esac
+exit 1
+EOF
+run_collector --no-cache
+pyassert "all(any(r['id'] == x for r in rows) for x in ('name+test','name:test','name~test','name@test','@scope/pkg','@scope.name/pkg.name','.pkg'))" 'collector emits every valid special/scoped package ID'
+pyassert "not any(r['id'] in ('@@scope/package','@scope/@package','@scope','../bad') for r in rows)" 'collector omits every unsafe package ID row'
+pyassert "any(r['manager'] == 'brew' and 'unsafe package id' in r['manager_error'] for r in rows)" 'unsafe collector ID makes provider state explicitly ambiguous'
+pyassert "not any(r['manager'] in ('apt','dnf','pacman','pkg','flatpak','snap') for r in rows)" 'ambiguous collector scan does not claim other providers absent'
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'collector scan with unsafe IDs is not cached'; else bad 'unsafe collector scan was cached'; fi
+
+new_sandbox c42cache
+apt_set
+run_collector --no-cache
+for badid in '../bad' 7; do
+  python3 - "$CACHE/last-scan.json" "$badid" <<'PY'
+import json, sys
+p = sys.argv[1]
+rows = json.load(open(p))
+bad = sys.argv[2]
+value = 7 if bad == '7' else bad
+for row in rows:
+    if row.get('id'):
+        row['id'] = value
+        break
+with open(p, 'w') as f:
+    json.dump(rows, f, separators=(',', ':'))
+PY
+  : >"$STATE/calls.log"
+  run_collector
+  if called 'dpkg-query'; then
+    ok "legacy cache ID [$badid] triggers a fresh scan"
+  else
+    bad "legacy cache ID [$badid] was reused instead of rescanned"
+  fi
+  pyassert "not any(r['id'] == '../bad' or r['id'] == 7 for r in rows)" "legacy cache ID [$badid] is absent from fresh output"
+done
+
 
 # -------------------------------------------------------------------- summary
 echo

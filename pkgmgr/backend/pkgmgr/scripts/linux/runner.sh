@@ -20,12 +20,17 @@
 #   3010  reboot required (/var/run/reboot-required present, or for pacman:
 #         the linux kernel package was in the upgraded set)
 #   1     failure (log tail included in the summary)
-#   2     no supported package manager
+#   2     no supported package manager / unsafe server-supplied token
+#
+# Unix exit statuses are only eight bits: requesting exit 3010 is observed by
+# a Unix agent as 194 (3010 modulo 256), NOT as numeric 3010.  The bounded
+# REBOOT-REQUIRED summary mirrored to stderr is therefore authoritative on
+# Linux; direct callers also receive it on stdout.
 #
 # Manager resolution for Install/Upgrade: -Manager if given, else probe in the
 # order apt, dnf, pacman, flatpak, snap, pkg, brew (apt-cache policy -> apt;
-# dnf info; pacman -Si; flatpak remote-info flathub; snap info; pkg info;
-# brew info). For UpgradeAll the first installed manager in the same order wins.
+# dnf info; pacman -Si; flatpak remote-info on configured remotes; snap info; pkg info;
+# brew info). UpgradeAll checks every available manager unless -Manager restricts it.
 #
 # Uninstall/Reinstall: -Manager if given, else the first manager (same probe
 # order apt, dnf, pacman, flatpak, snap, pkg, brew) that has the package
@@ -65,6 +70,7 @@
 # at start. Everything but the final summary line goes to the log file.
 
 set -u
+umask 077
 
 # ------------------------------------------------------------------ defaults
 MODE=""
@@ -111,42 +117,204 @@ case "$RETENTION_DAYS" in ''|*[!0-9]*) RETENTION_DAYS=30 ;; esac
 
 # ------------------------------------------------------------------ logging
 LOG_DIR="${PKG_LOG_DIR:-/var/lib/ocs-pkgmgr/logs}"
-if ! mkdir -p "$LOG_DIR" 2>/dev/null; then
-  LOG_DIR="/tmp"
+LOG_FILE=""
+RUN_TMP_DIR=""
+TIMEOUT_AVAILABLE=1
+
+# Never use an attacker-controlled fallback directory.  The effective owner
+# must match our UID (root-owned for a root agent), and no group/other write
+# bit is accepted.  Root additionally requires a private directory when the
+# path is in a temporary directory.
+secure_dir() {
+  local d=$1 private_check
+  [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || return 1
+  [ -z "$(find "$d" -maxdepth 0 -perm /022 -print 2>/dev/null)" ] || return 1
+  if [ "$EUID" -eq 0 ]; then
+    case "$d" in
+      /tmp|/tmp/*|/var/tmp|/var/tmp/*|"${TMPDIR:-/nonexistent}"|"${TMPDIR:-/nonexistent}"/*)
+        private_check=$(find "$d" -maxdepth 0 -perm /077 -print 2>/dev/null)
+        [ -z "$private_check" ] || return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+setup_logging() {
+  if [ -e "$LOG_DIR" ] || [ -L "$LOG_DIR" ]; then
+    secure_dir "$LOG_DIR" || return 1
+  else
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 1
+    secure_dir "$LOG_DIR" || return 1
+  fi
+  # Unique files prevent concurrent actions from sharing a log.  Retention
+  # below bounds the number of files; mktemp also prevents symlink clobbering.
+  LOG_FILE=$(mktemp "$LOG_DIR/pkgmgr-action-$(date +%Y%m%d-%H%M%S)-XXXXXX.log" 2>/dev/null) || return 1
+  [ -f "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -O "$LOG_FILE" ] || return 1
+  exec 3>>"$LOG_FILE" 2>/dev/null || return 1
+  exec 2>&3
+  return 0
+}
+
+# This is deliberately before validation, probes, process stops, or changes.
+exec 4>&2
+
+if ! setup_logging; then
+  printf 'FAILURE exit=1: secure logging unavailable; action refused\n'
+  printf 'FAILURE exit=1: secure logging unavailable; action refused\n' >&4
+  exit 1
 fi
-LOG_FILE="$LOG_DIR/pkgmgr-action-$(date +%Y%m%d-%H%M%S).log"
 
-# stray stderr goes to the log, never to the agent
-exec 2>>"$LOG_FILE"
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&3; }
 
-log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE"; }
-
-# purge action logs older than the retention window (only when the log
-# directory is actually writable - the purge needs write access to delete)
+# purge action logs older than the retention window (only in the verified
+# directory); the current unique log is never a predictable shared file.
 if [ -w "$LOG_DIR" ]; then
   find "$LOG_DIR" -maxdepth 1 -type f -name 'pkgmgr-action-*.log' \
     -mtime +"$((RETENTION_DAYS - 1))" -delete 2>/dev/null
 fi
 
-log_tail() { tail -n 10 "$LOG_FILE" 2>/dev/null | tr '\n' ' ' | tr -s ' '; }
+log_tail() {
+  local text
+  text=$(tail -n 10 "$LOG_FILE" 2>/dev/null | tr '\n' ' ' | tr -s ' ')
+  if [ ${#text} -gt 2000 ]; then printf '%s...' "${text:0:2000}"; else printf '%s' "$text"; fi
+}
 
-# finish_failure <label> <exit-code>: final FAILURE summary (with log tail)
+bounded_summary() {
+  local text=$1
+  text=$(printf '%s' "$text" | tr '\r\n' '  ')
+  if [ ${#text} -gt 4000 ]; then printf '%s...' "${text:0:4000}"; else printf '%s' "$text"; fi
+}
+
+# Nonzero agent results consume stderr, while direct callers still receive
+# the traditional stdout summary.  Success paths do not use this helper.
+emit_result_summary() {
+  local text
+  text=$(bounded_summary "$1")
+  printf '%s\n' "$text"
+  printf '%s\n' "$text" >&4
+}
+
 finish_failure() {
-  local label=$1 code=$2
+  local label=$1 code=$2 summary
   log "action failed (exit $label)"
-  printf 'FAILURE exit=%s: %s\n' "$label" "$(log_tail)"
+  summary=$(printf 'FAILURE exit=%s: %s' "$label" "$(log_tail)")
+  emit_result_summary "$summary"
   exit "$code"
 }
 
-# run under timeout; stderr -> log, stdout to the caller
+# Every execution is bounded.  coreutils timeout gets a kill-after grace
+# period; the fallback uses a private watchdog directory and kills/reaps the
+# complete process group.  There is intentionally no direct, untimed fallback.
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_AVAILABLE=1
+else
+  TIMEOUT_AVAILABLE=0
+  RUN_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ocs-pkgmgr-runner.XXXXXX" 2>/dev/null) || {
+    log 'cannot create private timeout directory'
+    finish_failure 1 1
+  }
+  if ! secure_dir "$RUN_TMP_DIR"; then
+    rm -rf "$RUN_TMP_DIR" 2>/dev/null
+    log 'unsafe timeout directory; action refused'
+    finish_failure 1 1
+  fi
+  log "warning: coreutils timeout not found - using process-group watchdog"
+fi
+
+cleanup_runner() {
+  [ -z "$RUN_TMP_DIR" ] || rm -rf "$RUN_TMP_DIR" 2>/dev/null
+}
+trap cleanup_runner EXIT
+
+stop_watchdog() { # watchdog-pid sleep-pid-file
+  local wdpid=$1 sleep_file=$2 spid=""
+  if [ -r "$sleep_file" ]; then
+    read -r spid <"$sleep_file" 2>/dev/null || spid=""
+    case "$spid" in ''|*[!0-9]*) ;; *) kill -KILL "$spid" 2>/dev/null ;; esac
+  fi
+  kill -TERM "$wdpid" 2>/dev/null
+  kill -TERM -- "-$wdpid" 2>/dev/null
+  kill -KILL -- "-$wdpid" 2>/dev/null
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -KILL -P "$wdpid" 2>/dev/null
+  fi
+  kill -KILL "$wdpid" 2>/dev/null
+  wait "$wdpid" 2>/dev/null
+  if [ -r "$sleep_file" ]; then
+    read -r spid <"$sleep_file" 2>/dev/null || spid=""
+    case "$spid" in ''|*[!0-9]*) ;; *) kill -KILL "$spid" 2>/dev/null ;; esac
+  fi
+}
+
+# run_timed CAPTURE SECS CMD...; CAPTURE=1 combines stderr into stdout for
+# op(), CAPTURE=0 sends stderr to the already-open log descriptor.
+run_timed() {
+  local capture=$1 secs=$2
+  shift 2
+  if [ "$TIMEOUT_AVAILABLE" -eq 1 ]; then
+    if [ "$capture" -eq 1 ]; then
+      timeout --kill-after=5 "$secs" "$@" 2>&1
+    else
+      timeout --kill-after=5 "$secs" "$@" 2>&3
+    fi
+    return $?
+  fi
+  [ -n "$RUN_TMP_DIR" ] || return 125
+  local pid wdpid rc flag sleep_file spid src
+  flag=$(mktemp "$RUN_TMP_DIR/flag.XXXXXX" 2>/dev/null) || return 125
+  rm -f "$flag"
+  sleep_file="$flag.sleep"
+  set -m
+  if [ "$capture" -eq 1 ]; then
+    "$@" 2>&1 &
+  else
+    "$@" 2>&3 &
+  fi
+  pid=$!
+  (
+    spid=""
+    trap '[ -n "$spid" ] && kill -KILL "$spid" 2>/dev/null; [ -n "$spid" ] && wait "$spid" 2>/dev/null; rm -f "$sleep_file"' EXIT
+    trap 'exit 0' TERM INT
+    sleep "$secs" </dev/null >/dev/null 2>&3 &
+    spid=$!
+    printf '%s\n' "$spid" >"$sleep_file"
+    wait "$spid" 2>/dev/null
+    src=$?
+    spid=""
+    [ "$src" -eq 0 ] || exit 0
+    if kill -TERM -- "-$pid" 2>/dev/null; then
+      : >"$flag"
+      sleep 2 </dev/null >/dev/null 2>&3 &
+      spid=$!
+      printf '%s\n' "$spid" >"$sleep_file"
+      wait "$spid" 2>/dev/null
+      spid=""
+      kill -KILL -- "-$pid" 2>/dev/null
+    fi
+  ) </dev/null >/dev/null 2>&3 &
+  wdpid=$!
+  set +m
+  wait "$pid"; rc=$?
+  stop_watchdog "$wdpid" "$sleep_file"
+  if [ -e "$flag" ]; then
+    rm -f "$flag" "$sleep_file"
+    return 124
+  fi
+  rm -f "$flag" "$sleep_file"
+  return "$rc"
+}
+
 tmo() { # tmo <seconds> <command...>
   local secs=$1
   shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "$secs" "$@" 2>>"$LOG_FILE"
-  else
-    "$@" 2>>"$LOG_FILE"
-  fi
+  run_timed 0 "$secs" "$@"
+}
+
+tmo_capture() { # tmo_capture <seconds> <command...>
+  local secs=$1
+  shift
+  run_timed 1 "$secs" "$@"
 }
 
 # run one package-manager operation; captures stdout AND stderr (errors like
@@ -156,20 +324,81 @@ OP_RC=0 OP_OUT=""
 op() {
   local out rc
   log "exec: $*"
-  if command -v timeout >/dev/null 2>&1; then
-    out=$(timeout "$TIMEOUT_SECONDS" "$@" 2>&1)
-  else
-    out=$("$@" 2>&1)
-  fi
+  out=$(tmo_capture "$TIMEOUT_SECONDS" "$@")
   rc=$?
-  if [ -n "$out" ]; then printf '%s\n' "$out" >>"$LOG_FILE"; fi
+  if [ -n "$out" ]; then printf '%s\n' "$out" >&3; fi
   OP_RC=$rc
   OP_OUT=$out
   log "exit code: $rc"
-  return $rc
+  return "$rc"
+}
+
+valid_package_segment() {
+  # Package segments use [A-Za-z0-9._+:~@-]+, but leading @ is reserved for
+  # the scoped form's delimiter and option/tilde/path prefixes are forbidden.
+  case "$1" in
+    ''|.|..|-*|~*|@*|*/*|*[!A-Za-z0-9._+:~@-]*) return 1 ;;
+  esac
+  return 0
+}
+valid_package_token() {
+  local token=$1 rest scope package
+  [ -n "$token" ] && [ ${#token} -le 255 ] || return 1
+  # Two forms only: an ordinary slash-free token, or @scope/package with
+  # exactly one slash and two nonempty safe segments.  Backslashes, dot
+  # segments, arbitrary paths and leading @ in any segment are rejected.
+  case "$token" in
+    */*)
+      case "$token" in @*/*) ;; *) return 1 ;; esac
+      rest=${token#@}
+      scope=${rest%%/*}
+      package=${rest#*/}
+      case "$package" in */*) return 1 ;; esac
+      valid_package_segment "$scope" && valid_package_segment "$package"
+      return $?
+      ;;
+    *) valid_package_segment "$token" ;;
+  esac
+}
+valid_service_token() {
+  # Deliberately independent of the broader package validator: the common
+  # process/service subset is only [A-Za-z0-9_.-]+, max 255, with no leading
+  # dot, dash or tilde.  Whitespace, slashes, backslashes and @ + : ~ fail.
+  local token=$1
+  [ -n "$token" ] && [ ${#token} -le 255 ] || return 1
+  case "$token" in
+    .*|-*|~*|*[!A-Za-z0-9_.-]*) return 1 ;;
+  esac
+  return 0
+}
+validate_runner_tokens() {
+  local svc old_ifs="$IFS"
+  if [ -n "$PACKAGE_ID" ] && ! valid_package_token "$PACKAGE_ID"; then
+    log 'FAILURE: unsafe PackageId token'
+    return 1
+  fi
+  if [ -n "$STOP_SERVICES" ]; then
+    IFS=','
+    for svc in $STOP_SERVICES; do
+      IFS="$old_ifs"
+      svc=$(printf '%s' "$svc" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+      if [ -n "$svc" ] && ! valid_service_token "$svc"; then
+        log 'FAILURE: unsafe StopServices token'
+        IFS="$old_ifs"
+        return 1
+      fi
+      IFS=','
+    done
+    IFS="$old_ifs"
+  fi
+  return 0
 }
 
 # ---------------------------------------------------------------- validation
+if ! validate_runner_tokens; then
+  finish_failure 2 2
+fi
+
 MODE_LC=$(printf '%s' "$MODE" | tr '[:upper:]' '[:lower:]')
 case "$MODE_LC" in
   install|upgrade|upgradeall|uninstall|reinstall) ;;
@@ -189,6 +418,11 @@ esac
 
 PROBE_TIMEOUT=$TIMEOUT_SECONDS
 [ "$PROBE_TIMEOUT" -gt 120 ] && PROBE_TIMEOUT=120
+
+# Keep every apt transaction non-interactive and deterministic about locally
+# modified conffiles.  These options are appended to each apt-get operation so
+# existing callers and logs retain the operation prefix.
+APT_DPKG_OPTS=(-o 'Dpkg::Options::=--force-confdef' -o 'Dpkg::Options::=--force-confold')
 
 log "=== pkgmgr runner start (pid $$) ==="
 log "mode=$MODE package_id=$PACKAGE_ID manager=${MANAGER_ARG:-auto} timeout=${TIMEOUT_SECONDS}s retention=${RETENTION_DAYS}d"
@@ -270,16 +504,58 @@ manager_available() { # command -v on the manager's main binary
 }
 
 aur_call() { # run yay as the configured build user (NEVER as root)
+  # AUR helpers honor the same server-supplied budget as every other action;
+  # a hard-coded 120 second timeout could otherwise outlive the requested one.
   if [ "$(id -u)" -eq 0 ]; then
     if command -v runuser >/dev/null 2>&1; then
-      tmo 120 runuser -u "$OCS_PKGMGR_BUILD_USER" -- yay "$@"
+      tmo "$TIMEOUT_SECONDS" runuser -u "$OCS_PKGMGR_BUILD_USER" -- yay "$@"
     else
       log "runuser not found - cannot run yay as build user"
       return 1
     fi
   else
-    tmo 120 yay "$@"
+    tmo "$TIMEOUT_SECONDS" yay "$@"
   fi
+}
+
+FLATPAK_REMOTES_LOADED=0
+FLATPAK_REMOTES=""
+load_flatpak_remotes() {
+  [ "$FLATPAK_REMOTES_LOADED" -eq 0 ] || return 0
+  local out rc line
+  out=$(tmo "$PROBE_TIMEOUT" flatpak remotes --columns=name); rc=$?
+  FLATPAK_REMOTES=""
+  if [ $rc -eq 0 ]; then
+    while IFS= read -r line; do
+      line=$(printf '%s' "$line" | awk '{print $1}')
+      case "$line" in ''|Name|name|NAME) continue ;; esac
+      if [ -z "$FLATPAK_REMOTES" ]; then FLATPAK_REMOTES=$line; else FLATPAK_REMOTES="$FLATPAK_REMOTES $line"; fi
+    done <<<"$out"
+  fi
+  # Older flatpak versions may not support --columns=name.  An empty or
+  # unreadable enumeration gets one logged compatibility fallback; when
+  # remotes are listed, only those configured remotes are queried.
+  if [ -z "$FLATPAK_REMOTES" ]; then
+    FLATPAK_REMOTES="flathub"
+    log "flatpak: remote enumeration unavailable/empty (exit $rc) - trying flathub as compatibility fallback"
+  else
+    log "flatpak: configured remotes: $FLATPAK_REMOTES"
+  fi
+  FLATPAK_REMOTES_LOADED=1
+}
+
+flatpak_remote_info() { # <id>: print the first successful configured-remote info
+  local pid=$1 remote out rc
+  load_flatpak_remotes
+  for remote in $FLATPAK_REMOTES; do
+    out=$(tmo "$PROBE_TIMEOUT" flatpak remote-info "$remote" "$pid"); rc=$?
+    if [ $rc -eq 0 ]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    log "flatpak: remote-info $remote $pid failed (exit $rc) - trying next configured remote"
+  done
+  return 1
 }
 
 probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
@@ -312,9 +588,8 @@ probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
       ;;
     flatpak)
       # `flatpak info` only knows INSTALLED apps, so Install could never
-      # resolve; remote-info checks availability in the remote (same probe
-      # as available_version below)
-      out=$(tmo "$PROBE_TIMEOUT" flatpak remote-info flathub "$pid"); rc=$?
+      # resolve; query every configured remote, not just flathub.
+      out=$(flatpak_remote_info "$pid"); rc=$?
       ;;
     snap)
       out=$(tmo "$PROBE_TIMEOUT" snap info "$pid"); rc=$?
@@ -351,19 +626,6 @@ resolve_install_manager() { # <id> -> 0 resolved, 1 unknown package, 2 no manage
     if probe_manager "$m" "$pid"; then RESOLVED=$m; return 0; fi
   done
   if [ $any -eq 1 ]; then return 1; fi
-  return 2
-}
-
-resolve_upgrade_all_manager() { # -> 0 resolved, 2 no manager
-  local m
-  if [ -n "$MANAGER_ARG" ]; then
-    if manager_available "$MANAGER_ARG"; then RESOLVED="$MANAGER_ARG"; return 0; fi
-    log "manager '$MANAGER_ARG' requested but not installed"
-    return 2
-  fi
-  for m in apt dnf pacman flatpak snap pkg brew; do
-    if manager_available "$m"; then RESOLVED=$m; return 0; fi
-  done
   return 2
 }
 
@@ -492,7 +754,7 @@ available_version() { # available_version <manager> <id>: prints version, rc 1 i
       printf '%s\n' "$out"
       ;;
     flatpak)
-      out=$(tmo 60 flatpak remote-info flathub "$pid") || return 1
+      out=$(flatpak_remote_info "$pid") || return 1
       out=$(ver_of "$out")
       [ -n "$out" ] || return 1
       printf '%s\n' "$out"
@@ -518,6 +780,72 @@ available_version() { # available_version <manager> <id>: prints version, rc 1 i
   esac
 }
 
+# Compare numeric dotted release segments, printing 1 (a>b), 0 (equal), or
+# -1 (a<b).  Missing segments are zero and leading zeroes are ignored.
+brew_numeric_compare() {
+  local a=${1//_/.} b=${2//_/.} sa sb na nb nonnumeric
+  while :; do
+    [ -n "$a" ] || [ -n "$b" ] || { printf '0\n'; return 0; }
+    sa=${a%%.*}; sb=${b%%.*}
+    [ -n "$a" ] || sa=0
+    [ -n "$b" ] || sb=0
+    nonnumeric=0
+    case "$sa" in ''|*[!0-9]*) nonnumeric=1 ;; esac
+    case "$sb" in ''|*[!0-9]*) nonnumeric=1 ;; esac
+    if [ "$nonnumeric" -eq 1 ]; then
+      # Release prefixes are numeric for normal brew versions.  For an
+      # unusual nonnumeric version, compare the complete remaining strings
+      # rather than dropping their suffixes or comparing unset variables.
+      if [ "$a" = "$b" ]; then printf '0\n'
+      elif [[ "$a" > "$b" ]]; then printf '1\n'
+      else printf '%s\n' '-1'
+      fi
+      return 0
+    fi
+    na=$sa; nb=$sb
+    while [ ${#na} -gt 1 ] && [ "${na#0}" != "$na" ]; do na=${na#0}; done
+    while [ ${#nb} -gt 1 ] && [ "${nb#0}" != "$nb" ]; do nb=${nb#0}; done
+    if [ ${#na} -gt ${#nb} ]; then printf '1\n'; return 0; fi
+    if [ ${#nb} -gt ${#na} ]; then printf '%s\n' '-1'; return 0; fi
+    if [ "$na" != "$nb" ]; then
+      if [[ "$na" > "$nb" ]]; then printf '1\n'; else printf '%s\n' '-1'; fi
+      return 0
+    fi
+    case "$a" in *.*) a=${a#*.} ;; *) a="" ;; esac
+    case "$b" in *.*) b=${b#*.} ;; *) b="" ;; esac
+  done
+}
+
+brew_version_ge() { # brew_version_ge A B: true when A >= B, including prereleases
+  local a=${1//_/.} b=${2//_/.} a_base b_base a_pre b_pre cmp first
+  # A numeric dotted prefix is the release; a suffix such as -beta, ~rc1,
+  # or rc1 is a prerelease.  '+' build metadata does not affect precedence.
+  a=${a%%+*}; b=${b%%+*}
+  a_base=$(printf '%s' "$a" | sed -n 's/^\([0-9][0-9.]*\).*$/\1/p')
+  b_base=$(printf '%s' "$b" | sed -n 's/^\([0-9][0-9.]*\).*$/\1/p')
+  if [ -z "$a_base" ]; then a_base=$a; a_pre=""; else a_pre=${a#"$a_base"}; fi
+  if [ -z "$b_base" ]; then b_base=$b; b_pre=""; else b_pre=${b#"$b_base"}; fi
+  a_pre=$(printf '%s' "$a_pre" | sed 's/^[._~+-]*//')
+  b_pre=$(printf '%s' "$b_pre" | sed 's/^[._~+-]*//')
+  cmp=$(brew_numeric_compare "$a_base" "$b_base")
+  case "$cmp" in
+    1) return 0 ;;
+    -1) return 1 ;;
+  esac
+  # Same release: a final release is newer than any prerelease.
+  if [ -z "$a_pre" ] && [ -z "$b_pre" ]; then return 0; fi
+  if [ -z "$a_pre" ]; then return 0; fi
+  if [ -z "$b_pre" ]; then return 1; fi
+  # Natural/version ordering for two prerelease tags; fall back to lexical
+  # ordering on platforms whose sort lacks -V.
+  first=$(printf '%s\n%s\n' "$a_pre" "$b_pre" | sort -V 2>/dev/null | head -n 1)
+  if [ -z "$first" ]; then
+    [[ "$a_pre" > "$b_pre" || "$a_pre" = "$b_pre" ]]
+    return $?
+  fi
+  [ "$first" = "$b_pre" ]
+}
+
 version_ge() { # version_ge <manager> <a> <b>: 0 if a >= b
   local m=$1 a=$2 b=$3
   case "$m" in
@@ -534,6 +862,9 @@ version_ge() { # version_ge <manager> <a> <b>: 0 if a >= b
       else
         [ "$a" = "$b" ]
       fi
+      ;;
+    brew)
+      brew_version_ge "$a" "$b"
       ;;
     *)
       [ "$a" = "$b" ]
@@ -583,7 +914,7 @@ is_pending() { # is_pending <manager> <id>: 0 pending, 1 not pending, 2 unknown
       # in flatpak 1.16+
       out=$(tmo 120 flatpak update --app --no-deploy --no-pull); rc=$?
       [ $rc -eq 0 ] || return 2
-      if printf '%s\n' "$out" | awk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+\.\)$/) { print $(i+1); exit } }' | grep -qx "$pid"; then
+      if printf '%s\n' "$out" | awk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+\.\)$/) { print $(i+1); break } }' | grep -qx "$pid"; then
         return 0
       fi
       return 1
@@ -718,27 +1049,63 @@ already_satisfied() { # installed at >= available version?
 stop_services() {
   [ -n "$STOP_SERVICES" ] || return 0
   if ! command -v systemctl >/dev/null 2>&1; then
-    log "StopServices: systemctl not found - skipping"
-    return 0
+    log "StopServices: systemctl not found - cannot verify requested stopped state"
+    return 1
   fi
-  local svc waited out rc
-  printf '%s\n' "$STOP_SERVICES" | tr ',' '\n' | while IFS= read -r svc; do
-    svc=$(printf '%s' "$svc" | tr -d ' ')
-    [ -n "$svc" ] || continue
+  local svc waited out rc final_rc kill_rc failed=0 old_ifs="$IFS"
+  # Do not use printf | while: that loop runs in a subshell and its failure
+  # status is lost.  This loop remains in the current shell.
+  IFS=','
+  for svc in $STOP_SERVICES; do
+    IFS="$old_ifs"
+    svc=$(printf '%s' "$svc" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ -n "$svc" ] || { IFS=','; continue; }
     log "StopServices: stopping '$svc'"
     out=$(tmo 30 systemctl stop "$svc"); rc=$?
-    log "systemctl stop $svc -> exit $rc (a nonexistent service is never an error)"
+    log "systemctl stop $svc -> exit $rc (subsequent state verification is authoritative)"
     waited=0
     while [ $waited -lt 30 ]; do
-      if ! tmo 10 systemctl is-active --quiet "$svc" >/dev/null 2>&1; then
-        break
-      fi
-      sleep 1
-      waited=$((waited + 1))
+      tmo 10 systemctl is-active --quiet "$svc" >/dev/null 2>&1
+      final_rc=$?
+      case "$final_rc" in
+        0) sleep 1; waited=$((waited + 1)) ;;
+        *) break ;;
+      esac
     done
-    tmo 10 systemctl kill "$svc" >/dev/null 2>&1
-    log "StopServices: service '$svc' stopped (waited ${waited}s)"
+    # Keep the traditional kill attempt for stuck services, but never treat
+    # it as proof that the service stopped.
+    tmo 10 systemctl kill "$svc" >/dev/null 2>&1; kill_rc=$?
+    log "systemctl kill $svc -> exit $kill_rc"
+    tmo 10 systemctl is-active --quiet "$svc" >/dev/null 2>&1
+    final_rc=$?
+    case "$final_rc" in
+      0)
+        log "StopServices: service '$svc' is still active after stop/kill"
+        failed=1
+        ;;
+      3|4)
+        # 3 = inactive, 4 = no such service.  A nonexistent/already stopped
+        # service is idempotent, but an active one above is always an error.
+        log "StopServices: service '$svc' verified stopped (waited ${waited}s)"
+        ;;
+      *)
+        log "StopServices: cannot verify service '$svc' state (is-active exit $final_rc)"
+        failed=1
+        ;;
+    esac
+    IFS=','
   done
+  IFS="$old_ifs"
+  return "$failed"
+}
+
+require_stopped_services() {
+  local rc
+  stop_services
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    finish_failure "$rc" 1
+  fi
 }
 
 aur_install() { # retry a failed pacman install via yay (NEVER as root)
@@ -767,9 +1134,9 @@ run_operation() { # Install / Upgrade of PACKAGE_ID with RESOLVED manager
   case "$RESOLVED" in
     apt)
       if [ "$MODE_LC" = "install" ]; then
-        DEBIAN_FRONTEND=noninteractive op apt-get -y install "$PACKAGE_ID"
+        DEBIAN_FRONTEND=noninteractive op apt-get -y install "$PACKAGE_ID" "${APT_DPKG_OPTS[@]}"
       else
-        DEBIAN_FRONTEND=noninteractive op apt-get install -y --only-upgrade "$PACKAGE_ID"
+        DEBIAN_FRONTEND=noninteractive op apt-get install -y --only-upgrade "$PACKAGE_ID" "${APT_DPKG_OPTS[@]}"
       fi
       rc=$?   # apt-get exit 100 = failure, like any non-zero exit
       ;;
@@ -841,7 +1208,7 @@ run_upgrade_all() { # UpgradeAll with RESOLVED manager
   case "$RESOLVED" in
     apt)
       # held packages are naturally protected by apt - never force them
-      DEBIAN_FRONTEND=noninteractive op apt-get -y dist-upgrade
+      DEBIAN_FRONTEND=noninteractive op apt-get -y --no-remove upgrade "${APT_DPKG_OPTS[@]}"
       rc=$?
       ;;
     pacman) op pacman -Syu --noconfirm; rc=$? ;;
@@ -868,7 +1235,7 @@ run_uninstall() { # Uninstall of PACKAGE_ID with RESOLVED manager
   case "$RESOLVED" in
     apt)
       # remove but KEEP config files (no purge)
-      DEBIAN_FRONTEND=noninteractive op apt-get remove -y "$PACKAGE_ID"
+      DEBIAN_FRONTEND=noninteractive op apt-get remove -y "$PACKAGE_ID" "${APT_DPKG_OPTS[@]}"
       rc=$?
       ;;
     pacman)
@@ -928,7 +1295,7 @@ run_reinstall() { # Reinstall of PACKAGE_ID with RESOLVED manager
   fi
   case "$RESOLVED" in
     apt)
-      DEBIAN_FRONTEND=noninteractive op apt-get install -y --reinstall "$PACKAGE_ID"
+      DEBIAN_FRONTEND=noninteractive op apt-get install -y --reinstall "$PACKAGE_ID" "${APT_DPKG_OPTS[@]}"
       rc=$?
       ;;
     pacman)
@@ -1005,24 +1372,111 @@ reboot_needed() {
 # ---------------------------------------------------------------------- main
 
 if [ "$MODE_LC" = "upgradeall" ]; then
-  resolve_upgrade_all_manager
-  if [ $? -ne 0 ]; then
+  UA_MANAGERS=()
+  if [ -n "$MANAGER_ARG" ]; then
+    UA_MANAGERS=("$MANAGER_ARG")
+  else
+    UA_MANAGERS=(apt dnf pacman flatpak snap pkg brew)
+  fi
+  UA_AVAILABLE=0
+  UA_UNUSABLE=0
+  UA_FAILED=0
+  UA_FAIL_CODE=0
+  UA_REBOOT=0
+  UA_REBOOT_MSG=""
+  UA_RUNNING=""
+  UA_PENDING=()
+
+  # Phase 1: inspect every selected provider before making any changes.
+  for UA_M in "${UA_MANAGERS[@]}"; do
+    if ! manager_available "$UA_M"; then
+      if [ -n "$MANAGER_ARG" ]; then
+        log "manager '$MANAGER_ARG' requested but not installed or usable"
+        finish_failure 2 2
+      fi
+      # brew can be present but unusable as root.  Do not silently discard
+      # that provider on a multi-manager machine; report it after the other
+      # providers have had their chance.
+      if [ "$UA_M" = "brew" ] && [ -n "$BREW_BIN" ]; then
+        UA_UNUSABLE=1
+        UA_FAILED=1
+        [ "$UA_FAIL_CODE" -ne 0 ] || UA_FAIL_CODE=1
+        log "brew is installed but unusable; continuing with other managers"
+      else
+        log "manager $UA_M is not available - skipping"
+      fi
+      continue
+    fi
+    UA_AVAILABLE=$((UA_AVAILABLE + 1))
+    RESOLVED=$UA_M
+    log "UpgradeAll: checking $UA_M for pending updates"
+    has_pending_updates "$UA_M"
+    UA_PEND=$?
+    case "$UA_PEND" in
+      1)
+        log "UpgradeAll: $UA_M has no pending updates"
+        ;;
+      0)
+        log "UpgradeAll: $UA_M has pending updates"
+        UA_PENDING+=("$UA_M")
+        ;;
+      *)
+        log "UpgradeAll: cannot determine pending updates for $UA_M - running its upgrade anyway"
+        UA_PENDING+=("$UA_M")
+        ;;
+    esac
+  done
+
+  if [ "$UA_AVAILABLE" -eq 0 ]; then
     log "FAILURE: no supported package manager found"
     finish_failure 2 2
   fi
-  log "resolved manager: $RESOLVED"
-  has_pending_updates "$RESOLVED"
-  pend=$?
-  if [ "$pend" = "1" ]; then
-    log "no pending updates reported by $RESOLVED - machine is up to date"
+  if [ "${#UA_PENDING[@]}" -eq 0 ] && [ "$UA_FAILED" -eq 0 ]; then
+    log "all available managers report no pending updates"
     printf 'ALREADY-UP-TO-DATE\n'
     exit 0
   fi
-  [ "$pend" = "2" ] && log "cannot determine pending updates for $RESOLVED - running upgrade anyway"
-  stop_services
-  run_upgrade_all
-  rc=$?
-  if [ $rc -ne 0 ]; then finish_failure "$rc" 1; fi
+  if [ "${#UA_PENDING[@]}" -eq 0 ]; then
+    finish_failure "$UA_FAIL_CODE" 1
+  fi
+
+  # Phase 2: one verified stop, then every applicable provider.  A failure
+  # in one provider must not prevent the remaining providers from running.
+  require_stopped_services
+  for UA_M in "${UA_PENDING[@]}"; do
+    RESOLVED=$UA_M
+    log "UpgradeAll: running $UA_M"
+    run_upgrade_all
+    UA_RC=$?
+    if [ "$UA_RC" -ne 0 ]; then
+      UA_FAILED=1
+      [ "$UA_FAIL_CODE" -ne 0 ] || UA_FAIL_CODE=$UA_RC
+      log "UpgradeAll: $UA_M failed (exit $UA_RC); aggregating and continuing"
+    else
+      if [ -n "$UA_RUNNING" ]; then UA_RUNNING="$UA_RUNNING,$UA_M"; else UA_RUNNING=$UA_M; fi
+    fi
+    if reboot_needed; then
+      UA_REBOOT=1
+      if [ -n "$UA_REBOOT_MSG" ]; then
+        UA_REBOOT_MSG="$UA_REBOOT_MSG; $UA_M: $REBOOT_MSG"
+      else
+        UA_REBOOT_MSG="$UA_M: $REBOOT_MSG"
+      fi
+    fi
+  done
+
+  if [ "$UA_FAILED" -eq 1 ]; then
+    [ "$UA_REBOOT" -eq 0 ] || log "UpgradeAll: reboot also required ($UA_REBOOT_MSG)"
+    finish_failure "$UA_FAIL_CODE" 1
+  fi
+  if [ "$UA_REBOOT" -eq 1 ]; then
+    log "UpgradeAll: success, reboot required ($UA_REBOOT_MSG)"
+    emit_result_summary "REBOOT-REQUIRED: $UA_REBOOT_MSG"
+    exit 3010
+  fi
+  log "UpgradeAll: success for $UA_RUNNING"
+  printf 'SUCCESS: %s UpgradeAll completed\n' "$UA_RUNNING"
+  exit 0
 elif [ "$MODE_LC" = "uninstall" ]; then
   if [ -z "$PACKAGE_ID" ]; then
     log "FAILURE: -PackageId is required for mode $MODE"
@@ -1042,7 +1496,7 @@ elif [ "$MODE_LC" = "uninstall" ]; then
       ;;
   esac
   log "resolved manager: $RESOLVED"
-  stop_services
+  require_stopped_services
   run_uninstall
   rc=$?
   if [ $rc -ne 0 ]; then finish_failure "$rc" 1; fi
@@ -1092,12 +1546,20 @@ else
     esac
   fi
   log "resolved manager: $RESOLVED"
+  # apt-get --only-upgrade can exit 0 while saying that an uninstalled
+  # package was not upgraded.  Never turn that into a false SUCCESS.
+  if [ "$MODE_LC" = "upgrade" ] && [ "$RESOLVED" = "apt" ]; then
+    if ! installed_version apt "$PACKAGE_ID" >/dev/null 2>&1; then
+      log "FAILURE: apt package '$PACKAGE_ID' is not installed (or its status is unreadable)"
+      finish_failure 1 1
+    fi
+  fi
   if [ "$MODE_LC" != "reinstall" ] && already_satisfied; then
     log "$PACKAGE_ID is already installed at >= available version - nothing to do"
     printf 'ALREADY-SATISFIED: %s\n' "$PACKAGE_ID"
     exit 0
   fi
-  stop_services
+  require_stopped_services
   if [ "$MODE_LC" = "reinstall" ]; then
     run_reinstall
   else
@@ -1109,7 +1571,7 @@ fi
 
 if reboot_needed; then
   log "success, reboot required ($REBOOT_MSG)"
-  printf 'REBOOT-REQUIRED: %s\n' "$REBOOT_MSG"
+  emit_result_summary "REBOOT-REQUIRED: $REBOOT_MSG"
   exit 3010
 fi
 

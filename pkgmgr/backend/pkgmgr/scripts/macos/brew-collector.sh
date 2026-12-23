@@ -47,12 +47,18 @@
 # forces a fresh scan.
 
 set -u
+umask 077
 
 # --------------------------------------------------------------- parameters --
 BREW_TIMEOUT_SECONDS="${OCS_PKGMGR_TIMEOUT:-120}"
 CACHE_FILE="${PKG_CACHE_DIR:-/var/tmp/ocs-pkgmgr/last-scan.json}"
 LOG_DIR="${PKG_LOG_DIR:-/var/tmp/ocs-pkgmgr/logs}"
 NO_CACHE=0
+PM_ERROR=""
+SCAN_CACHEABLE=1
+SCAN_PARTIAL=0
+SCAN_AMBIGUOUS=0
+CACHE_TMP=""
 
 # PKG_CACHE_DIR may point at a directory (the convention of the Linux
 # provider, where it names the cache DIRECTORY): use last-scan.json inside
@@ -62,18 +68,74 @@ if [ -d "$CACHE_FILE" ]; then
 fi
 
 # ----------------------------------------------------------- log file only --
-mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="${TMPDIR:-/tmp}/ocs-pkgmgr-logs"
-mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="${TMPDIR:-/tmp}"
-# one fixed log file (like the Linux collector): every inventory cycle
-# appends to the same file instead of leaving one file per run behind
-LOG_FILE="$LOG_DIR/ocs-pkgmgr-brew-collector.log"
+# BSD and GNU stat are feature-detected by their numeric output.  No fallback
+# log directory is used: an unsafe path fails closed before any brew call.
+path_owner() {
+    local v
+    v=$(stat -f %u "$1" 2>/dev/null)
+    case "$v" in ''|*[!0-9]*) v=$(stat -c %u "$1" 2>/dev/null) ;; esac
+    printf '%s' "$v"
+}
+path_mode() {
+    local v
+    v=$(stat -f %Lp "$1" 2>/dev/null)
+    case "$v" in ''|*[!0-9]*) v=$(stat -c %a "$1" 2>/dev/null) ;; esac
+    printf '%s' "$v"
+}
+secure_dir() {
+    local d="$1" owner mode mode_num
+    [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ] || return 1
+    owner=$(path_owner "$d")
+    mode=$(path_mode "$d")
+    case "$owner" in ''|*[!0-9]*) return 1 ;; esac
+    case "$mode" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$owner" -eq "$EUID" ] || return 1
+    mode_num=$((0$mode))
+    [ $((mode_num & 022)) -eq 0 ] || return 1
+    if [ "$EUID" -eq 0 ]; then
+        case "$d" in
+            /tmp|/tmp/*|/var/tmp|/var/tmp/*|"${TMPDIR:-/nonexistent}"|"${TMPDIR:-/nonexistent}"/*)
+                [ $((mode_num & 077)) -eq 0 ] || return 1
+                ;;
+        esac
+    fi
+    return 0
+}
+setup_logging() {
+    local candidate="$LOG_DIR/ocs-pkgmgr-brew-collector.log" mode mode_num
+    if [ -e "$LOG_DIR" ] || [ -L "$LOG_DIR" ]; then
+        secure_dir "$LOG_DIR" || return 1
+    else
+        mkdir -p "$LOG_DIR" 2>/dev/null || return 1
+        secure_dir "$LOG_DIR" || return 1
+    fi
+    if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+        ( set -C; : >"$candidate" ) 2>/dev/null || :
+    fi
+    [ -f "$candidate" ] && [ ! -L "$candidate" ] && [ -O "$candidate" ] || return 1
+    mode=$(path_mode "$candidate")
+    case "$mode" in ''|*[!0-9]*) return 1 ;; esac
+    mode_num=$((0$mode))
+    [ $((mode_num & 022)) -eq 0 ] || return 1
+    chmod 600 "$candidate" 2>/dev/null || return 1
+    LOG_FILE="$candidate"
+    exec 3>>"$LOG_FILE" 2>/dev/null || return 1
+    exec 2>&3
+    return 0
+}
 
-# diagnostics NEVER go to stdout/stderr: fold the script's own stderr into
-# the log file as soon as it exists
-exec 2>>"$LOG_FILE"
+log_setup_failure() {
+    exec 3>>/dev/null 2>/dev/null
+    exec 2>&3
+    printf '%s\n' '[{"id":"","name":"","version":"","available_version":"","is_upgradable":false,"source":"","manager":"brew","scope":"","pm_available":false,"pm_version":"","error":"secure logging unavailable; scan refused","manager_available":false,"manager_version":"","manager_error":"secure logging unavailable; scan refused"}]'
+    exit 0
+}
+if ! setup_logging; then
+    log_setup_failure
+fi
 
 log() {
-    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE"
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&3
 }
 
 usage() {
@@ -83,7 +145,7 @@ usage() {
         '  --timeout SECONDS   per-command timeout for brew (default 120)' \
         'env: PKG_CACHE_DIR (default /var/tmp/ocs-pkgmgr/last-scan.json),' \
         '     PKG_LOG_DIR (default /var/tmp/ocs-pkgmgr/logs)' \
-        >>"$LOG_FILE"
+        >&3
 }
 
 while [ $# -gt 0 ]; do
@@ -117,11 +179,12 @@ esac
 
 # -------------------------------------------------------------- temp files --
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ocs-pkgmgr-collector.XXXXXX")
-if [ -z "$TMP_DIR" ] || [ ! -d "$TMP_DIR" ]; then
-    # no log file yet in the worst case; nothing sane to report
+if [ -z "$TMP_DIR" ] || [ ! -d "$TMP_DIR" ] || ! secure_dir "$TMP_DIR"; then
+    log "FATAL: cannot create a verified private temp dir"
     exit 1
 fi
 cleanup() {
+    [ -z "$CACHE_TMP" ] || rm -f "$CACHE_TMP" 2>/dev/null
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -152,41 +215,63 @@ run_timed() {
     if command -v gtimeout >/dev/null 2>&1; then
         local secs="$1" outfile="$2" errfile="$3"
         shift 3
-        gtimeout "$secs" "$@" >"$outfile" 2>"$errfile"
+        gtimeout --kill-after=2 "$secs" "$@" >"$outfile" 2>"$errfile"
         return $?
     fi
     local secs="$1" outfile="$2" errfile="$3"
     shift 3
-    local pid wdpid rc
-    rm -f "$TIMEOUT_FLAG"
+    local pid wdpid rc flag sleep_file spid src
+    flag=$(mktemp "$TMP_DIR/timeout.XXXXXX" 2>/dev/null) || return 125
+    rm -f "$flag"
+    sleep_file="$flag.sleep"
     set -m                                   # new process group per job
     "$@" >"$outfile" 2>"$errfile" &
     pid=$!
     (
-        sleep "$secs"
-        # kill first, flag second - and only when the target group was
-        # actually still there to kill: a command finishing exactly at the
-        # deadline must not be misreported as a timeout (124)
+        spid=""
+        trap '[ -n "$spid" ] && kill -KILL "$spid" 2>/dev/null; [ -n "$spid" ] && wait "$spid" 2>/dev/null; rm -f "$sleep_file"' EXIT
+        trap 'exit 0' TERM INT
+        sleep "$secs" </dev/null >/dev/null 2>&3 &
+        spid=$!
+        printf '%s\n' "$spid" >"$sleep_file"
+        wait "$spid" 2>/dev/null
+        src=$?
+        spid=""
+        [ "$src" -eq 0 ] || exit 0
         if kill -TERM -- "-$pid" 2>/dev/null; then
-            : >"$TIMEOUT_FLAG"
+            : >"$flag"
+            sleep 2 </dev/null >/dev/null 2>&3 &
+            spid=$!
+            printf '%s\n' "$spid" >"$sleep_file"
+            wait "$spid" 2>/dev/null
+            kill -KILL -- "-$pid" 2>/dev/null
         fi
-        sleep 1
-        kill -KILL -- "-$pid" 2>/dev/null
-    ) &
+    ) </dev/null >/dev/null 2>&3 &
     wdpid=$!
     set +m
     wait "$pid"
     rc=$?
-    # stop the watchdog (and its sleep) before it can fire: kill its whole
-    # process group AND pkill -P its children (belt and braces - the sleep
-    # child must never be left orphaned when the group kill does not apply)
+    # Kill the timer's current sleep, its group and the watchdog, then reap
+    # the watchdog before returning so no delayed PGID signal can escape.
+    if [ -r "$sleep_file" ]; then
+        read -r spid <"$sleep_file" 2>/dev/null || spid=""
+        case "$spid" in ''|*[!0-9]*) ;; *) kill -KILL "$spid" 2>/dev/null ;; esac
+    fi
+    kill -TERM "$wdpid" 2>/dev/null
+    kill -TERM -- "-$wdpid" 2>/dev/null
     kill -KILL -- "-$wdpid" 2>/dev/null
     pkill -KILL -P "$wdpid" 2>/dev/null
+    kill -KILL "$wdpid" 2>/dev/null
     wait "$wdpid" 2>/dev/null
-    if [ -e "$TIMEOUT_FLAG" ]; then
-        rm -f "$TIMEOUT_FLAG"
+    if [ -r "$sleep_file" ]; then
+        read -r spid <"$sleep_file" 2>/dev/null || spid=""
+        case "$spid" in ''|*[!0-9]*) ;; *) kill -KILL "$spid" 2>/dev/null ;; esac
+    fi
+    if [ -e "$flag" ]; then
+        rm -f "$flag" "$sleep_file"
         return 124
     fi
+    rm -f "$flag" "$sleep_file"
     return "$rc"
 }
 
@@ -276,7 +361,38 @@ log_stderr() {
 # ------------------------------------------------------- JSON row assembly --
 # Installed rows are accumulated as lines of 6 SEP-separated fields:
 #   id SEP name SEP version SEP available_version SEP is_upgradable SEP source
+valid_package_segment() {
+    # Shared collector/runner package contract; service names never use this.
+    case "$1" in
+        ''|.|..|-*|~*|@*|*/*|*[!A-Za-z0-9._+:~@-]*) return 1 ;;
+    esac
+    return 0
+}
+valid_package_token() {
+    local token=$1 rest scope package
+    [ -n "$token" ] && [ ${#token} -le 255 ] || return 1
+    case "$token" in
+        */*)
+            case "$token" in @*/*) ;; *) return 1 ;; esac
+            rest=${token#@}
+            scope=${rest%%/*}
+            package=${rest#*/}
+            case "$package" in */*) return 1 ;; esac
+            valid_package_segment "$scope" && valid_package_segment "$package"
+            return $?
+            ;;
+        *) valid_package_segment "$token" ;;
+    esac
+}
+
 add_row() {
+    # Empty IDs are reserved for the explicit state row.  Rejecting an unsafe
+    # package ID marks the scan ambiguous so it can never be cached complete.
+    if [ -n "$1" ] && ! valid_package_token "$1"; then
+        log "brew returned an unsafe package id; row skipped"
+        mark_ambiguous "brew returned an unsafe package id"
+        return 1
+    fi
     printf '%s%s%s%s%s%s%s%s%s%s%s\n' \
         "$1" "$SEP" "$2" "$SEP" "$3" "$SEP" "$4" "$SEP" "$5" "$SEP" "$6" \
         >>"$ROWS_FILE"
@@ -321,6 +437,9 @@ for line in sys.stdin:
         "pm_available": pm_avail,
         "pm_version": pm_version,
         "error": pm_error,
+        "manager_available": pm_avail,
+        "manager_version": pm_version,
+        "manager_error": pm_error,
     })
 sys.stdout.write(json.dumps(rows, separators=(",", ":")))
 ' "$pm_avail" "$pm_version" "$pm_error" <"$ROWS_FILE" 2>>"$LOG_FILE")
@@ -331,13 +450,16 @@ sys.stdout.write(json.dumps(rows, separators=(",", ":")))
         : >"$parts"
         while IFS="$SEP" read -r f1 f2 f3 f4 f5 f6; do
             [ -n "$f1$f2$f3$f4$f5$f6" ] || continue
-            printf '{"id":"%s","name":"%s","version":"%s","available_version":"%s","is_upgradable":%s,"source":"%s","manager":"brew","scope":"machine","pm_available":%s,"pm_version":"%s","error":"%s"}\n' \
+            printf '{"id":"%s","name":"%s","version":"%s","available_version":"%s","is_upgradable":%s,"source":"%s","manager":"brew","scope":"machine","pm_available":%s,"pm_version":"%s","error":"%s","manager_available":%s,"manager_version":"%s","manager_error":"%s"}\n' \
                 "$(json_escape "$f1")" \
                 "$(json_escape "$f2")" \
                 "$(json_escape "$f3")" \
                 "$(json_escape "$f4")" \
                 "$(json_escape "$f5")" \
                 "$(json_escape "$f6")" \
+                "$pm_avail" \
+                "$(json_escape "$pm_version")" \
+                "$(json_escape "$pm_error")" \
                 "$pm_avail" \
                 "$(json_escape "$pm_version")" \
                 "$(json_escape "$pm_error")" \
@@ -349,6 +471,19 @@ sys.stdout.write(json.dumps(rows, separators=(",", ":")))
     printf '%s\n' "$json"
 }
 
+record_error() {
+    if [ -n "$PM_ERROR" ]; then PM_ERROR="$PM_ERROR; $1"; else PM_ERROR="$1"; fi
+    SCAN_CACHEABLE=0
+    SCAN_PARTIAL=1
+    log "error: $1"
+}
+mark_ambiguous() {
+    SCAN_AMBIGUOUS=1
+    SCAN_PARTIAL=1
+    SCAN_CACHEABLE=0
+    record_error "$1"
+}
+
 # emit_state_only PM_AVAILABLE PM_VERSION ERROR
 #   Prints a single state-only row (empty id/name/version) as the JSON
 #   array and caches it (like the Linux provider, the state is cached too;
@@ -356,6 +491,11 @@ sys.stdout.write(json.dumps(rows, separators=(",", ":")))
 #   (hard schema requirement for this provider) but an empty source, the
 #   convention of the Linux collector's state-only row.
 emit_state_only() {
+    if [ -n "$3" ]; then
+        PM_ERROR="$3"
+        SCAN_CACHEABLE=0
+        SCAN_PARTIAL=1
+    fi
     printf '%s%s%s%s%s%s%s%s%s%s%s\n' \
         "" "$SEP" "" "$SEP" "" "$SEP" "" "$SEP" "false" "$SEP" "" \
         >"$ROWS_FILE"
@@ -368,10 +508,63 @@ emit_state_only() {
 # write_cache JSON - best effort; a cache failure must never break inventory
 write_cache() {
     local dir
+    if [ "$SCAN_CACHEABLE" -ne 1 ] || [ "$SCAN_PARTIAL" -ne 0 ] || [ "$SCAN_AMBIGUOUS" -ne 0 ] || [ -n "$PM_ERROR" ]; then
+        log "scan failed, partial, or ambiguous - result intentionally not cached"
+        return 0
+    fi
     dir=$(dirname "$CACHE_FILE")
-    mkdir -p "$dir" 2>>"$LOG_FILE" || return 0
-    printf '%s\n' "$1" >"$CACHE_FILE" 2>>"$LOG_FILE" || return 0
-    log "scan result cached to $CACHE_FILE"
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+        secure_dir "$dir" || { log "unsafe cache dir $dir - scan not cached"; return 0; }
+    else
+        mkdir -p "$dir" 2>&3 && secure_dir "$dir" || { log "cannot create safe cache dir $dir"; return 0; }
+    fi
+    CACHE_TMP=$(mktemp "$dir/.last-scan.json.XXXXXX" 2>/dev/null) || CACHE_TMP=""
+    if [ -n "$CACHE_TMP" ] && printf '%s\n' "$1" >"$CACHE_TMP" 2>&3 && mv -f "$CACHE_TMP" "$CACHE_FILE" 2>&3; then
+        CACHE_TMP=""
+        log "scan result cached to $CACHE_FILE"
+    else
+        [ -z "$CACHE_TMP" ] || rm -f "$CACHE_TMP" 2>/dev/null
+        CACHE_TMP=""
+        log "warning: cannot write cache file $CACHE_FILE"
+    fi
+    return 0
+}
+
+cache_is_usable() {
+    [ -f "$CACHE_FILE" ] && [ ! -L "$CACHE_FILE" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$CACHE_FILE" <<'PY' 2>&3
+import json, re, sys
+PACKAGE_CHARS = re.compile(r'[A-Za-z0-9._+:~@-]+')
+def package_segment(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 255 and
+            value not in ('.', '..') and
+            not value.startswith(('-', '~', '/', '@')) and
+            PACKAGE_CHARS.fullmatch(value) is not None)
+def package_token(value):
+    if (not isinstance(value, str) or not 1 <= len(value) <= 255 or
+            '\\' in value):
+        return False
+    if '/' not in value:
+        return package_segment(value)
+    if value.count('/') != 1 or not value.startswith('@'):
+        return False
+    scope, package = value[1:].split('/')
+    return package_segment(scope) and package_segment(package)
+try:
+    rows = json.load(open(sys.argv[1]))
+    assert isinstance(rows, list) and rows
+    assert all(isinstance(r, dict) for r in rows)
+    assert all(isinstance(r.get('id'), str) and
+               (not r['id'] or package_token(r['id'])) for r in rows)
+    assert all(not r.get('error') and not r.get('manager_error') for r in rows)
+    represented = [r for r in rows if r.get('manager') == 'brew']
+    assert represented and any(isinstance(r.get('manager_available'), bool) and
+                               isinstance(r.get('manager_version'), str) and
+                               isinstance(r.get('manager_error'), str) for r in represented)
+except Exception:
+    raise SystemExit(1)
+PY
 }
 
 # ================================ main flow ==================================
@@ -382,7 +575,7 @@ log "cache file: $CACHE_FILE (no-cache=$NO_CACHE)"
 if [ "$NO_CACHE" -eq 0 ] && [ -f "$CACHE_FILE" ] && [ -s "$CACHE_FILE" ]; then
     # find -mtime -1: modified less than 24h ago (portable BSD/GNU find)
     if [ -n "$(find "$CACHE_FILE" -mtime -1 2>/dev/null)" ] &&
-       [ "$(head -c 1 "$CACHE_FILE" 2>/dev/null)" = "[" ]; then
+       [ "$(head -c 1 "$CACHE_FILE" 2>/dev/null)" = "[" ] && cache_is_usable; then
         log "cache hit: printing cached content verbatim"
         cat "$CACHE_FILE"
         exit 0
@@ -435,49 +628,50 @@ run_brew "$BREW_TIMEOUT_SECONDS" "$LIST_OUT" "$BREW_ERR" list --versions
 rc=$?
 log_stderr "$BREW_ERR"
 if [ "$rc" -ne 0 ]; then
-    PM_ERROR="brew list --versions failed (exit $rc)"
-    log "$PM_ERROR"
+    record_error "brew list --versions failed (exit $rc)"
 fi
+ROWS_BEFORE=$(awk 'END{print NR}' "$ROWS_FILE")
 while read -r pkg_name pkg_version extra; do
     [ -n "$pkg_name" ] || continue
-    case "$pkg_name" in
-        *[!a-zA-Z0-9@._+-]*) continue ;;  # warnings/other noise, not rows
-    esac
     add_row "$pkg_name" "$pkg_name" "$pkg_version" "" "false" "homebrew"
 done <"$LIST_OUT"
+if [ -s "$LIST_OUT" ] && [ "$(awk 'END{print NR}' "$ROWS_FILE")" -eq "$ROWS_BEFORE" ]; then
+    mark_ambiguous "brew list --versions returned no parseable package rows"
+fi
 
 # installed casks: same "name version" format
 run_brew "$BREW_TIMEOUT_SECONDS" "$CASK_OUT" "$BREW_ERR" list --cask --versions
 rc=$?
 log_stderr "$BREW_ERR"
 if [ "$rc" -ne 0 ]; then
-    if [ -n "$PM_ERROR" ]; then PM_ERROR="$PM_ERROR; "; fi
-    PM_ERROR="${PM_ERROR}brew list --cask --versions failed (exit $rc)"
-    log "$PM_ERROR"
+    record_error "brew list --cask --versions failed (exit $rc)"
 fi
+ROWS_BEFORE=$(awk 'END{print NR}' "$ROWS_FILE")
 while read -r pkg_name pkg_version extra; do
     [ -n "$pkg_name" ] || continue
-    case "$pkg_name" in
-        *[!a-zA-Z0-9@._+-]*) continue ;;
-    esac
     add_row "$pkg_name" "$pkg_name" "$pkg_version" "" "false" "cask"
 done <"$CASK_OUT"
+if [ -s "$CASK_OUT" ] && [ "$(awk 'END{print NR}' "$ROWS_FILE")" -eq "$ROWS_BEFORE" ]; then
+    mark_ambiguous "brew list --cask --versions returned no parseable package rows"
+fi
 
 # upgradable packages: "name (installed -> available)"
 run_brew "$BREW_TIMEOUT_SECONDS" "$OUTDATED_OUT" "$BREW_ERR" outdated --verbose --greedy
 rc=$?
 log_stderr "$BREW_ERR"
 if [ "$rc" -gt 1 ]; then
-    if [ -n "$PM_ERROR" ]; then PM_ERROR="$PM_ERROR; "; fi
-    PM_ERROR="${PM_ERROR}brew outdated failed (exit $rc)"
-    log "$PM_ERROR"
+    record_error "brew outdated failed (exit $rc)"
 fi
+OUTDATED_BEFORE=$(awk 'END{print NR}' "$OUTDATED_FILE")
 while read -r oud_name oud_rest; do
     [ -n "$oud_name" ] || continue
     oud_avail=$(printf '%s' "$oud_rest" | sed -n 's/.*->[[:space:]]*\([^)]*\).*/\1/p')
     [ -n "$oud_avail" ] || continue
     printf '%s\t%s\n' "$oud_name" "$oud_avail" >>"$OUTDATED_FILE"
 done <"$OUTDATED_OUT"
+if [ -s "$OUTDATED_OUT" ] && [ "$(awk 'END{print NR}' "$OUTDATED_FILE")" -eq "$OUTDATED_BEFORE" ]; then
+    mark_ambiguous "brew outdated returned no parseable upgrade rows"
+fi
 
 log "scan: $(awk 'END{print NR}' "$ROWS_FILE") installed rows, $(awk 'END{print NR}' "$OUTDATED_FILE") outdated entries"
 
@@ -499,8 +693,9 @@ if [ -s "$ROWS_FILE" ]; then
     mv "$FINAL_FILE" "$ROWS_FILE"
 fi
 
-# machine with brew but no packages: state-only row with pm_available=true
-# (empty source like the Linux collector's state-only row)
+# Package rows already carry manager_* state.  Add an empty row only when
+# brew has no package rows, so a complete scan still represents the provider
+# without redundant state rows.  On a partial scan this reports the error.
 if [ ! -s "$ROWS_FILE" ]; then
     add_row "" "" "" "" "false" ""
 fi

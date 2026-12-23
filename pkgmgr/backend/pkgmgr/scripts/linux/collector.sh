@@ -39,36 +39,164 @@
 # escaping fallback is used, so the managed machine does not need python3.
 
 set -u
+umask 077
 
 CACHE_DIR="${PKG_CACHE_DIR:-/var/lib/ocs-pkgmgr}"
 LOG_DIR="${PKG_LOG_DIR:-/var/log}"
 CACHE_FILE="$CACHE_DIR/last-scan.json"
-LOG_FILE="$LOG_DIR/ocs-pkgmgr-collector.log"
-SCAN_TIMEOUT=120         # seconds per package-manager invocation
+LOG_FILE=""
+SCAN_TIMEOUT="${OCS_PKGMGR_TIMEOUT:-120}"  # seconds per package-manager invocation
+case "$SCAN_TIMEOUT" in ''|*[!0-9]*|0) SCAN_TIMEOUT=120 ;; esac
 CACHE_MAX_AGE_MIN=1440   # minutes = 24h
+SCAN_CACHEABLE=1
+SCAN_AMBIGUOUS=0
+SCAN_PARTIAL=0
+CACHE_TMP=""
 
 # ------------------------------------------------------------------ logging
-# fd 3 = log file (or /dev/null); fd 2 is silenced so nothing can ever leak
-# to the agent.
-if ! exec 3>>"$LOG_FILE" 2>/dev/null; then
+# Do not follow an attacker-controlled log path, and never fall back to a
+# predictable file in /tmp.  The directory must be owned by our effective
+# user (root-owned when the agent runs as root) and must not be group/other
+# writable.  Temporary-looking directories additionally have to be private.
+# The log itself is created exclusively and is kept open on fd 3; stderr is
+# folded into that same descriptor so diagnostics cannot contaminate JSON.
+secure_dir() {
+  local d=$1 private_check
+  [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || return 1
+  # -perm -022 catches group/other write bits without relying on stat (which
+  # is not available in every minimal agent environment).
+  [ -z "$(find "$d" -maxdepth 0 -perm /022 -print 2>/dev/null)" ] || return 1
+  if [ "$EUID" -eq 0 ]; then
+    case "$d" in
+      /tmp|/tmp/*|/var/tmp|/var/tmp/*|"${TMPDIR:-/nonexistent}"|"${TMPDIR:-/nonexistent}"/*)
+        private_check=$(find "$d" -maxdepth 0 -perm /077 -print 2>/dev/null)
+        [ -z "$private_check" ] || return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+setup_logging() {
+  local candidate="$LOG_DIR/ocs-pkgmgr-collector.log"
+  if [ -e "$LOG_DIR" ] || [ -L "$LOG_DIR" ]; then
+    secure_dir "$LOG_DIR" || return 1
+  else
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 1
+    secure_dir "$LOG_DIR" || return 1
+  fi
+  # If another collector won the exclusive create, revalidate and share the
+  # fixed log rather than failing or creating a per-run file.
+  if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+    ( set -C; : >"$candidate" ) 2>/dev/null || :
+  fi
+  [ -f "$candidate" ] && [ ! -L "$candidate" ] && [ -O "$candidate" ] || return 1
+  [ -z "$(find "$candidate" -maxdepth 0 ! -links 1 -print 2>/dev/null)" ] || return 1
+  [ -z "$(find "$candidate" -maxdepth 0 -perm /022 -print 2>/dev/null)" ] || return 1
+  chmod 600 "$candidate" 2>/dev/null || return 1
+  LOG_FILE=$candidate
+  exec 3>>"$LOG_FILE" 2>/dev/null || return 1
+  exec 2>&3
+  return 0
+}
+
+log_setup_failure() {
   exec 3>>/dev/null 2>/dev/null
+  exec 2>&3
+  printf '%s\n' '[{"id":"","name":"","version":"","available_version":"","is_upgradable":false,"source":"","manager":"","scope":"","pm_available":false,"pm_version":"","error":"secure logging unavailable; scan refused","manager_available":false,"manager_version":"","manager_error":"secure logging unavailable; scan refused"}]'
+  exit 0
+}
+
+if ! setup_logging; then
+  log_setup_failure
 fi
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&3; }
 
-# every package-manager call goes through coreutils `timeout`
-TIMEOUT_CMD=(timeout "$SCAN_TIMEOUT")
+# Every package-manager call is bounded.  coreutils timeout uses kill-after;
+# the small process-group watchdog is used only when timeout is unavailable,
+# never as an untimed direct invocation.
+TIMEOUT_CMD=(timeout --kill-after=5 "$SCAN_TIMEOUT")
+TIMEOUT_AVAILABLE=1
+WATCHDOG_DIR=""
 if ! command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_AVAILABLE=0
   TIMEOUT_CMD=()
-  log "warning: coreutils timeout not found - running package managers without a timeout"
+  log "warning: coreutils timeout not found - using process-group watchdog"
+  WATCHDOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ocs-pkgmgr-watchdog.XXXXXX" 2>/dev/null) || log_setup_failure
+  if ! secure_dir "$WATCHDOG_DIR"; then
+    rm -rf "$WATCHDOG_DIR" 2>/dev/null
+    WATCHDOG_DIR=""
+    log_setup_failure
+  fi
+  cleanup_watchdog() {
+    [ -z "$WATCHDOG_DIR" ] || rm -rf "$WATCHDOG_DIR" 2>/dev/null
+  }
+  trap cleanup_watchdog EXIT
 fi
 
 pm_run() { # stdout captured by the caller, stderr -> log
-  if [ ${#TIMEOUT_CMD[@]} -gt 0 ]; then
+  if [ "$TIMEOUT_AVAILABLE" -eq 1 ]; then
     "${TIMEOUT_CMD[@]}" "$@" 2>&3
-  else
-    "$@" 2>&3
+    return $?
   fi
+  [ -n "$WATCHDOG_DIR" ] || return 125
+  local pid wdpid rc flag sleep_file spid src
+  flag=$(mktemp "$WATCHDOG_DIR/flag.XXXXXX" 2>/dev/null) || return 125
+  rm -f "$flag"
+  sleep_file="$flag.sleep"
+  set -m
+  "$@" 2>&3 &
+  pid=$!
+  (
+    spid=""
+    trap '[ -n "$spid" ] && kill -KILL "$spid" 2>/dev/null; [ -n "$spid" ] && wait "$spid" 2>/dev/null; rm -f "$sleep_file"' EXIT
+    trap 'exit 0' TERM INT
+    sleep "$SCAN_TIMEOUT" </dev/null >/dev/null 2>&3 &
+    spid=$!
+    printf '%s\n' "$spid" >"$sleep_file"
+    wait "$spid" 2>/dev/null
+    src=$?
+    spid=""
+    [ "$src" -eq 0 ] || exit 0
+    if kill -TERM -- "-$pid" 2>/dev/null; then
+      : >"$flag"
+      sleep 2 </dev/null >/dev/null 2>&3 &
+      spid=$!
+      printf '%s\n' "$spid" >"$sleep_file"
+      wait "$spid" 2>/dev/null
+      spid=""
+      kill -KILL -- "-$pid" 2>/dev/null
+    fi
+  ) </dev/null >/dev/null 2>&3 &
+  wdpid=$!
+  set +m
+  wait "$pid"; rc=$?
+  # Kill the watchdog's current sleep, its process group and the watchdog
+  # itself, then reap it.  No delayed timer can survive and signal a reused
+  # PGID after this function returns.
+  if [ -r "$sleep_file" ]; then
+    read -r spid <"$sleep_file" 2>/dev/null || spid=""
+    case "$spid" in ''|*[!0-9]*) ;; *) kill -KILL "$spid" 2>/dev/null ;; esac
+  fi
+  kill -TERM "$wdpid" 2>/dev/null
+  kill -TERM -- "-$wdpid" 2>/dev/null
+  kill -KILL -- "-$wdpid" 2>/dev/null
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -KILL -P "$wdpid" 2>/dev/null
+  fi
+  kill -KILL "$wdpid" 2>/dev/null
+  wait "$wdpid" 2>/dev/null
+  if [ -r "$sleep_file" ]; then
+    read -r spid <"$sleep_file" 2>/dev/null || spid=""
+    case "$spid" in ''|*[!0-9]*) ;; *) kill -KILL "$spid" 2>/dev/null ;; esac
+  fi
+  if [ -e "$flag" ]; then
+    rm -f "$flag" "$sleep_file"
+    return 124
+  fi
+  rm -f "$flag" "$sleep_file"
+  return "$rc"
 }
 
 usage() {
@@ -93,6 +221,10 @@ declare -a ROW_ID=() ROW_NAME=() ROW_VERSION=() ROW_AVAIL=() ROW_UPG=()
 declare -a ROW_SOURCE=() ROW_MANAGER=() ROW_SCOPE=()
 declare -A AVAIL=() HELD=() FOREIGN=() SEEN=()
 declare -A PACREPO=() APT_ORIGIN=() BREW_TAP=()   # per-package origin maps
+# Per-manager state is emitted alongside (not instead of) the legacy pm_*
+# fields.  This lets a new backend consume precise state during a rolling
+# upgrade while an old backend continues to read the first row's pm_* values.
+declare -A MGR_AVAILABLE=() MGR_VERSION=() MGR_ERROR=() MGR_ROWS=() MGR_DETECTED=()
 PM_AVAILABLE=0
 PM_VERSION=""
 PM_ERROR=""
@@ -100,14 +232,119 @@ DETECTED_APT=0 DETECTED_PACMAN=0 DETECTED_FLATPAK=0 DETECTED_SNAP=0
 DETECTED_DNF=0 DETECTED_PKG=0 DETECTED_BREW=0
 BREW_BIN="" BREW_RUN_USER=""
 
+mark_detected() { # manager
+  MGR_DETECTED[$1]=1
+  MGR_AVAILABLE[$1]=1
+  case "$1" in
+    apt) DETECTED_APT=1 ;;
+    pacman) DETECTED_PACMAN=1 ;;
+    flatpak) DETECTED_FLATPAK=1 ;;
+    snap) DETECTED_SNAP=1 ;;
+    dnf) DETECTED_DNF=1 ;;
+    pkg) DETECTED_PKG=1 ;;
+    brew) DETECTED_BREW=1 ;;
+  esac
+}
+
+valid_package_segment() {
+  # Shared collector/runner package contract; process names never use this.
+  case "$1" in
+    ''|.|..|-*|~*|@*|*/*|*[!A-Za-z0-9._+:~@-]*) return 1 ;;
+  esac
+  return 0
+}
+valid_package_token() {
+  local token=$1 rest scope package
+  [ -n "$token" ] && [ ${#token} -le 255 ] || return 1
+  case "$token" in
+    */*)
+      case "$token" in @*/*) ;; *) return 1 ;; esac
+      rest=${token#@}
+      scope=${rest%%/*}
+      package=${rest#*/}
+      case "$package" in */*) return 1 ;; esac
+      valid_package_segment "$scope" && valid_package_segment "$package"
+      return $?
+      ;;
+    *) valid_package_segment "$token" ;;
+  esac
+}
+
 add_row() { # id name version available_version is_upgradable source manager scope
+  # Empty IDs are reserved for explicit state rows.  Any unsafe nonempty ID
+  # makes the sweep partial/ambiguous and therefore ineligible for caching.
+  if [ -n "$1" ] && ! valid_package_token "$1"; then
+    log "manager $7 returned an unsafe package id; row skipped"
+    mark_ambiguous "$7 returned an unsafe package id"
+    return 1
+  fi
   ROW_ID+=("$1"); ROW_NAME+=("$2"); ROW_VERSION+=("$3"); ROW_AVAIL+=("$4")
   ROW_UPG+=("$5"); ROW_SOURCE+=("$6"); ROW_MANAGER+=("$7"); ROW_SCOPE+=("$8")
+  if [ -n "$1" ] && [ -n "$7" ]; then
+    MGR_ROWS[$7]=$(( ${MGR_ROWS[$7]:-0} + 1 ))
+  fi
+}
+
+add_state_row() { # manager -- explicit state-only row for a detected manager
+  local m=$1
+  ROW_ID+=(""); ROW_NAME+=(""); ROW_VERSION+=(""); ROW_AVAIL+=("")
+  ROW_UPG+=("0"); ROW_SOURCE+=(""); ROW_MANAGER+=("$m"); ROW_SCOPE+=("")
+}
+
+rows_ambiguous_if_unparsed() { # manager rows-before raw-output
+  local m=$1 before=$2 out=$3
+  if [ -n "$out" ] && [ "${MGR_ROWS[$m]:-0}" -eq "$before" ]; then
+    mark_ambiguous "$m returned output but no parseable package rows"
+  fi
+}
+
+manager_for_error() {
+  case "$1" in
+    apt*|dpkg*) printf 'apt' ;;
+    pacman*|checkupdates*|yay*) printf 'pacman' ;;
+    flatpak*) printf 'flatpak' ;;
+    snap*) printf 'snap' ;;
+    dnf*|rpm*) printf 'dnf' ;;
+    pkg*) printf 'pkg' ;;
+    brew*) printf 'brew' ;;
+    *) printf '' ;;
+  esac
+}
+
+add_manager_error() { # manager message
+  local m=$1 msg=$2
+  if [ -n "$m" ]; then
+    if [ -n "${MGR_ERROR[$m]:-}" ]; then
+      MGR_ERROR[$m]="${MGR_ERROR[$m]}; $msg"
+    else
+      MGR_ERROR[$m]=$msg
+    fi
+  fi
+  if [ -n "$PM_ERROR" ]; then PM_ERROR="$PM_ERROR; $msg"; else PM_ERROR="$msg"; fi
+  SCAN_CACHEABLE=0
+  SCAN_PARTIAL=1
+  log "error: $msg"
 }
 
 add_error() {
-  if [ -n "$PM_ERROR" ]; then PM_ERROR="$PM_ERROR; $1"; else PM_ERROR="$1"; fi
-  log "error: $1"
+  local m
+  m=$(manager_for_error "$1")
+  add_manager_error "$m" "$1"
+}
+
+mark_ambiguous() { # reason -- do not claim that undetected managers are absent
+  local m
+  m=$(manager_for_error "$1")
+  if [ -n "$m" ] && [ -z "${MGR_ERROR[$m]:-}" ]; then
+    MGR_ERROR[$m]=$1
+  fi
+  if [ "$SCAN_AMBIGUOUS" -eq 0 ]; then
+    SCAN_AMBIGUOUS=1
+    SCAN_PARTIAL=1
+    SCAN_CACHEABLE=0
+    if [ -n "$PM_ERROR" ]; then PM_ERROR="$PM_ERROR; $1"; else PM_ERROR="$1"; fi
+    log "ambiguous scan: $1"
+  fi
 }
 
 extract_version() { # first version-like token of the first non-empty
@@ -153,9 +390,9 @@ apt_origin_batch() { # apt-cache policy <names...> -> APT_ORIGIN name->origin
 
 collect_apt() {
   command -v dpkg >/dev/null 2>&1 || return 0
-  DETECTED_APT=1
+  mark_detected apt
   log "apt: collecting installed packages (dpkg)"
-  local out rc line pkg ver src avail upg p
+  local out rc line pkg ver src avail upg p rows_before
   declare -a batch=()
 
   AVAIL=(); HELD=()
@@ -210,6 +447,7 @@ collect_apt() {
     add_error "dpkg-query failed (exit $rc)"
     return 1
   fi
+  rows_before=${MGR_ROWS[apt]:-0}
   while IFS=$'\t' read -r pkg ver; do
     [ -n "$pkg" ] || continue
     [ -n "$ver" ] || continue
@@ -223,14 +461,15 @@ collect_apt() {
     [ -n "$avail" ] && [ -n "${APT_ORIGIN[$pkg]:-}" ] && src=${APT_ORIGIN[$pkg]}
     add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "$src" "apt" "machine"
   done <<<"$out"
+  rows_ambiguous_if_unparsed apt "$rows_before" "$out"
   return 0
 }
 
 collect_pacman() {
   command -v pacman >/dev/null 2>&1 || return 0
-  DETECTED_PACMAN=1
+  mark_detected pacman
   log "pacman: collecting installed packages"
-  local out rc line pkg ver src repo avail upg aur_src="local"
+  local out rc line pkg ver src repo avail upg aur_src="local" rows_before
 
   AVAIL=()
 
@@ -321,6 +560,7 @@ collect_pacman() {
     add_error "pacman -Q failed (exit $rc)"
     return 1
   fi
+  rows_before=${MGR_ROWS[pacman]:-0}
   while read -r pkg ver; do
     [ -n "$pkg" ] || continue
     if [ -n "${FOREIGN[$pkg]:-}" ]; then
@@ -334,6 +574,7 @@ collect_pacman() {
     if [ -n "${AVAIL[$pkg]:-}" ]; then avail=${AVAIL[$pkg]}; upg=1; fi
     add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "$src" "pacman" "machine"
   done <<<"$out"
+  rows_ambiguous_if_unparsed pacman "$rows_before" "$out"
   return 0
 }
 
@@ -354,9 +595,9 @@ emit_flatpak_row() { # id name version origin scope
 
 collect_flatpak() {
   command -v flatpak >/dev/null 2>&1 || return 0
-  DETECTED_FLATPAK=1
+  mark_detected flatpak
   log "flatpak: collecting installed apps"
-  local out rc id name ver origin
+  local out rc id name ver origin rows_before
 
   AVAIL=()
 
@@ -381,11 +622,13 @@ collect_flatpak() {
   if [ $rc -ne 0 ]; then
     add_error "flatpak list --system failed (exit $rc)"
   else
+    rows_before=${MGR_ROWS[flatpak]:-0}
     while IFS=$'\t' read -r id name ver origin; do
       [ -n "$id" ] || continue
       SEEN[$id]=1
       emit_flatpak_row "$id" "$name" "$ver" "$origin" "machine"
     done < <(flatpak_table "$out")
+    rows_ambiguous_if_unparsed flatpak "$rows_before" "$out"
   fi
   out=$(pm_run flatpak list --app --user --columns=application,name,version,origin); rc=$?
   if [ $rc -ne 0 ]; then
@@ -403,7 +646,7 @@ collect_flatpak() {
 
 collect_snap() {
   command -v snap >/dev/null 2>&1 || return 0
-  DETECTED_SNAP=1
+  mark_detected snap
   log "snap: collecting installed snaps"
   local out rc name ver rev rest avail upg
 
@@ -439,9 +682,11 @@ collect_snap() {
     case "$name" in Name|-) continue ;; esac
     # rows carry a numeric revision; anything else is prose
     case "$rev" in ''|*[!0-9]*) continue ;; esac
-    # skip the snapd infrastructure snaps
+    # Skip only the exact infrastructure names.  Patterns such as core* and
+    # gnome-* also hide perfectly ordinary user applications (core20,
+    # gnome-calculator, ...), so they must not be used here.
     case "$name" in
-      core|core*|bare|snapd|snapd*|gnome-*)
+      core|bare|snapd)
         log "snap: skipping infrastructure snap '$name'"
         continue
         ;;
@@ -455,9 +700,9 @@ collect_snap() {
 
 collect_dnf() {
   command -v dnf >/dev/null 2>&1 || return 0
-  DETECTED_DNF=1
+  mark_detected dnf
   log "dnf (beta): collecting installed packages"
-  local out rc name ver repo src avail upg
+  local out rc name ver repo src avail upg rows_before
 
   if ! command -v rpm >/dev/null 2>&1; then
     add_error "dnf: rpm not found - installed-package scan skipped"
@@ -488,6 +733,7 @@ collect_dnf() {
     add_error "rpm -qa failed (exit $rc)"
     return 1
   fi
+  rows_before=${MGR_ROWS[dnf]:-0}
   while IFS=$'\t' read -r name ver repo; do
     [ -n "$name" ] || continue
     [ -n "$ver" ] || continue
@@ -500,14 +746,15 @@ collect_dnf() {
     if [ -n "${AVAIL[$name]:-}" ]; then avail=${AVAIL[$name]}; upg=1; fi
     add_row "$name" "$name" "$ver" "$avail" "$upg" "$src" "dnf" "machine"
   done <<<"$out"
+  rows_ambiguous_if_unparsed dnf "$rows_before" "$out"
   return 0
 }
 
 collect_pkg() {
   command -v pkg >/dev/null 2>&1 || return 0
-  DETECTED_PKG=1
+  mark_detected pkg
   log "pkg (beta): collecting installed packages"
-  local out rc line name ver origin src avail upg
+  local out rc line name ver origin src avail upg rows_before
 
   AVAIL=()
   # dry run lists upgrades as "	name: old -> new"
@@ -532,6 +779,7 @@ collect_pkg() {
     add_error "pkg query failed (exit $rc)"
     return 1
   fi
+  rows_before=${MGR_ROWS[pkg]:-0}
   while IFS=$'\t' read -r name ver origin; do
     [ -n "$name" ] || continue
     [ -n "$ver" ] || continue
@@ -541,6 +789,7 @@ collect_pkg() {
     if [ -n "${AVAIL[$name]:-}" ]; then avail=${AVAIL[$name]}; upg=1; fi
     add_row "$name" "$name" "$ver" "$avail" "$upg" "$src" "pkg" "machine"
   done <<<"$out"
+  rows_ambiguous_if_unparsed pkg "$rows_before" "$out"
   return 0
 }
 
@@ -568,6 +817,7 @@ brew_call() { # brew args...: pm_run with root delegation when needed
 collect_brew() {
   find_brew
   [ -n "$BREW_BIN" ] || return 0
+  mark_detected brew
 
   # Homebrew refuses to run as root: delegate every brew command to a
   # non-root user ($OCS_PKGMGR_BREW_USER, else the owner of the brew
@@ -580,11 +830,13 @@ collect_brew() {
     fi
     if [ -z "$u" ] || [ "$u" = "root" ]; then
       log "brew: running as root and no usable non-root user found (set OCS_PKGMGR_BREW_USER)"
+      MGR_AVAILABLE[brew]=0
       add_error "brew requires a non-root user (set OCS_PKGMGR_BREW_USER) - collection skipped"
       return 1
     fi
     if ! command -v runuser >/dev/null 2>&1; then
       log "brew: runuser not found - cannot delegate to user '$u'"
+      MGR_AVAILABLE[brew]=0
       add_error "brew: runuser not found - cannot delegate to user '$u' (set OCS_PKGMGR_BREW_USER)"
       return 1
     fi
@@ -592,7 +844,6 @@ collect_brew() {
     log "brew: running as root - delegating brew commands to user '$u'"
   fi
 
-  DETECTED_BREW=1
   log "brew: collecting installed formulae and casks"
   local out rc line pkg ver src tap avail upg
 
@@ -646,7 +897,6 @@ for f in data.get("formulae", []):
   else
     while read -r pkg ver; do
       [ -n "$pkg" ] || continue
-      case "$pkg" in *[!a-zA-Z0-9@._+-]*) continue ;; esac   # noise, not rows
       avail=""; upg=0
       if [ -n "${AVAIL[$pkg]:-}" ]; then avail=${AVAIL[$pkg]}; upg=1; fi
       src="homebrew"
@@ -662,7 +912,6 @@ for f in data.get("formulae", []):
   else
     while read -r pkg ver; do
       [ -n "$pkg" ] || continue
-      case "$pkg" in *[!a-zA-Z0-9@._+-]*) continue ;; esac
       avail=""; upg=0
       if [ -n "${AVAIL[$pkg]:-}" ]; then avail=${AVAIL[$pkg]}; upg=1; fi
       add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "cask" "brew" "machine"
@@ -671,38 +920,82 @@ for f in data.get("formulae", []):
   return 0
 }
 
-resolve_pm_state() {
-  PM_AVAILABLE=0
-  [ $DETECTED_APT -eq 1 ] && PM_AVAILABLE=1
-  [ $DETECTED_PACMAN -eq 1 ] && PM_AVAILABLE=1
-  [ $DETECTED_FLATPAK -eq 1 ] && PM_AVAILABLE=1
-  [ $DETECTED_SNAP -eq 1 ] && PM_AVAILABLE=1
-  [ $DETECTED_DNF -eq 1 ] && PM_AVAILABLE=1
-  [ $DETECTED_PKG -eq 1 ] && PM_AVAILABLE=1
-  [ $DETECTED_BREW -eq 1 ] && PM_AVAILABLE=1
+read_manager_version() { # manager; populates MGR_VERSION and reports real failures
+  local m=$1 out rc v=""
+  [ "${MGR_AVAILABLE[$m]:-0}" -eq 1 ] || return 0
+  case "$m" in
+    apt)
+      command -v apt-get >/dev/null 2>&1 || return 0
+      out=$(pm_run apt-get --version); rc=$?
+      ;;
+    dnf) out=$(pm_run dnf --version); rc=$? ;;
+    pacman) out=$(pm_run pacman --version); rc=$? ;;
+    pkg) out=$(pm_run pkg --version); rc=$? ;;
+    flatpak) out=$(pm_run flatpak --version); rc=$? ;;
+    snap) out=$(pm_run snap version); rc=$? ;;
+    brew)
+      out=$(brew_call --version); rc=$?
+      if [ $rc -eq 0 ]; then
+        v=$(printf '%s\n' "$out" | head -n 1)
+      fi
+      ;;
+    *) return 0 ;;
+  esac
+  if [ $rc -ne 0 ]; then
+    add_manager_error "$m" "$m version query failed (exit $rc)"
+    return 0
+  fi
+  if [ "$m" != "brew" ]; then
+    v=$(extract_version "$out")
+  fi
+  MGR_VERSION[$m]=$v
+}
 
-  # pm_version from the PRIMARY manager:
-  # apt > dnf > pacman > pkg > flatpak > snap > brew
-  local out
+resolve_pm_state() {
+  local m primary=""
+  PM_AVAILABLE=0
   PM_VERSION=""
-  if [ $DETECTED_APT -eq 1 ]; then
-    command -v apt-get >/dev/null 2>&1 && out=$(pm_run apt-get --version) \
-      && PM_VERSION=$(extract_version "$out")
-  elif [ $DETECTED_DNF -eq 1 ]; then
-    out=$(pm_run dnf --version) && PM_VERSION=$(extract_version "$out")
-  elif [ $DETECTED_PACMAN -eq 1 ]; then
-    out=$(pm_run pacman --version) && PM_VERSION=$(extract_version "$out")
-  elif [ $DETECTED_PKG -eq 1 ]; then
-    out=$(pm_run pkg --version) && PM_VERSION=$(extract_version "$out")
-  elif [ $DETECTED_FLATPAK -eq 1 ]; then
-    out=$(pm_run flatpak --version) && PM_VERSION=$(extract_version "$out")
-  elif [ $DETECTED_SNAP -eq 1 ]; then
-    out=$(pm_run snap version) && PM_VERSION=$(extract_version "$out")
-  elif [ $DETECTED_BREW -eq 1 ]; then
-    # first line of brew --version, e.g. "Homebrew 4.2.21"
-    out=$(brew_call --version) && PM_VERSION=$(printf '%s\n' "$out" | head -n 1)
+  # Read each detected manager once.  The legacy pm_version still comes from
+  # the primary manager (apt > dnf > pacman > pkg > flatpak > snap > brew),
+  # while manager_version retains the per-provider value on every row.
+  for m in apt dnf pacman pkg flatpak snap brew; do
+    [ "${MGR_DETECTED[$m]:-0}" -eq 1 ] || continue
+    [ "${MGR_AVAILABLE[$m]:-0}" -eq 1 ] && PM_AVAILABLE=1
+    [ -n "$primary" ] || primary=$m
+    read_manager_version "$m"
+  done
+  if [ -n "$primary" ]; then
+    PM_VERSION="${MGR_VERSION[$primary]:-}"
   fi
   log "machine state: pm_available=$PM_AVAILABLE pm_version='$PM_VERSION' error='$PM_ERROR'"
+}
+
+emit_manager_state_rows() {
+  local m
+  if [ "$SCAN_AMBIGUOUS" -eq 0 ] && [ "$SCAN_PARTIAL" -eq 0 ]; then
+    # A complete sweep represents every supported provider, but package rows
+    # already carry manager_* state.  Add an empty row only when that provider
+    # has no package rows; this avoids redundant states and still represents
+    # removed providers with manager_available=false.
+    for m in apt dnf pacman pkg flatpak snap brew; do
+      if [ "${MGR_ROWS[$m]:-0}" -eq 0 ]; then
+        add_state_row "$m"
+      fi
+    done
+  else
+    # On a partial/ambiguous sweep, report only providers actually detected;
+    # never turn "not probed successfully" into "not installed".  Detected
+    # providers with package rows already carry their precise manager_error.
+    for m in apt dnf pacman pkg flatpak snap brew; do
+      [ "${MGR_DETECTED[$m]:-0}" -eq 1 ] || continue
+      if [ "${MGR_ROWS[$m]:-0}" -eq 0 ]; then
+        add_state_row "$m"
+      fi
+    done
+    if [ ${#ROW_ID[@]} -eq 0 ]; then
+      add_state_row ""
+    fi
+  fi
 }
 
 # -------------------------------------------------------------- JSON output
@@ -717,12 +1010,29 @@ json_escape() { # manual escaping fallback (no python3 on the machine)
   printf '%s' "$s" | tr -d '\000-\037'
 }
 
+row_manager_available() {
+  local m=$1
+  if [ -n "$m" ]; then printf '%s' "${MGR_AVAILABLE[$m]:-0}"; else printf '0'; fi
+}
+row_manager_version() {
+  local m=$1
+  if [ -n "$m" ]; then printf '%s' "${MGR_VERSION[$m]:-}"; fi
+}
+row_manager_error() {
+  local m=$1
+  if [ -n "$m" ]; then printf '%s' "${MGR_ERROR[$m]:-}"; else printf '%s' "$PM_ERROR"; fi
+}
+
 OUT_JSON="[" JSON_ROW_SEEN=0
 append_manual_row() { # id name version avail upg src mgr scope
   local id=$1 name=$2 ver=$3 avail=$4 upg=$5 src=$6 mgr=$7 scope=$8
-  local bool_pma="false" bool_upg="false"
-  [ $PM_AVAILABLE -eq 1 ] && bool_pma="true"
+  local bool_pma="false" bool_upg="false" bool_mma="false"
+  local mversion merror
+  mversion=$(row_manager_version "$mgr")
+  merror=$(row_manager_error "$mgr")
+  [ "$PM_AVAILABLE" -eq 1 ] && bool_pma="true"
   [ "$upg" = "1" ] && bool_upg="true"
+  [ "$(row_manager_available "$mgr")" = "1" ] && bool_mma="true"
   if [ $JSON_ROW_SEEN -eq 1 ]; then OUT_JSON+=","; fi
   JSON_ROW_SEEN=1
   OUT_JSON+="{\"id\":\"$(json_escape "$id")\",\"name\":\"$(json_escape "$name")\""
@@ -730,7 +1040,9 @@ append_manual_row() { # id name version avail upg src mgr scope
   OUT_JSON+=",\"is_upgradable\":$bool_upg,\"source\":\"$(json_escape "$src")\""
   OUT_JSON+=",\"manager\":\"$(json_escape "$mgr")\",\"scope\":\"$(json_escape "$scope")\""
   OUT_JSON+=",\"pm_available\":$bool_pma,\"pm_version\":\"$(json_escape "$PM_VERSION")\""
-  OUT_JSON+=",\"error\":\"$(json_escape "$PM_ERROR")\"}"
+  OUT_JSON+=",\"error\":\"$(json_escape "$PM_ERROR")\""
+  OUT_JSON+=",\"manager_available\":$bool_mma,\"manager_version\":\"$(json_escape "$mversion")\""
+  OUT_JSON+=",\"manager_error\":\"$(json_escape "$merror")\"}"
 }
 
 manual_emit() {
@@ -750,11 +1062,13 @@ manual_emit() {
 
 python3_emit() { # rows are fed as TSV; first line = machine state
   local feed=("$PM_AVAILABLE"$'\t'"$PM_VERSION"$'\t'"$PM_ERROR")
-  local i
+  local i m
   for i in "${!ROW_ID[@]}"; do
+    m=${ROW_MANAGER[$i]}
     feed+=("${ROW_ID[$i]}"$'\t'"${ROW_NAME[$i]}"$'\t'"${ROW_VERSION[$i]}"$'\t'\
 "${ROW_AVAIL[$i]}"$'\t'"${ROW_UPG[$i]}"$'\t'"${ROW_SOURCE[$i]}"$'\t'\
-"${ROW_MANAGER[$i]}"$'\t'"${ROW_SCOPE[$i]}")
+"${ROW_MANAGER[$i]}"$'\t'"${ROW_SCOPE[$i]}"$'\t'\
+"$(row_manager_available "$m")"$'\t'"$(row_manager_version "$m")"$'\t'"$(row_manager_error "$m")")
   done
   printf '%s\n' "${feed[@]}" | python3 -c '
 import json, sys
@@ -766,7 +1080,9 @@ pm_version = head[1]
 pm_error = head[2]
 
 def make_row(fields):
-    fields = (fields + [""] * 8)[:8]
+    fields = (fields + [""] * 11)[:11]
+    if not fields[6] and not fields[10]:
+        fields[10] = pm_error
     return {
         "id": fields[0],
         "name": fields[1],
@@ -779,6 +1095,9 @@ def make_row(fields):
         "pm_available": pm_available,
         "pm_version": pm_version,
         "error": pm_error,
+        "manager_available": fields[8] == "1",
+        "manager_version": fields[9],
+        "manager_error": fields[10],
     }
 
 rows = [make_row([])] if len(lines) < 2 else [make_row(l.split("\t")) for l in lines[1:]]
@@ -798,18 +1117,73 @@ build_json() {
   manual_emit
 }
 
+# --------------------------------------------------------------- cache safety
+cache_is_usable() {
+  [ -f "$CACHE_FILE" ] && [ ! -L "$CACHE_FILE" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$CACHE_FILE" <<'PY' 2>&3
+import json, re, sys
+PACKAGE_CHARS = re.compile(r'[A-Za-z0-9._+:~@-]+')
+def package_segment(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 255 and
+            value not in ('.', '..') and
+            not value.startswith(('-', '~', '/', '@')) and
+            PACKAGE_CHARS.fullmatch(value) is not None)
+def package_token(value):
+    if (not isinstance(value, str) or not 1 <= len(value) <= 255 or
+            '\\' in value):
+        return False
+    if '/' not in value:
+        return package_segment(value)
+    if value.count('/') != 1 or not value.startswith('@'):
+        return False
+    scope, package = value[1:].split('/')
+    return package_segment(scope) and package_segment(package)
+try:
+    rows = json.load(open(sys.argv[1]))
+    assert isinstance(rows, list) and rows
+    assert all(isinstance(r, dict) for r in rows)
+    assert all(isinstance(r.get('id'), str) and
+               (not r['id'] or package_token(r['id'])) for r in rows)
+    assert all(not r.get('error') and not r.get('manager_error') for r in rows)
+    # Only caches written by the complete-scan schema are authoritative.
+    # A provider may be represented by package rows or by one state-only row;
+    # either way at least one row must carry valid manager_* fields.
+    managers = {'apt', 'dnf', 'pacman', 'pkg', 'flatpak', 'snap', 'brew'}
+    for manager in managers:
+        represented = [r for r in rows if r.get('manager') == manager]
+        assert represented
+        assert any(isinstance(r.get('manager_available'), bool) and
+                   isinstance(r.get('manager_version'), str) and
+                   isinstance(r.get('manager_error'), str) for r in represented)
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
+json_is_valid() {
+  command -v python3 >/dev/null 2>&1 || return 1
+  printf '%s\n' "$1" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert isinstance(r,list) and r' 2>&3
+}
+
+cleanup_collector() {
+  [ -z "$CACHE_TMP" ] || rm -f "$CACHE_TMP" 2>/dev/null
+  [ -z "$WATCHDOG_DIR" ] || rm -rf "$WATCHDOG_DIR" 2>/dev/null
+}
+trap cleanup_collector EXIT
+
 # --------------------------------------------------------------------- main
 
 log "=== pkgmgr collector start (pid $$) ==="
 
 # cache hit? (file mtime younger than 24h)
 if [ "$NO_CACHE" -eq 0 ] && [ -f "$CACHE_FILE" ]; then
-  if [ -n "$(find "$CACHE_FILE" -mmin -"$CACHE_MAX_AGE_MIN" -print 2>/dev/null)" ]; then
+  if [ -n "$(find "$CACHE_FILE" -mmin -"$CACHE_MAX_AGE_MIN" -print 2>/dev/null)" ] && cache_is_usable; then
     log "cache hit: $CACHE_FILE (age < 24h)"
     cat "$CACHE_FILE"
     exit 0
   fi
-  log "cache stale: $CACHE_FILE"
+  log "cache stale, invalid, or non-authoritative: $CACHE_FILE"
 fi
 
 collect_apt
@@ -820,22 +1194,32 @@ collect_dnf
 collect_pkg
 collect_brew
 resolve_pm_state
+emit_manager_state_rows
 
 JSON="$(build_json)"
 
-# cache the scan (best effort; failure is logged, never fatal). The write
-# is ATOMIC: write to a temp file first, then mv -f it over the cache file,
-# so a killed collector never leaves truncated JSON behind (which would be
-# served for the next 24h).
-if mkdir -p "$CACHE_DIR" 2>/dev/null; then
-  if printf '%s\n' "$JSON" > "$CACHE_FILE.tmp" 2>/dev/null && mv -f "$CACHE_FILE.tmp" "$CACHE_FILE" 2>/dev/null; then
-    log "scan cached to $CACHE_FILE"
+# Cache only a complete, unambiguous, successful scan.  The temporary file is
+# unique and lives beside the destination, so concurrent collectors never
+# share a temp name and mv(3) remains an atomic same-filesystem replacement.
+if [ "$SCAN_CACHEABLE" -eq 1 ] && [ "$SCAN_AMBIGUOUS" -eq 0 ] && [ "$SCAN_PARTIAL" -eq 0 ] && [ -z "$PM_ERROR" ] && json_is_valid "$JSON"; then
+  if [ -e "$CACHE_DIR" ] || [ -L "$CACHE_DIR" ]; then
+    secure_dir "$CACHE_DIR" || log "warning: unsafe cache dir $CACHE_DIR - scan not cached"
   else
-    rm -f "$CACHE_FILE.tmp" 2>/dev/null
-    log "warning: cannot write cache file $CACHE_FILE"
+    mkdir -p "$CACHE_DIR" 2>/dev/null && secure_dir "$CACHE_DIR" || log "warning: cannot create safe cache dir $CACHE_DIR - scan not cached"
+  fi
+  if secure_dir "$CACHE_DIR" 2>/dev/null; then
+    CACHE_TMP=$(mktemp "$CACHE_DIR/.last-scan.json.XXXXXX" 2>/dev/null) || CACHE_TMP=""
+    if [ -n "$CACHE_TMP" ] && printf '%s\n' "$JSON" >"$CACHE_TMP" 2>/dev/null && mv -f "$CACHE_TMP" "$CACHE_FILE" 2>/dev/null; then
+      CACHE_TMP=""
+      log "scan cached to $CACHE_FILE"
+    else
+      [ -z "$CACHE_TMP" ] || rm -f "$CACHE_TMP" 2>/dev/null
+      CACHE_TMP=""
+      log "warning: cannot write cache file $CACHE_FILE"
+    fi
   fi
 else
-  log "warning: cannot create cache dir $CACHE_DIR - scan not cached"
+  log "scan failed, ambiguous, or invalid - result intentionally not cached"
 fi
 
 # single-line JSON array on stdout - the only stdout write of this script
