@@ -123,6 +123,7 @@ export async function createComponent(api) {
 								<th>{{ $t('pkgmgr.package') }}</th>
 								<th>{{ $t('pkgmgr.installed_version') }}</th>
 								<th>{{ $t('pkgmgr.available_version') }}</th>
+								<th>{{ $t('pkgmgr.source') }}</th>
 								<th></th>
 							</tr>
 						</thead>
@@ -131,6 +132,7 @@ export async function createComponent(api) {
 								<td>{{ row.name || row.package_id }}</td>
 								<td>{{ row.installed_version }}</td>
 								<td>{{ row.available_version }}</td>
+								<td>{{ row.source }}</td>
 								<td>
 									<button class="btn btn-sm btn-primary" @click="upgradeOne(row)">
 										{{ $t('pkgmgr.upgrade') }}
@@ -148,6 +150,7 @@ export async function createComponent(api) {
 								<th>{{ $t('pkgmgr.package') }}</th>
 								<th>{{ $t('pkgmgr.name') }}</th>
 								<th>{{ $t('pkgmgr.installed_version') }}</th>
+								<th>{{ $t('pkgmgr.source') }}</th>
 								<th>{{ $t('pkgmgr.scope') }}</th>
 							</tr>
 						</thead>
@@ -156,6 +159,7 @@ export async function createComponent(api) {
 								<td>{{ row.package_id }}</td>
 								<td>{{ row.name }}</td>
 								<td>{{ row.installed_version }}</td>
+								<td>{{ row.source }}</td>
 								<td>{{ row.scope }}</td>
 							</tr>
 							<tr v-if="!installed.length && !upgradable.length">

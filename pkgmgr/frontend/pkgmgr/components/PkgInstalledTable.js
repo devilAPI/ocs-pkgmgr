@@ -28,6 +28,7 @@ export async function createComponent(api) {
 					"installed_version",
 					"available_version",
 					"is_upgradable",
+					"source",
 					"asset_name",
 					"scope",
 					"actions",

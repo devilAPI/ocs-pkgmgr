@@ -76,9 +76,13 @@ export async function createComponent(api) {
 				try {
 					const stats = await api.http.get("pkgmgr/dashboard/")
 					this.managers = stats?.data?.managers || []
-					// keep a valid active tab if the requested one vanished
-					if (this.$route.query.tab && !this.tabKeys.includes(this.$route.query.tab)) {
-						this.activeTab = "dashboard"
+					// re-apply the deep-linked tab now that the provider
+					// tabs exist (created() ran before they were known)
+					const wanted = this.$route.query.tab
+					if (wanted) {
+						this.activeTab = this.tabKeys.includes(wanted)
+							? wanted
+							: "dashboard"
 					}
 				} catch (e) {
 					// the dashboard tab shows its own error; empty provider tabs

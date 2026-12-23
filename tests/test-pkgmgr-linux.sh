@@ -204,6 +204,45 @@ exit 1
 EOF
 }
 
+mk_apt_pending_origin() { # pending upgrades incl. 7zip (main repo candidate)
+  fake apt <<'EOF'
+#!/bin/bash
+echo "apt $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "list" ]; then
+  echo "Listing..."
+  echo "7zip/jammy 24.09 [upgradable from: 24.08]"
+  echo "firefox/jammy-updates 126.0.1 [upgradable from: 125.0.1]"
+  echo "heldpkg/jammy 2.0 [upgradable from: 1.0]"
+  exit 0
+fi
+exit 0
+EOF
+}
+
+mk_apt_cache_origin() { # policy output with version tables (real origins)
+  fake apt-cache <<'EOF'
+#!/bin/bash
+echo "apt-cache $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "policy" ]; then
+  for p in "${@:2}"; do
+    case "$p" in
+      7zip)
+        printf '7zip:\n  Installed: 24.08\n  Candidate: 24.09\n  Version table:\n *** 24.08 500\n        100 /var/lib/dpkg/status\n     24.09 500\n        500 http://deb.debian.org/debian trixie/main amd64 Packages\n' ;;
+      bash)
+        printf 'bash:\n  Installed: 5.2.15\n  Candidate: 5.2.15\n' ;;
+      firefox)
+        printf 'firefox:\n  Installed: 125.0.1\n  Candidate: 126.0.1\n  Version table:\n *** 125.0.1 500\n        100 /var/lib/dpkg/status\n     126.0.1 500\n        500 http://security.debian.org/debian-security trixie-security/updates main amd64 Packages\n' ;;
+      heldpkg)
+        printf 'heldpkg:\n  Installed: 1.0\n  Candidate: 2.0\n  Version table:\n *** 1.0 500\n        100 /var/lib/dpkg/status\n     2.0 500\n        500 http://example.org/apt custom/main amd64 Packages\n' ;;
+      *) echo "N: Unable to locate package $p" >&2; exit 100 ;;
+    esac
+  done
+  exit 0
+fi
+exit 1
+EOF
+}
+
 apt_set() { # standard fake apt family (with pending upgrades)
   mk_dpkg; mk_dpkg_query; mk_apt_pending; mk_apt_mark; mk_apt_get; mk_apt_cache
 }
@@ -214,8 +253,9 @@ mk_pacman_basic() {
 echo "pacman $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
   -Qm) exit 0 ;;
-  -Q)  printf 'linux 6.6.0\nfirefox 125.0-1\n'; exit 0 ;;
+  -Q)  printf 'linux 6.6.0\nfirefox 125.0-1\ncachyos-settings 1.0-1\n'; exit 0 ;;
   -Q*) printf 'Name : x\nVersion : 125.0-1\n'; exit 0 ;;
+  -Sl) printf 'core linux 6.6.0-1\nextra firefox 125.0-1\ncachyos cachyos-settings 1.0-1\n'; exit 0 ;;
   -Si) case "$2" in
          firefox) printf 'Repository : core\nVersion : 126.0-1\n'; exit 0 ;;
          *) echo "error: target not found: $2" >&2; exit 1 ;;
@@ -233,8 +273,9 @@ mk_pacman_aur() { # with a foreign (AUR) package "yay-thing"
 echo "pacman $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
   -Qm) printf 'yay-thing 1.0\n'; exit 0 ;;
-  -Q)  printf 'linux 6.6.0\nfirefox 125.0-1\nyay-thing 1.0\n'; exit 0 ;;
+  -Q)  printf 'linux 6.6.0\nfirefox 125.0-1\ncachyos-settings 1.0-1\nyay-thing 1.0\n'; exit 0 ;;
   -Q*) printf 'Name : x\nVersion : 1.0\n'; exit 0 ;;
+  -Sl) printf 'core linux 6.6.0-1\nextra firefox 125.0-1\ncachyos cachyos-settings 1.0-1\n'; exit 0 ;;
   -Si) case "$2" in
          firefox) printf 'Repository : core\nVersion : 126.0-1\n'; exit 0 ;;
          *) echo "error: target not found: $2" >&2; exit 1 ;;
@@ -242,6 +283,18 @@ case "$1" in
   -S)  echo "error: target not found: ${!#}" >&2; exit 1 ;;
   --version) echo "Pacman v6.1.0 - libalpm v13.0.0"; exit 0 ;;
 esac
+exit 0
+EOF
+}
+
+mk_expac() { # expac -S '%n\t%r': preferred one-call name->repo map
+  fake expac <<'EOF'
+#!/bin/bash
+echo "expac $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "-S" ]; then
+  printf 'linux\tcore\nfirefox\textra\ncachyos-settings\tcachyos\n'
+  exit 0
+fi
 exit 0
 EOF
 }
@@ -285,7 +338,7 @@ case "$1" in
     exit 0 ;;
   update)
     case " $* " in
-      *' --dry-run '*)
+      *' --no-deploy '*|*' --dry-run '*)
         printf '\tID\tArch\tBranch\tRemote\tDownload\n'
         printf '\t1.)\torg.mozilla.firefox\tx86_64\tstable\tflathub\t< 141.5 MB\n'
         ;;
@@ -357,7 +410,9 @@ mk_rpm() {
 #!/bin/bash
 echo "rpm $*" >> "$FAKE_STATE/calls.log"
 if [ "$1" = "-qa" ]; then
-  printf 'firefox\t126.0-1.fc40\n'
+  printf 'firefox\t126.0-1.fc40\tupdates\n'
+  printf 'coolapp\t1.0-1.fc40\tcopr:copr.fedorainfracloud.org:me:myrepo\n'
+  printf 'orphan\t2.0-1.fc40\t(none)\n'
   exit 0
 fi
 if [ "$1" = "-q" ]; then
@@ -393,7 +448,7 @@ echo "pkg $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
   --version) echo "1.21.3"; exit 0 ;;
   query)
-    case "$*" in *%n*) printf 'pkgapp\t1.0\n' ;; *) echo "1.0" ;; esac
+    case "$*" in *%n*) printf 'pkgapp\t1.0\twww/pkgapp\n' ;; *) echo "1.0" ;; esac
     exit 0 ;;
   rquery) echo "1.1"; exit 0 ;;
   upgrade) printf 'The following 1 package(s) will be affected:\nInstalled packages to be UPGRADED:\n\tpkgapp: 1.0 -> 1.1\n'; exit 0 ;;
@@ -497,6 +552,32 @@ exit 0
 EOF
 }
 
+mk_brew_taps() { # brew info --json=v2 --installed exposes formula taps
+  fake brew <<'EOF'
+#!/bin/bash
+echo "brew $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Homebrew 4.2.21"; exit 0 ;;
+  info)
+    if [ "$2" = "--json=v2" ]; then
+      printf '{"formulae":[{"name":["wget"],"tap":"homebrew/core"},{"name":["forge","custom-forge"],"tap":"someuser/sometap"}],"casks":[{"token":"firefox","tap":"homebrew/cask"}]}\n'
+      exit 0
+    fi
+    exit 0 ;;
+  list)
+    cask=0
+    for a in "${@:2}"; do [ "$a" = "--cask" ] && cask=1; done
+    if [ $cask -eq 1 ]; then echo "firefox 125.0.1"; exit 0; fi
+    printf 'wget 1.21.4\nforge 0.9.0\n'; exit 0 ;;
+  outdated) echo "wget (1.21.4 -> 1.21.5)"; exit 0 ;;
+  install) echo "installed ${!#}"; exit 0 ;;
+  upgrade) echo "upgrading ${!#}"; exit 0 ;;
+  update) echo "Updated Homebrew"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
 mk_runuser() { # fake runuser: records the delegation and execs the command
   fake runuser <<'EOF'
 #!/bin/bash
@@ -556,13 +637,28 @@ pyassert "len([r for r in rows if r['id'] == 'heldpkg']) == 1 and [r for r in ro
 pyassert "rows[0]['pm_available'] is True and rows[0]['pm_version'] == '2.7.14'" 'pm_available=true, pm_version from primary manager (apt)'
 pyassert "list(rows[0].keys()) == ['id','name','version','available_version','is_upgradable','source','manager','scope','pm_available','pm_version','error']" 'row keys in exact schema order'
 
+echo '== 2b. fake apt: true origin for the upgradable set only =='
+new_sandbox c2b
+mk_dpkg; mk_dpkg_query; mk_apt_pending_origin; mk_apt_mark; mk_apt_get; mk_apt_cache_origin
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert "any(r['id'] == '7zip' and r['source'] == 'trixie/main' and r['is_upgradable'] is True and r['available_version'] == '24.09' for r in rows)" 'upgradable 7zip row carries the main-repo origin (trixie/main)'
+pyassert "any(r['id'] == 'firefox' and r['source'] == 'trixie-security/updates' and r['is_upgradable'] is True for r in rows)" 'upgradable firefox row carries the security-repo origin'
+pyassert "any(r['id'] == 'bash' and r['source'] == 'repo' for r in rows)" 'non-upgradable row keeps the generic source=repo'
+pyassert "any(r['id'] == 'heldpkg' and r['source'] == 'repo' and r['is_upgradable'] is False for r in rows)" 'held package keeps source=repo (never upgradable)'
+if [ "$(calls apt-cache)" -eq 1 ]; then ok 'one batched apt-cache policy call for the upgradable set'; else bad "apt-cache policy called $(calls apt-cache) times"; fi
+if ! called 'apt-cache policy bash'; then ok 'apt-cache policy NOT called for non-upgradable packages'; else bad 'apt-cache policy called for a non-upgradable package'; fi
+
 echo '== 3. pacman + flatpak + snap together =='
 new_sandbox c3
 mk_pacman_basic; mk_checkupdates; mk_flatpak; mk_snap
 run_collector
 if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
 if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
-pyassert "any(r['id'] == 'firefox' and r['manager'] == 'pacman' and r['source'] == 'repo' and r['is_upgradable'] is True and r['available_version'] == '126.0-1' for r in rows)" 'pacman row with manager=pacman source=repo and new version'
+pyassert "any(r['id'] == 'firefox' and r['manager'] == 'pacman' and r['source'] == 'extra' and r['is_upgradable'] is True and r['available_version'] == '126.0-1' for r in rows)" 'pacman row with manager=pacman source=extra (real repo) and new version'
+pyassert "any(r['id'] == 'linux' and r['manager'] == 'pacman' and r['source'] == 'core' for r in rows)" 'pacman row from the core repo shows source=core'
+pyassert "any(r['id'] == 'cachyos-settings' and r['manager'] == 'pacman' and r['source'] == 'cachyos' for r in rows)" 'pacman row from a CUSTOM repo shows the real repo name (cachyos)'
 pyassert "any(r['id'] == 'org.mozilla.firefox' and r['manager'] == 'flatpak' and r['source'] == 'flathub' and r['scope'] == 'machine' and r['is_upgradable'] is True for r in rows)" 'flatpak system row with source=flathub, upgradable'
 pyassert "sum(1 for r in rows if r['id'] == 'org.mozilla.firefox') == 1" 'duplicate user-install flatpak skipped (one row)'
 pyassert "any(r['id'] == 'org.gnome.Calculator' and r['manager'] == 'flatpak' and r['scope'] == 'user' for r in rows)" 'flatpak user install tagged scope=user'
@@ -586,6 +682,22 @@ run_collector
 pyassert "any(r['id'] == 'yay-thing' and r['source'] == 'aur' and r['is_upgradable'] is False for r in rows)" 'without build user: AUR package not upgradable'
 pyassert "rows[0]['error'] == ''" 'no error when OCS_PKGMGR_BUILD_USER is unset'
 if ! called 'yay'; then ok 'yay NOT invoked without OCS_PKGMGR_BUILD_USER'; else bad 'yay NOT invoked without OCS_PKGMGR_BUILD_USER'; fi
+new_sandbox c4c
+mk_pacman_aur; mk_checkupdates
+run_collector
+pyassert "any(r['id'] == 'yay-thing' and r['source'] == 'local' for r in rows)" 'foreign package without yay shows source=local'
+pyassert "any(r['id'] == 'cachyos-settings' and r['source'] == 'cachyos' for r in rows)" 'repo packages still show the real repo name without yay'
+pyassert "rows[0]['error'] == ''" 'no error on the foreign-without-yay scan'
+
+echo '== 4d. pacman: expac preferred over pacman -Sl =='
+new_sandbox c4d
+mk_pacman_aur; mk_checkupdates; mk_expac
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+pyassert "any(r['id'] == 'firefox' and r['manager'] == 'pacman' and r['source'] == 'extra' for r in rows)" 'repo names come from expac (firefox -> extra)'
+pyassert "any(r['id'] == 'cachyos-settings' and r['source'] == 'cachyos' for r in rows)" 'custom repo name from expac (cachyos-settings -> cachyos)'
+if called 'expac -S'; then ok 'expac -S invoked once for the repo map'; else bad 'expac -S invoked for the repo map'; fi
+if ! called 'pacman -Sl'; then ok 'pacman -Sl NOT called when expac is available'; else bad 'pacman -Sl called despite expac'; fi
 
 echo '== 5. cache: identical output, no re-scan =='
 new_sandbox c5
@@ -657,8 +769,10 @@ new_sandbox c12
 mk_rpm; mk_dnf; mk_pkg
 run_collector
 if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
-pyassert "any(r['id'] == 'firefox' and r['manager'] == 'dnf' and r['source'] == 'repo' and r['available_version'] == '127.0-1.fc40' and r['is_upgradable'] is True for r in rows)" 'dnf row with pending version'
-pyassert "any(r['id'] == 'pkgapp' and r['manager'] == 'pkg' and r['available_version'] == '1.1' and r['is_upgradable'] is True for r in rows)" 'pkg row with pending version'
+pyassert "any(r['id'] == 'firefox' and r['manager'] == 'dnf' and r['source'] == 'updates' and r['available_version'] == '127.0-1.fc40' and r['is_upgradable'] is True for r in rows)" 'dnf row with real repoid (updates) and pending version'
+pyassert "any(r['id'] == 'coolapp' and r['manager'] == 'dnf' and r['source'] == 'copr:copr.fedorainfracloud.org:me:myrepo' for r in rows)" 'dnf row from a copr repo shows the copr repo id'
+pyassert "any(r['id'] == 'orphan' and r['manager'] == 'dnf' and r['source'] == 'repo' for r in rows)" 'dnf row with (none) FROM_REPO degrades to source=repo'
+pyassert "any(r['id'] == 'pkgapp' and r['manager'] == 'pkg' and r['source'] == 'www/pkgapp' and r['available_version'] == '1.1' and r['is_upgradable'] is True for r in rows)" 'pkg row with ports origin (www/pkgapp) and pending version'
 pyassert "rows[0]['pm_version'] == '4.18.1'" 'pm_version from dnf (beats pkg)'
 
 echo '== 13. runner AUR install via yay =='
@@ -710,6 +824,18 @@ pyassert "any(r['id'] == 'ripgrep' and r['source'] == 'homebrew' and r['is_upgra
 pyassert "any(r['id'] == 'firefox' and r['source'] == 'cask' and r['version'] == '125.0.1' and r['is_upgradable'] is False for r in rows)" 'cask row with source=cask'
 pyassert "rows[0]['pm_available'] is True and rows[0]['pm_version'] == 'Homebrew 4.2.21'" 'pm_available=true, pm_version = first line of brew --version'
 pyassert "rows[0]['error'] == ''" 'no error on a healthy brew machine'
+
+echo '== 16b. fake brew: formula taps as source (homebrew/core, custom tap) =='
+new_sandbox c16b
+mk_brew_taps
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert "any(r['id'] == 'wget' and r['manager'] == 'brew' and r['source'] == 'homebrew/core' for r in rows)" 'formula from homebrew/core carries the tap as source'
+pyassert "any(r['id'] == 'forge' and r['manager'] == 'brew' and r['source'] == 'someuser/sometap' for r in rows)" 'formula from a CUSTOM tap carries the tap as source'
+pyassert "any(r['id'] == 'firefox' and r['manager'] == 'brew' and r['source'] == 'cask' for r in rows)" 'cask keeps source=cask even though its tap is known'
+if called 'brew info --json=v2 --installed'; then ok 'ONE brew info --json=v2 --installed call collects the taps'; else bad 'brew info --json=v2 --installed invoked'; fi
+if [ "$(calls brew)" -eq 5 ]; then ok 'tap lookup adds exactly one brew call to the scan'; else bad "brew call count $(calls brew) (expected 5)"; fi
 
 echo '== 17. brew as root: delegation via OCS_PKGMGR_BREW_USER =='
 new_sandbox c17
@@ -813,12 +939,12 @@ new_sandbox c25
 mk_brew
 run_collector
 OUT1="$OUT"
-if [ "$(calls brew)" -eq 4 ]; then ok 'first scan invoked brew 4 times'; else bad "first scan brew calls: $(calls brew)"; fi
+if [ "$(calls brew)" -eq 5 ]; then ok 'first scan invoked brew 5 times'; else bad "first scan brew calls: $(calls brew)"; fi
 run_collector
 if [ "$OUT" = "$OUT1" ]; then ok 'cached scan returns identical output'; else bad 'cached scan output differs'; fi
-if [ "$(calls brew)" -eq 4 ]; then ok 'cache hit: brew NOT invoked again'; else bad "cache hit: brew called $(calls brew) times"; fi
+if [ "$(calls brew)" -eq 5 ]; then ok 'cache hit: brew NOT invoked again'; else bad "cache hit: brew called $(calls brew) times"; fi
 run_collector --no-cache
-if [ "$(calls brew)" -eq 8 ]; then ok '--no-cache forces a fresh scan'; else bad "--no-cache: brew called $(calls brew) times"; fi
+if [ "$(calls brew)" -eq 10 ]; then ok '--no-cache forces a fresh scan'; else bad "--no-cache: brew called $(calls brew) times"; fi
 if [ "$OUT" = "$OUT1" ]; then ok 'fresh scan output matches'; else bad 'fresh scan output differs'; fi
 
 # -------------------------------------------------------------------- summary

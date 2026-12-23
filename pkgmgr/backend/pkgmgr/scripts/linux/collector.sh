@@ -92,6 +92,7 @@ done
 declare -a ROW_ID=() ROW_NAME=() ROW_VERSION=() ROW_AVAIL=() ROW_UPG=()
 declare -a ROW_SOURCE=() ROW_MANAGER=() ROW_SCOPE=()
 declare -A AVAIL=() HELD=() FOREIGN=() SEEN=()
+declare -A PACREPO=() APT_ORIGIN=() BREW_TAP=()   # per-package origin maps
 PM_AVAILABLE=0
 PM_VERSION=""
 PM_ERROR=""
@@ -109,23 +110,53 @@ add_error() {
   log "error: $1"
 }
 
-extract_version() { # first version-like token of the first line
-                    # ("Pacman v6.1.0 ..." -> "6.1.0")
-  printf '%s\n' "$1" | awk 'NR == 1 {
-    for (i = 1; i <= NF; i++) {
-      t = $i; sub(/^v/, "", t)
-      if (t ~ /^[0-9]+\./) { print t; exit }
+extract_version() { # first version-like token of the first non-empty
+                    # line ("Pacman v6.1.0 ..." -> "6.1.0"; pacman >= 7
+                    # prints a blank line before the version banner)
+  printf '%s\n' "$1" | awk '
+    /^[[:space:]]*$/ { next }
+    {
+      for (i = 1; i <= NF; i++) {
+        t = $i; sub(/^v/, "", t)
+        if (t ~ /^[0-9]+\./) { print t; exit }
+      }
+      exit
     }
-  }'
+  '
 }
 
 # ----------------------------------------------------------------- managers
+
+apt_origin_batch() { # apt-cache policy <names...> -> APT_ORIGIN name->origin
+  # Parses the candidate-version origin line ("<pin> <uri> <suite/component>
+  # <arch> Packages") for each requested package; anything unparseable simply
+  # leaves the row at the generic "repo" source.
+  local out rc pkg origin
+  out=$(pm_run apt-cache policy "$@"); rc=$?
+  if [ $rc -ne 0 ]; then
+    log "apt: apt-cache policy failed (exit $rc) - rows keep source='repo'"
+    return 0
+  fi
+  while IFS=$'\t' read -r pkg origin; do
+    [ -n "$pkg" ] && [ -n "$origin" ] && APT_ORIGIN[$pkg]=$origin
+  done <<<"$(printf '%s\n' "$out" | awk '
+    /^[^ \t]/ { pkg = $1; sub(/:$/, "", pkg); cand = ""; grab = 0; next }
+    $1 == "Candidate:" { cand = $2; next }
+    cand != "" && $1 == "***" && $2 == cand { grab = 1; next }
+    cand != "" && $1 != "***" && $1 == cand && $2 ~ /^[0-9]+$/ { grab = 1; next }
+    grab == 1 && NF >= 5 && $1 ~ /^[0-9]+$/ && $NF ~ /^Packages/ {
+      print pkg "\t" $3; grab = 0
+    }
+  ')"
+  return 0
+}
 
 collect_apt() {
   command -v dpkg >/dev/null 2>&1 || return 0
   DETECTED_APT=1
   log "apt: collecting installed packages (dpkg)"
-  local out rc line pkg ver avail upg
+  local out rc line pkg ver src avail upg p
+  declare -a batch=()
 
   AVAIL=(); HELD=()
 
@@ -158,6 +189,21 @@ collect_apt() {
     fi
   fi
 
+  # True origin (suite/component, e.g. "trixie/main") for the UPGRADABLE set
+  # only: apt-cache policy is a per-package call and far too slow for a full
+  # ~2000-package sweep, but a handful of pending upgrades costs one extra
+  # (chunked) invocation. Everything else keeps the generic "repo" source.
+  APT_ORIGIN=()
+  if command -v apt-cache >/dev/null 2>&1; then
+    batch=()
+    for p in "${!AVAIL[@]}"; do
+      [ -n "${HELD[$p]:-}" ] && continue
+      batch+=("$p")
+      if [ ${#batch[@]} -ge 50 ]; then apt_origin_batch "${batch[@]}"; batch=(); fi
+    done
+    [ ${#batch[@]} -gt 0 ] && apt_origin_batch "${batch[@]}"
+  fi
+
   # installed packages: tab-separated printf-style format string
   out=$(pm_run dpkg-query -W -f='${Package}\t${Version}\n'); rc=$?
   if [ $rc -ne 0 ]; then
@@ -173,7 +219,9 @@ collect_apt() {
     elif [ -n "${AVAIL[$pkg]:-}" ]; then
       avail=${AVAIL[$pkg]}; upg=1
     fi
-    add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "repo" "apt" "machine"
+    src="repo"
+    [ -n "$avail" ] && [ -n "${APT_ORIGIN[$pkg]:-}" ] && src=${APT_ORIGIN[$pkg]}
+    add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "$src" "apt" "machine"
   done <<<"$out"
   return 0
 }
@@ -182,7 +230,7 @@ collect_pacman() {
   command -v pacman >/dev/null 2>&1 || return 0
   DETECTED_PACMAN=1
   log "pacman: collecting installed packages"
-  local out rc line pkg ver src avail upg
+  local out rc line pkg ver src repo avail upg aur_src="local"
 
   AVAIL=()
 
@@ -238,6 +286,36 @@ collect_pacman() {
     [ -n "$pkg" ] && FOREIGN[$pkg]=1
   done <<<"$out"
 
+  # name -> repository map built in ONE call so every row carries the real
+  # repo name (core, extra, multilib, custom repos like cachyos or
+  # chaotic-aur). expac is preferred (one call, all repo packages); without
+  # it `pacman -Sl` ("repo name version" triples) is used. If both fail the
+  # rows keep the generic "repo" source - never an error.
+  PACREPO=()
+  if command -v expac >/dev/null 2>&1; then
+    out=$(pm_run expac -S '%n\t%r'); rc=$?
+    if [ $rc -eq 0 ]; then
+      while IFS=$'\t' read -r pkg repo; do
+        [ -n "$pkg" ] && [ -n "$repo" ] && PACREPO[$pkg]=$repo
+      done <<<"$out"
+    else
+      log "pacman: expac -S failed (exit $rc) - falling back to pacman -Sl"
+    fi
+  fi
+  if [ ${#PACREPO[@]} -eq 0 ]; then
+    out=$(pm_run pacman -Sl); rc=$?
+    if [ $rc -eq 0 ]; then
+      while read -r repo pkg ver; do
+        [ -n "$pkg" ] && [ -n "$repo" ] && PACREPO[$pkg]=$repo
+      done <<<"$out"
+    else
+      log "pacman: pacman -Sl failed (exit $rc) - rows keep source='repo'"
+    fi
+  fi
+
+  # foreign (AUR) packages: "aur" when yay can manage them, else "local"
+  command -v yay >/dev/null 2>&1 && aur_src="aur"
+
   out=$(pm_run pacman -Q); rc=$?
   if [ $rc -ne 0 ]; then
     add_error "pacman -Q failed (exit $rc)"
@@ -245,8 +323,13 @@ collect_pacman() {
   fi
   while read -r pkg ver; do
     [ -n "$pkg" ] || continue
-    src="repo"
-    [ -n "${FOREIGN[$pkg]:-}" ] && src="aur"
+    if [ -n "${FOREIGN[$pkg]:-}" ]; then
+      src=$aur_src
+    elif [ -n "${PACREPO[$pkg]:-}" ]; then
+      src=${PACREPO[$pkg]}
+    else
+      src="repo"
+    fi
     avail=""; upg=0
     if [ -n "${AVAIL[$pkg]:-}" ]; then avail=${AVAIL[$pkg]}; upg=1; fi
     add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "$src" "pacman" "machine"
@@ -278,9 +361,12 @@ collect_flatpak() {
   AVAIL=()
 
   # pending updates: lines like "  1.)  org.mozilla.firefox  x86_64 ..."
-  out=$(pm_run flatpak update --app --dry-run); rc=$?
+  # (--no-deploy --no-pull is a check-only invocation: it lists updates
+  # without downloading or deploying anything; --dry-run was removed in
+  # flatpak 1.16+)
+  out=$(pm_run flatpak update --app --no-deploy --no-pull); rc=$?
   if [ $rc -ne 0 ]; then
-    add_error "flatpak update --app --dry-run failed (exit $rc)"
+    add_error "flatpak update --app --no-deploy --no-pull failed (exit $rc)"
     AVAIL=()
   else
     while read -r line; do
@@ -371,7 +457,7 @@ collect_dnf() {
   command -v dnf >/dev/null 2>&1 || return 0
   DETECTED_DNF=1
   log "dnf (beta): collecting installed packages"
-  local out rc name ver avail upg
+  local out rc name ver repo src avail upg
 
   if ! command -v rpm >/dev/null 2>&1; then
     add_error "dnf: rpm not found - installed-package scan skipped"
@@ -394,17 +480,25 @@ collect_dnf() {
     *) add_error "dnf -q check-update failed (exit $rc)" ;;
   esac
 
-  out=$(pm_run rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n'); rc=$?
+  # single rpm call carrying the FROM_REPO tag: the true repo id (fedora,
+  # updates, copr:..., custom repos). "@..." rows are dnf groups and
+  # "(none)"/empty repos degrade to the generic "repo" source.
+  out=$(pm_run rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{FROM_REPO}\n'); rc=$?
   if [ $rc -ne 0 ]; then
     add_error "rpm -qa failed (exit $rc)"
     return 1
   fi
-  while IFS=$'\t' read -r name ver; do
+  while IFS=$'\t' read -r name ver repo; do
     [ -n "$name" ] || continue
     [ -n "$ver" ] || continue
+    src="repo"
+    case "$name" in
+      @*) ;;                                          # dnf groups: generic source
+      *) if [ -n "$repo" ] && [ "$repo" != "(none)" ]; then src=$repo; fi ;;
+    esac
     avail=""; upg=0
     if [ -n "${AVAIL[$name]:-}" ]; then avail=${AVAIL[$name]}; upg=1; fi
-    add_row "$name" "$name" "$ver" "$avail" "$upg" "repo" "dnf" "machine"
+    add_row "$name" "$name" "$ver" "$avail" "$upg" "$src" "dnf" "machine"
   done <<<"$out"
   return 0
 }
@@ -413,7 +507,7 @@ collect_pkg() {
   command -v pkg >/dev/null 2>&1 || return 0
   DETECTED_PKG=1
   log "pkg (beta): collecting installed packages"
-  local out rc line name ver avail upg
+  local out rc line name ver origin src avail upg
 
   AVAIL=()
   # dry run lists upgrades as "	name: old -> new"
@@ -431,17 +525,21 @@ collect_pkg() {
     done <<<"$out"
   fi
 
-  out=$(pm_run pkg query '%n\t%v'); rc=$?
+  # %o = the ports origin (category/port, e.g. "www/firefox") - same single
+  # query call, so rows carry the real origin instead of a generic "repo"
+  out=$(pm_run pkg query '%n\t%v\t%o'); rc=$?
   if [ $rc -ne 0 ]; then
     add_error "pkg query failed (exit $rc)"
     return 1
   fi
-  while IFS=$'\t' read -r name ver; do
+  while IFS=$'\t' read -r name ver origin; do
     [ -n "$name" ] || continue
     [ -n "$ver" ] || continue
+    src="repo"
+    [ -n "$origin" ] && src=$origin
     avail=""; upg=0
     if [ -n "${AVAIL[$name]:-}" ]; then avail=${AVAIL[$name]}; upg=1; fi
-    add_row "$name" "$name" "$ver" "$avail" "$upg" "repo" "pkg" "machine"
+    add_row "$name" "$name" "$ver" "$avail" "$upg" "$src" "pkg" "machine"
   done <<<"$out"
   return 0
 }
@@ -496,9 +594,37 @@ collect_brew() {
 
   DETECTED_BREW=1
   log "brew: collecting installed formulae and casks"
-  local out rc line pkg ver avail upg
+  local out rc line pkg ver src tap avail upg
 
   AVAIL=()
+
+  # per-formula origin (tap): ONE extra brew info call, parsed with python3
+  # (json). On any failure - no python3, bad JSON, non-zero exit - every
+  # formula keeps the generic "homebrew" source; casks always keep "cask".
+  BREW_TAP=()
+  if command -v python3 >/dev/null 2>&1; then
+    out=$(brew_call info --json=v2 --installed); rc=$?
+    if [ $rc -eq 0 ] && [ -n "$out" ]; then
+      while IFS=$'\t' read -r pkg tap; do
+        [ -n "$pkg" ] && [ -n "$tap" ] && BREW_TAP[$pkg]=$tap
+      done <<<"$(printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for f in data.get("formulae", []):
+    names = f.get("name") or []
+    tap = f.get("tap") or ""
+    if names and tap:
+        print(names[0] + "\t" + tap)
+' 2>/dev/null)"
+    else
+      log "brew: brew info --json=v2 --installed unavailable - formulae keep source=homebrew"
+    fi
+  else
+    log "brew: python3 not found - formula taps unavailable, source stays homebrew"
+  fi
 
   # pending upgrades: "name (installed -> available)"
   out=$(brew_call outdated --verbose --greedy); rc=$?
@@ -523,7 +649,9 @@ collect_brew() {
       case "$pkg" in *[!a-zA-Z0-9@._+-]*) continue ;; esac   # noise, not rows
       avail=""; upg=0
       if [ -n "${AVAIL[$pkg]:-}" ]; then avail=${AVAIL[$pkg]}; upg=1; fi
-      add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "homebrew" "brew" "machine"
+      src="homebrew"
+      [ -n "${BREW_TAP[$pkg]:-}" ] && src=${BREW_TAP[$pkg]}   # tap, e.g. homebrew/core
+      add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "$src" "brew" "machine"
     done <<<"$out"
   fi
 

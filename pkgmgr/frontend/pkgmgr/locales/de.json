@@ -153,6 +153,7 @@
     "settings_last_refresh": "Letzte Aktualisierung",
     "settings_sources_hint": "Aktualisiert den lokalen Paketindex für Suche & Bereitstellung. Linux/macOS-Anbieter aktualisieren ihre Quellen bei jedem Scan auf den Maschinen.",
     "sources_refreshed": "Paketquellen aktualisiert.",
-    "search_manager": "Paketmanager"
+    "search_manager": "Paketmanager",
+    "source": "Repository"
   }
 }

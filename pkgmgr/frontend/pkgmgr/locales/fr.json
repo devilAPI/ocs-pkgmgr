@@ -153,6 +153,7 @@
     "settings_last_refresh": "Dernière actualisation",
     "settings_sources_hint": "Actualise l'index local des paquets utilisé par Recherche & déploiement. Les fournisseurs Linux/macOS résolvent leurs sources sur les machines à chaque analyse.",
     "sources_refreshed": "Sources de paquets actualisées.",
-    "search_manager": "Gestionnaire de paquets"
+    "search_manager": "Gestionnaire de paquets",
+    "source": "Dépôt"
   }
 }

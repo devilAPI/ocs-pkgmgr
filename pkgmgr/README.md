@@ -131,6 +131,24 @@ the Settings tab.
   `pm_available=false` with the reason — inventory is unaffected.
   On **Windows** brew only exists inside WSL and is not inventoried by
   the Windows agent.
+- **Repository / origin reporting (`source`)** — the Linux collector sets
+  `source` to the package's true origin where the manager exposes it
+  cheaply (one extra invocation per scan, never per package): pacman rows
+  carry the real repository name (`core`, `extra`, `multilib`, custom repos
+  such as `cachyos` or `chaotic-aur`; via one `expac -S` call when expac is
+  installed, else one `pacman -Sl` sweep), foreign builds show `aur` (yay
+  present) or `local`; dnf rows carry the rpm `FROM_REPO` repo id
+  (including copr); FreeBSD pkg rows carry the ports origin
+  (e.g. `www/firefox`); flatpak rows already carry their remote (e.g.
+  `flathub` or a custom remote); brew formulae carry their tap
+  (`homebrew/core`, custom taps) when `brew info --json=v2 --installed`
+  is parseable, casks stay `cask`. apt has no cheap per-package origin —
+  only pending-upgrade rows get the true suite/component (e.g.
+  `trixie/main`) via one batched `apt-cache policy` call, everything else
+  stays `repo`; snap has a single store, so its source stays `snap`. The
+  runner needs no changes: its UpgradeAll already refreshes and upgrades
+  from every configured repository (including custom ones), which is the
+  custom-repository execution story.
 
 ## Agent fleet rollout
 
