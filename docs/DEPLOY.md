@@ -59,6 +59,13 @@ The core `automation` runner executes the extension's scheduled task
 */5 * * * *  cd /opt/ocs-backend && /opt/venv/bin/python manage.py automation >> /var/log/ocs-winget-automation.log 2>&1
 ```
 
+Optionally run the package cleanup nightly if you do not use the
+extension's automation (otherwise each automation run cleans up itself):
+
+```cron
+30 3 * * *   cd /opt/ocs-backend && /opt/venv/bin/python manage.py winget_cleanup >> /var/log/ocs-winget-cleanup.log 2>&1
+```
+
 Optionally refresh the winget search index weekly:
 
 ```cron

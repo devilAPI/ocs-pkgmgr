@@ -121,6 +121,27 @@ agent scripts.
   export (custom `--url` possible) and writes it to `MEDIA_ROOT/winget/`
   (a legacy `scripts/` location is still read as fallback).
 
+## Package retention / cleanup
+
+Every winget job creates one deployment package (one Result row per target
+machine) so each job's status aggregates independently - without cleanup
+these accumulate in the deployment list forever. The extension cleans up
+after itself:
+
+- `WingetSettings.package_retention_days` (default 14, Settings tab):
+  winget-generated packages **and** their jobs are deleted once they are
+  older than the retention and the job is in a terminal state
+  (done / failed / partial). Running jobs are never touched.
+- The cleanup runs automatically **at the end of every auto-upgrade run**.
+- Manual / on-demand: `python manage.py winget_cleanup [--retention-days N]
+  [--dry-run]` (e.g. from cron if the automation is disabled).
+- Orphaned winget-named packages (no job row, e.g. from older installs) and
+  orphaned script file entries are collected as well. Packages created
+  manually in the deployment UI are never touched.
+- Packages are **not** reused across jobs: each job needs its own Result
+  rows for correct status aggregation, and the core deletes a package's
+  files with it (see Failsafes). Retention keeps the count bounded instead.
+
 ## Failsafes
 
 - Package ids and close-process names are validated (`^[A-Za-z0-9._-]+$`)

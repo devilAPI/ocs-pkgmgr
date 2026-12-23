@@ -114,6 +114,16 @@ def run_auto_upgrade():
     except Exception:
         logger.exception("winget auto-upgrade: notification failed")
 
+    # retention cleanup so automated runs do not accumulate packages
+    try:
+        from .cleanup import cleanup_packages
+
+        stats = cleanup_packages()
+        if stats["packages_deleted"]:
+            result["cleaned_packages"] = stats["packages_deleted"]
+    except Exception:
+        logger.exception("winget auto-upgrade: cleanup failed")
+
     return result
 
 

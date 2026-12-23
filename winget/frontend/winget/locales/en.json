@@ -132,6 +132,8 @@
     "schedule_scope": "Scope",
     "schedule_notifications": "Notifications",
     "schedule_run_now": "Run now",
-    "schedule_run_result": "Run result"
+    "schedule_run_result": "Run result",
+    "settings_package_retention": "Package retention (days)",
+    "settings_package_retention_hint": "Winget-generated deployment packages and jobs are cleaned up after this many days (runs with each automatic upgrade)."
   }
 }

@@ -132,6 +132,8 @@
     "schedule_scope": "Bereich",
     "schedule_notifications": "Benachrichtigungen",
     "schedule_run_now": "Jetzt ausführen",
-    "schedule_run_result": "Ergebnis des Laufs"
+    "schedule_run_result": "Ergebnis des Laufs",
+    "settings_package_retention": "Paket-Aufbewahrung (Tage)",
+    "settings_package_retention_hint": "Winget-generierte Bereitstellungspakete und Aufträge werden nach dieser Anzahl von Tagen bereinigt (bei jedem automatischen Upgrade)."
   }
 }

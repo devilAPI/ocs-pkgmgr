@@ -160,6 +160,11 @@ class WingetSettingsSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("index refresh interval must be at least 1 hour")
         return value
 
+    def validate_package_retention_days(self, value):
+        if value is None or value < 1:
+            raise serializers.ValidationError("package retention must be at least 1 day")
+        return value
+
     def validate_auto_upgrade_recurrence(self, value):
         if value not in ("hourly", "daily", "weekly", "monthly"):
             raise serializers.ValidationError(
@@ -194,6 +199,7 @@ class WingetSettingsSerializer(serializers.ModelSerializer):
             "log_retention_days",
             "winget_source",
             "index_refresh_interval_hours",
+            "package_retention_days",
             "last_index_refresh",
         ]
 

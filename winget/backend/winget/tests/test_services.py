@@ -219,3 +219,70 @@ class TestSettings:
         sync_scheduler_row(settings)
         row.refresh_from_db()
         assert row.active is False
+
+
+class TestCleanup:
+    def test_cleanup_removes_stale_terminal_jobs_keeps_fresh(self, db, user):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from deployment.package.models import Package
+        from extensions.winget.cleanup import cleanup_packages
+        from extensions.winget.models import WingetJob
+        from extensions.winget.services import build_deployment_package
+        from extensions.winget.views import RUNNER_FILE, _store_script
+
+        def _mk_job(status, age):
+            # build the package first (that sets status="assigned"), then
+            # age the job and put it into the requested terminal state
+            job = WingetJob.objects.create(
+                type="upgrade_all",
+                target_type="machine",
+                target_ids=[],
+                created_by=user,
+                status="pending",
+            )
+            build_deployment_package(
+                job, _store_script(RUNNER_FILE), RUNNER_FILE
+            )
+            WingetJob.objects.filter(id=job.id).update(
+                status=status,
+                created_at=timezone.now() - timedelta(days=age),
+            )
+            job.refresh_from_db()
+            return job
+
+        # stale done job with package -> cleaned
+        stale = _mk_job("done", 30)
+        # fresh pending job with package -> kept
+        fresh = _mk_job("assigned", 0)
+        # stale non-terminal job -> kept (still running)
+        running = _mk_job("assigned", 30)
+
+        stats = cleanup_packages(retention_days=14)
+
+        assert not WingetJob.objects.filter(id=stale.id).exists()
+        assert not Package.objects.filter(id=stale.deployment_package_id).exists()
+        assert WingetJob.objects.filter(id=fresh.id).exists()
+        assert Package.objects.filter(id=fresh.deployment_package_id).exists()
+        assert WingetJob.objects.filter(id=running.id).exists()
+        assert stats["jobs_deleted"] == 1
+
+    def test_cleanup_never_touches_foreign_packages(self, db, user):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from deployment.package.models import Package
+        from extensions.winget.cleanup import cleanup_packages
+        from extensions.winget.models import WingetJob
+
+        foreign = Package.objects.create(
+            name="Not winget", description="manual", target_os="WIN"
+        )
+        Package.objects.filter(id=foreign.id).update(
+            date_created=timezone.now() - timedelta(days=400)
+        )
+        cleanup_packages(retention_days=14)
+        assert Package.objects.filter(id=foreign.id).exists()

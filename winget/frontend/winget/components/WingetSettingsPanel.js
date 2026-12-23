@@ -26,6 +26,7 @@ export async function createComponent(api) {
 					log_retention_days: 30,
 					winget_source: "winget",
 					index_refresh_interval_hours: 24,
+					package_retention_days: 14,
 				},
 			}
 		},
@@ -57,6 +58,7 @@ export async function createComponent(api) {
 						log_retention_days: this.settings.log_retention_days,
 						winget_source: this.settings.winget_source,
 						index_refresh_interval_hours: this.settings.index_refresh_interval_hours,
+						package_retention_days: this.settings.package_retention_days,
 					}
 					await this.$api.generic.put("/winget/settings/", payload)
 					this.saved = true
@@ -116,6 +118,16 @@ export async function createComponent(api) {
 										type="number"
 										class="form-control"
 									/>
+								</div>
+								<div class="mb-2">
+									<label class="form-label">{{ $t('winget.settings_package_retention') }}</label>
+									<input
+										v-model.number="settings.package_retention_days"
+										type="number"
+										min="1"
+										class="form-control"
+									/>
+									<div class="text-muted small">{{ $t('winget.settings_package_retention_hint') }}</div>
 								</div>
 							</div>
 						</div>

@@ -132,6 +132,8 @@
     "schedule_scope": "Périmètre",
     "schedule_notifications": "Notifications",
     "schedule_run_now": "Exécuter maintenant",
-    "schedule_run_result": "Résultat de l'exécution"
+    "schedule_run_result": "Résultat de l'exécution",
+    "settings_package_retention": "Rétention des paquets (jours)",
+    "settings_package_retention_hint": "Les paquets de déploiement et travaux winget générés sont nettoyés après ce nombre de jours (à chaque mise à niveau automatique)."
   }
 }

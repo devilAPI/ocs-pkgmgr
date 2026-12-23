@@ -161,6 +161,9 @@ class WingetSettings(models.Model):
     log_retention_days = models.IntegerField(default=30)
     winget_source = models.CharField(max_length=128, default="winget")
     index_refresh_interval_hours = models.IntegerField(default=24)
+    # winget-generated deployment packages older than this (in terminal job
+    # state) are removed by winget_cleanup / each automation run
+    package_retention_days = models.IntegerField(default=14)
     last_index_refresh = models.DateTimeField(null=True, blank=True)
 
     def save(self, *args, **kwargs):
