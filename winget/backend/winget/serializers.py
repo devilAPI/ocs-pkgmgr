@@ -1,3 +1,5 @@
+import re
+
 from django.contrib.auth.models import User
 from rest_framework import serializers
 
@@ -11,6 +13,10 @@ from .models import (
     WingetPackage,
     WingetSettings,
 )
+
+# package ids / process names end up in an agent-executed command line:
+# only plain tokens are accepted (no whitespace, quotes or metacharacters)
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
 
 
 class WingetInstalledSerializer(serializers.ModelSerializer):
@@ -48,6 +54,23 @@ class WingetInstalledSerializer(serializers.ModelSerializer):
 
 
 class WingetPackageSerializer(serializers.ModelSerializer):
+    def validate_package_id(self, value):
+        if not SAFE_TOKEN_RE.match(value or ""):
+            raise serializers.ValidationError(
+                "only letters, digits and . _ - are allowed in a package id"
+            )
+        return value
+
+    def validate_process_list(self, value):
+        for name in (value or "").split(","):
+            name = name.strip()
+            if name and not SAFE_TOKEN_RE.match(name):
+                raise serializers.ValidationError(
+                    f"unsafe process name: {name!r} "
+                    "(only letters, digits and . _ - are allowed)"
+                )
+        return value
+
     class Meta:
         model = WingetPackage
         fields = [

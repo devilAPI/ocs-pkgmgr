@@ -106,9 +106,12 @@ def ingest_asset(asset, rows=None):
 
     seen_ids = set()
     package_rows = [r for r in rows if r.get("id")]
-    if available:
-        for row in package_rows:
-            upsert_catalog_entry(row)
+    # single catalog upsert pass: reuse the created/looked-up package objects
+    catalog = {}
+    for row in package_rows:
+        pkg = upsert_catalog_entry(row)
+        if pkg:
+            catalog[row.get("id")] = pkg
 
     for row in package_rows:
         pid = row.get("id")
@@ -120,7 +123,7 @@ def ingest_asset(asset, rows=None):
             asset=asset,
             package_identifier=pid,
             defaults={
-                "package": upsert_catalog_entry(row),
+                "package": catalog.get(pid),
                 "name": (row.get("name") or "")[:255],
                 "installed_version": (row.get("version") or "")[:128],
                 "available_version": (row.get("available_version") or "")[:128],

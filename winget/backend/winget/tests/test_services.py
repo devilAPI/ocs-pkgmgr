@@ -34,19 +34,19 @@ def user(db):
 def assets(db, django_db_setup):
     from asset.inventory_base.models import InventoryBase
 
-    a1 = InventoryBase.objects.create(name="PC-001")
-    a2 = InventoryBase.objects.create(name="PC-002")
-    a3 = InventoryBase.objects.create(name="PC-003")
+    a1 = InventoryBase.objects.create(name="PC-001", uuid="uuid-pc-001")
+    a2 = InventoryBase.objects.create(name="PC-002", uuid="uuid-pc-002")
+    a3 = InventoryBase.objects.create(name="PC-003", uuid="uuid-pc-003")
     return [a1, a2, a3]
 
 
 @pytest.fixture
-def groups(assets):
+def groups(assets, user):
     from asset.asset_group.models import AssetGroup
 
-    g1 = AssetGroup.objects.create(name="laptops")
+    g1 = AssetGroup.objects.create(name="laptops", user=user)
     g1.assets.set([assets[0], assets[1]])
-    g2 = AssetGroup.objects.create(name="sales")
+    g2 = AssetGroup.objects.create(name="sales", user=user)
     g2.assets.set([assets[1], assets[2]])
     return [g1, g2]
 

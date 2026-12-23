@@ -16,6 +16,7 @@ Package layout (verified live against the v3 agent):
 """
 
 import logging
+import re
 from pathlib import PureWindowsPath
 
 from asset.asset_group.models import AssetGroup
@@ -29,6 +30,23 @@ from django.utils import timezone
 from .models import WingetJob, WingetPackage
 
 logger = logging.getLogger("extensions.winget")
+
+# default of the runner's -LogRetentionDays param; only passed when the
+# settings differ, to stay inside the 200-char command budget
+DEFAULT_LOG_RETENTION_DAYS = 30
+
+# values interpolated into the agent-executed command line must be plain
+# tokens: no whitespace, quotes or shell metacharacters (breaks the EXEC
+# argument list and would allow injection into the powershell invocation)
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+
+
+def validate_command_token(value, what):
+    """Raise ValueError unless `value` is a safe single token."""
+    if not value or not SAFE_TOKEN_RE.match(value):
+        raise ValueError(
+            f"unsafe {what}: {value!r} (allowed: letters, digits, . _ - only)"
+        )
 
 RUNNER_LOCAL_PATH = (
     r"C:\ProgramData\OCSInventory\winget\Invoke-WingetAction.ps1"
@@ -84,7 +102,13 @@ def _close_processes_for(job):
 
 
 def runner_command(job):
-    """Build the EXEC command line for the runner (max 200 chars in core)."""
+    """Build the EXEC command line for the runner (max 200 chars in core).
+
+    Raises ValueError for unsafe tokens or an over-long command; callers must
+    catch it and mark the job failed instead of leaving it pending.
+    """
+    if job.type in ("install", "upgrade"):
+        validate_command_token(job.package_id, "package id")
     parts = [
         "powershell",
         "-ExecutionPolicy",
@@ -101,11 +125,26 @@ def runner_command(job):
         parts.append(job.package_id)
     close = _close_processes_for(job)
     if close:
+        for name in close:
+            validate_command_token(name, "process name")
         parts.append("-CloseProcesses")
         parts.append(",".join(close))
+    try:
+        from .models import WingetSettings
+
+        retention = WingetSettings.load().log_retention_days
+        if retention and retention != DEFAULT_LOG_RETENTION_DAYS:
+            validate_command_token(str(retention), "log retention days")
+            parts.append("-LogRetentionDays")
+            parts.append(str(retention))
+    except Exception:
+        logger.debug("winget: could not read log retention setting", exc_info=True)
     command = " ".join(parts)
     if len(command) > 200:
-        raise ValueError("runner command exceeds the 200-char core limit")
+        raise ValueError(
+            f"runner command exceeds the 200-char core limit ({len(command)} chars); "
+            "shorten the package id or the close-process list"
+        )
     return command
 
 

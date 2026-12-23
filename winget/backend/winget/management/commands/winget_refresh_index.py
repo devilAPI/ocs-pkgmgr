@@ -70,7 +70,10 @@ class Command(BaseCommand):
             for e in entries
             if e.get("PackageIdentifier") or e.get("PackageId")
         ]
-        out = Path(__file__).resolve().parents[2] / "scripts" / "winget-index.json"
+        # write to MEDIA_ROOT: the extension install dir may be read-only
+        from django.conf import settings as django_settings
+
+        out = Path(django_settings.MEDIA_ROOT) / "winget" / "winget-index.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(normalized[:50000]), encoding="utf-8")
         settings.last_index_refresh = timezone.now()

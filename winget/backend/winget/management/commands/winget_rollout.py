@@ -108,6 +108,15 @@ The playbook installs the MSI (only when absent), stages the collector
 inventory - the server's `{section}` template section then collects the
 winget data from the machine.
 
+## Security notes
+
+- `install-agent.cmd` passes the agent password as an `msiexec` property on
+  the command line; it is briefly visible in the process list of the target
+  machine during installation (standard MSI behavior). Use a dedicated
+  low-privilege API user for the agents and rotate it if that concerns you.
+- The bundle itself contains no secrets; the password only ever transits the
+  `OCS_AGENT_PW` environment variable at deploy time.
+
 ## Certificate (HTTPS)
 
 If the OCS server is behind HTTPS with a custom CA:

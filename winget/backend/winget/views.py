@@ -1,5 +1,7 @@
 """DRF endpoints for the winget extension, mounted at /api/winget/."""
 
+import functools
+import hashlib
 import json
 import logging
 import mimetypes
@@ -7,6 +9,7 @@ from pathlib import Path
 
 from asset.asset_group.models import AssetGroup
 from asset.inventory_base.models import InventoryBase
+from django.conf import settings as django_settings
 from django.core.files.base import ContentFile
 from django.db.models import Count
 from django.utils import timezone
@@ -53,9 +56,23 @@ def _package_dir():
 
 
 def _store_script(file_name, linked_model="DeploymentAction"):
-    """Create a FileManager entry holding a script shipped with the extension."""
+    """Create (or reuse) a FileManager entry holding a shipped script.
+
+    Reuses an existing entry whose stored content is byte-identical, so
+    repeated job creation does not grow the media directory indefinitely.
+    """
     source = _package_dir() / "scripts" / file_name
     content = source.read_bytes()
+    digest = hashlib.md5(content).hexdigest()  # content identity only
+    for fm in (
+        FileManager.objects.filter(name=file_name, linked_model=linked_model)
+        .order_by("-id")[:20]
+    ):
+        try:
+            if fm.file and hashlib.md5(fm.file.read()).hexdigest() == digest:
+                return fm
+        except Exception:
+            logger.warning("winget: could not read stored file %s", fm.id)
     fm = FileManager.objects.create(
         name=file_name,
         filesize=len(content),
@@ -64,6 +81,34 @@ def _store_script(file_name, linked_model="DeploymentAction"):
     )
     fm.file.save(file_name, ContentFile(content), save=True)
     return fm
+
+
+def _fail_job(job, message, status_code=400):
+    """Mark a job failed and build the error response (never leaves it pending)."""
+    job.status = "failed"
+    job.result_summary = {"error": str(message)[:2000]}
+    job.save(update_fields=["status", "result_summary", "updated_at"])
+    logger.error("winget job %s failed: %s", job.id, message)
+    return Response({"detail": str(message)}, status_code)
+
+
+def _build_and_assign(job, request):
+    """Create the deployment package for a job; on failure mark it failed.
+
+    Returns a Response on error, or None on success (job saved by the service).
+    """
+    if not job.asset_ids:
+        return _fail_job(job, "no machines resolve for this target")
+    try:
+        file_entry = _store_script(RUNNER_FILE)
+        build_deployment_package(job, file_entry, RUNNER_FILE)
+    except ValueError as exc:
+        # unsafe tokens / command over-long: operator-fixable input
+        return _fail_job(job, exc, 400)
+    except Exception:
+        logger.exception("winget job %s: package creation failed", job.id)
+        return _fail_job(job, "package creation failed; see server logs", 500)
+    return None
 
 
 class WingetPackageViewSet(viewsets.ModelViewSet):
@@ -147,12 +192,9 @@ class WingetJobViewSet(viewsets.ModelViewSet):
             target_ids,
             user=request.user if request.user.is_authenticated else None,
         )
-        if not job.asset_ids:
-            return Response(
-                {"target_ids": ["no machines resolve for this target"]}, 400
-            )
-        file_entry = _store_script(RUNNER_FILE)
-        build_deployment_package(job, file_entry, RUNNER_FILE)
+        error = _build_and_assign(job, request)
+        if error:
+            return error
         return Response(WingetJobSerializer(job).data, 201)
 
     @action(detail=True, methods=["post"])
@@ -177,6 +219,10 @@ class WingetJobViewSet(viewsets.ModelViewSet):
         old = self.get_object()
         if old.status not in ("failed", "partial"):
             return Response({"detail": "only failed or partial jobs can be retried"}, 400)
+        if not old.asset_ids:
+            return Response(
+                {"detail": "the original job has no target snapshot to retry"}, 400
+            )
         job = WingetJob.objects.create(
             type=old.type,
             package_id=old.package_id,
@@ -186,8 +232,10 @@ class WingetJobViewSet(viewsets.ModelViewSet):
             status="pending",
         )
         job.asset_ids = old.asset_ids
-        file_entry = _store_script(RUNNER_FILE)
-        build_deployment_package(job, file_entry, RUNNER_FILE)
+        job.save(update_fields=["asset_ids"])
+        error = _build_and_assign(job, request)
+        if error:
+            return error
         return Response(WingetJobSerializer(job).data, 201)
 
 
@@ -252,6 +300,27 @@ class WingetDashboardView(APIView):
         )
 
 
+def winget_index_path():
+    """Location of the package search index (writable, media-based).
+
+    Falls back to the legacy scripts/ location for installs provisioned
+    before the media path existed.
+    """
+    media = Path(django_settings.MEDIA_ROOT) / "winget" / "winget-index.json"
+    if media.exists():
+        return media
+    return _package_dir() / "scripts" / "winget-index.json"
+
+
+@functools.lru_cache(maxsize=8)
+def _load_index(path_str, mtime):
+    """Load the search index; cached per file mtime (re-parses on refresh)."""
+    try:
+        return json.loads(Path(path_str).read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+
+
 class WingetSearchView(APIView):
     """Search the local winget source index (refreshed by management command)."""
 
@@ -260,12 +329,11 @@ class WingetSearchView(APIView):
 
     def get(self, request):
         query = (request.query_params.get("q") or "").strip().lower()
-        index_path = _package_dir() / "scripts" / "winget-index.json"
+        index_path = winget_index_path()
         if not index_path.exists():
             return Response({"results": [], "index_available": False})
-        try:
-            index = json.loads(index_path.read_text())
-        except ValueError:
+        index = _load_index(str(index_path), index_path.stat().st_mtime)
+        if index is None:
             return Response({"results": [], "index_available": False})
         results = [
             entry

@@ -37,6 +37,8 @@ param(
 
     [int]$TimeoutSeconds = 1800,
 
+    [int]$LogRetentionDays = 30,
+
     [ValidateSet('Error', 'Warning', 'Info')]
     [string]$LogLevel = 'Info'
 )
@@ -89,6 +91,13 @@ if (-not (Test-Path $LogDir)) {
 }
 $LogFile = Join-Path $LogDir ("winget-action-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
 
+# purge old action logs; a purge failure must never abort the action
+try {
+    Get-ChildItem $LogDir -Filter 'winget-action-*.log' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $LogFile -and $_.LastWriteTime -lt (Get-Date).AddDays(-$LogRetentionDays) } |
+        Remove-Item -ErrorAction SilentlyContinue
+} catch { }
+
 function Write-Log {
     param([string]$Message, [string]$Level = 'Info')
     if ($Level -eq 'Info' -and $LogLevel -eq 'Error') { return }
@@ -140,13 +149,37 @@ function Test-Winget {
     } catch { return $false }
 }
 
+function Invoke-WingetCapture {
+    # Runs winget with output redirected to temp files and enforces a timeout.
+    # Falls back to direct invocation when Start-Process is unavailable.
+    param([string[]]$WingetArgs, [int]$TimeoutSec)
+    try {
+        $outFile = [System.IO.Path]::GetTempFileName()
+        $errFile = [System.IO.Path]::GetTempFileName()
+        try {
+            $proc = Start-Process -FilePath $script:WingetExe -ArgumentList $WingetArgs -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+                Write-Log "winget timed out after $TimeoutSec seconds, killing process" 'Warning'
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+                return @{ Code = 124; Output = @("winget timed out after $TimeoutSec seconds") }
+            }
+            return @{ Code = $proc.ExitCode; Output = @((Get-Content $outFile -ErrorAction SilentlyContinue) + (Get-Content $errFile -ErrorAction SilentlyContinue)) }
+        } finally {
+            Remove-Item $outFile, $errFile -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Write-Log "process capture failed ($($_.Exception.Message)), falling back to direct invocation" 'Warning'
+        $output = & $script:WingetExe @WingetArgs 2>&1
+        return @{ Code = $LASTEXITCODE; Output = @($output) }
+    }
+}
+
 function Invoke-WingetCommand {
     param([string[]]$WingetArgs)
     Write-Log ("running: " + $script:WingetExe + " " + ($WingetArgs -join ' '))
-    $output = & $script:WingetExe @WingetArgs 2>&1
-    $code = $LASTEXITCODE
-    foreach ($line in $output) { Write-Log "winget: $line" }
-    return @{ Code = $code; Output = $output }
+    $result = Invoke-WingetCapture -WingetArgs $WingetArgs -TimeoutSec $TimeoutSeconds
+    foreach ($line in $result.Output) { Write-Log "winget: $line" }
+    return $result
 }
 
 # --- main ----------------------------------------------------------------------

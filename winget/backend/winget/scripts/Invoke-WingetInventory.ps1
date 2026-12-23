@@ -83,11 +83,45 @@ function Find-WingetExe {
 
 $script:WingetExe = Find-WingetExe
 
+function Invoke-WingetCapture {
+    # Runs winget with stdout/stderr redirected to temp files (never to the
+    # console: the agent parses stdout and expects only the JSON array) and
+    # enforces a timeout. Falls back to direct invocation when Start-Process
+    # is unavailable.
+    param([string[]]$WingetArgs, [int]$TimeoutSec)
+    $outFile = $null
+    $errFile = $null
+    try {
+        $outFile = [System.IO.Path]::GetTempFileName()
+        $errFile = [System.IO.Path]::GetTempFileName()
+        $proc = Start-Process -FilePath $script:WingetExe -ArgumentList $WingetArgs -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+            return @{ Code = 124; Output = @("winget timed out after $TimeoutSec seconds") }
+        }
+        return @{ Code = $proc.ExitCode; Output = @((Get-Content $outFile -ErrorAction SilentlyContinue) + (Get-Content $errFile -ErrorAction SilentlyContinue)) }
+    } catch {
+        try {
+            $output = & $script:WingetExe @WingetArgs 2>&1
+            return @{ Code = $LASTEXITCODE; Output = @($output) }
+        } catch {
+            return @{ Code = -1; Output = @("winget failed: $($_.Exception.Message)") }
+        }
+    } finally {
+        if ($outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
+        if ($errFile) { Remove-Item $errFile -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Get-WingetVersion {
     try {
         if (-not $script:WingetExe) { return $null }
-        $out = & $script:WingetExe --version 2>$null
-        if ($LASTEXITCODE -eq 0 -and "$out") { return "$out".Trim() }
+        # bounded so a hung winget cannot stall the whole inventory
+        $result = Invoke-WingetCapture -WingetArgs @('--version') -TimeoutSec 15
+        if ($result.Code -eq 0) {
+            $version = @($result.Output | Where-Object { "$_".Trim() } | Select-Object -First 1)
+            if ($version.Count -gt 0) { return "$($version[0])".Trim() }
+        }
     } catch { }
     return $null
 }
@@ -193,21 +227,27 @@ function Invoke-WingetScan {
     $errorText = ''
 
     try {
-        $listRaw = & $script:WingetExe list --source winget --disable-interactivity --accept-source-agreements 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $installed = Convert-WingetList -Lines @($listRaw | ForEach-Object { "$_" })
+        $listRes = Invoke-WingetCapture -WingetArgs @('list', '--source', 'winget', '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
+        if ($listRes.Code -eq 0) {
+            $installed = Convert-WingetList -Lines @($listRes.Output | ForEach-Object { "$_" })
+        } elseif ($listRes.Code -eq 124) {
+            # timeout: treat as failed scan (empty result set), keep going
+            $errorText = "$(@($listRes.Output)[0])"
         } else {
-            $errorText = "winget list exit $LASTEXITCODE"
+            $errorText = "winget list exit $($listRes.Code)"
         }
     } catch { $errorText = "winget list failed: $($_.Exception.Message)" }
 
     try {
-        $upRaw = & $script:WingetExe upgrade --include-unknown --source winget --disable-interactivity --accept-source-agreements 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $upgrades = Convert-WingetUpgrade -Lines @($upRaw | ForEach-Object { "$_" })
+        $upRes = Invoke-WingetCapture -WingetArgs @('upgrade', '--include-unknown', '--source', 'winget', '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
+        if ($upRes.Code -eq 0) {
+            $upgrades = Convert-WingetUpgrade -Lines @($upRes.Output | ForEach-Object { "$_" })
+        } elseif ($upRes.Code -eq 124) {
+            # timeout: treat as failed scan (empty result set), keep going
+            $errorText = "$(@($upRes.Output)[0])"
         } else {
             # exit code 0xffff already-up-to-date is not an error; others noted
-            if ($LASTEXITCODE -ne -1) { $errorText = "winget upgrade exit $LASTEXITCODE" }
+            if ($upRes.Code -ne -1) { $errorText = "winget upgrade exit $($upRes.Code)" }
         }
     } catch { $errorText = "winget upgrade failed: $($_.Exception.Message)" }
 

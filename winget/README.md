@@ -109,4 +109,23 @@ agent scripts.
   `AppConfig.ready()` (see `docs/FINDINGS.md` (d)) — no core file is touched.
 - Server-side winget search uses a locally refreshed JSON index (winget can
   only search on clients). `winget_refresh_index` downloads a community
-  export; a custom `--url` can be passed.
+  export (custom `--url` possible) and writes it to `MEDIA_ROOT/winget/`
+  (a legacy `scripts/` location is still read as fallback).
+
+## Failsafes
+
+- Package ids and close-process names are validated (`^[A-Za-z0-9._-]+$`)
+  at write time (catalog) and again when the runner command is built - no
+  shell metacharacters ever reach the agent's EXEC command line.
+- Job creation never leaves a job stuck in `pending`: package build errors
+  mark the job `failed` with the reason in `result_summary` and return a
+  clean 400/500 to the caller (retry supported).
+- Every winget invocation (collector and runner) is bounded by a timeout
+  (`Start-Process` + `WaitForExit`, kill on expiry; exit code 124 -> failure
+  with a clear log message). The runner purges its action logs older than
+  `log_retention_days`.
+- The automation task builds packages in chunks of 500 targets, calls the
+  stale-row prune, and marks only the failing chunk's job failed - it never
+  raises into the scheduler.
+- The runner script stored per job is deduplicated by content hash, so media
+  storage does not grow with every job.
