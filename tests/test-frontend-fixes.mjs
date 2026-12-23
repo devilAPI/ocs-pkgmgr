@@ -1,0 +1,1359 @@
+// Regression tests for the pkgmgr frontend fixes.
+// Run with: node tests/test-frontend-fixes.mjs
+//
+// The frontend files are native ES modules without static imports. They are
+// copied to temporary .mjs files so Node can execute them directly; the
+// small Vue/api harness below supplies only the surfaces used by methods.
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import {
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
+const FRONTEND = join(ROOT, "pkgmgr", "frontend", "pkgmgr")
+const TMP = join(ROOT, "tests", ".tmp-frontend-fixes")
+mkdirSync(TMP, { recursive: true })
+
+// Globals used by plugin.js/detailTab.js and by a few component methods.
+globalThis.window = {
+	location: { pathname: "/" },
+	OCS_EXTENSIONS: {},
+	confirm: () => true,
+}
+globalThis.document = {
+	getElementById: () => null,
+	createElement: () => ({}),
+	head: { appendChild: () => {} },
+	querySelectorAll: () => [],
+}
+const storage = new Map()
+globalThis.localStorage = {
+	getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+	setItem: (key, value) => storage.set(key, String(value)),
+	removeItem: (key) => storage.delete(key),
+	clear: () => storage.clear(),
+}
+
+const moduleCache = new Map()
+let moduleCounter = 0
+async function loadFrontend(relativePath) {
+	if (moduleCache.has(relativePath)) return moduleCache.get(relativePath)
+	const source = readFileSync(join(FRONTEND, relativePath), "utf8")
+	const target = join(
+		TMP,
+		`${moduleCounter++}_${relativePath.replaceAll("/", "_")}.mjs`
+	)
+	writeFileSync(target, source)
+	const promise = import(pathToFileURL(target).href)
+	moduleCache.set(relativePath, promise)
+	return promise
+}
+
+function makeApi(overrides = {}) {
+	return Object.assign(
+		{
+			getComponent: (name) => ({ name }),
+			importModule: async (path) =>
+				loadFrontend(path.replace(/^\/extensions\/pkgmgr\//, "")),
+			hasPermissions: () => true,
+			http: { get: async () => ({ data: {} }) },
+			withBase: (path) => path,
+			mergeI18n: () => {},
+			addRoute: () => {},
+			addMenuItem: () => {},
+			registerSlot: () => {},
+		},
+		overrides
+	)
+}
+
+function instantiate(component, { data = {}, props = {}, mocks = {} } = {}) {
+	const ctx = {
+		...(component.data ? component.data() : {}),
+		...props,
+		...data,
+	}
+	ctx.$t = (key, params) =>
+		params ? `${key} ${JSON.stringify(params)}` : key
+	ctx.$te = () => false
+	ctx.$i18n = { locale: "en" }
+	ctx.$nextTick = (fn) => Promise.resolve().then(fn)
+	ctx.$router = { push: () => {}, replace: () => {} }
+	ctx.$route = { query: {} }
+	ctx.$refs = { jobModal: { open: () => {} } }
+	ctx.$emit = () => {}
+	for (const [name, fn] of Object.entries(component.methods || {})) {
+		ctx[name] = fn.bind(ctx)
+	}
+	for (const [name, definition] of Object.entries(component.computed || {})) {
+		if (typeof definition === "function") {
+			Object.defineProperty(ctx, name, {
+				configurable: true,
+				get: () => definition.call(ctx),
+			})
+		} else {
+			Object.defineProperty(ctx, name, {
+				configurable: true,
+				get: () => definition.get.call(ctx),
+				set: (value) => definition.set.call(ctx, value),
+			})
+		}
+	}
+	Object.assign(ctx, mocks)
+	return ctx
+}
+
+function httpError(status, data = { detail: `HTTP ${status}` }) {
+	const error = new Error(`HTTP ${status}`)
+	error.response = { status, data }
+	return error
+}
+
+function makeGeneric(handlers = {}) {
+	const calls = []
+	async function invoke(method, url, arg) {
+		calls.push({ method, url, arg })
+		const handler = handlers[method]
+		if (typeof handler === "function") return handler(url, arg, calls)
+		if (handler && typeof handler === "object") {
+			const value = Object.prototype.hasOwnProperty.call(handler, url)
+				? handler[url]
+				: handler.default
+			if (typeof value === "function") return value(url, arg)
+			if (value && value.__throw) throw value.error
+			return value
+		}
+		return undefined
+	}
+	return {
+		calls,
+		get: (url, arg) => invoke("get", url, arg),
+		post: (url, arg) => invoke("post", url, arg),
+		patch: (url, arg) => invoke("patch", url, arg),
+		delete: (url, arg) => invoke("delete", url, arg),
+	}
+}
+
+function deferred() {
+	let resolve
+	let reject
+	const promise = new Promise((res, rej) => {
+		resolve = res
+		reject = rej
+	})
+	return { promise, resolve, reject }
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve))
+
+const tests = []
+function test(name, fn) {
+	tests.push({ name, fn })
+}
+
+async function component(relativePath, api = makeApi()) {
+	const module = await loadFrontend(relativePath)
+	return module.createComponent(api)
+}
+
+async function modalContext(generic, props = {}) {
+	const comp = await component("components/PkgJobModal.js")
+	return instantiate(comp, {
+		props: { type: "install", packageId: "pkg", manager: "apt", ...props },
+		mocks: { $api: { generic } },
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Syntax, locales, and pure helpers
+// ---------------------------------------------------------------------------
+
+test("all frontend JavaScript parses and locale keys stay parallel", async () => {
+	for (const relativePath of [
+		"plugin.js",
+		"lib/format.js",
+		"lib/detailTab.js",
+		"components/PkgAssetSlot.js",
+		"components/PkgDashboard.js",
+		"components/PkgInstalledTable.js",
+		"components/PkgJobModal.js",
+		"components/PkgJobs.js",
+		"components/PkgPage.js",
+		"components/PkgRepositories.js",
+		"components/PkgSchedule.js",
+		"components/PkgSearch.js",
+		"components/PkgSettingsPanel.js",
+	]) {
+		execFileSync(process.execPath, ["--input-type=module", "--check"], {
+			input: readFileSync(join(FRONTEND, relativePath), "utf8"),
+		})
+	}
+	execFileSync(process.execPath, [join(ROOT, "tests", "verify_locales.mjs")], {
+		stdio: "pipe",
+	})
+})
+
+test("core Datatable, PATCH, and job-refresh conventions are preserved", async () => {
+	for (const relativePath of [
+		"components/PkgInstalledTable.js",
+		"components/PkgDashboard.js",
+		"components/PkgJobs.js",
+	]) {
+		assert.ok(
+			readFileSync(join(FRONTEND, relativePath), "utf8").includes(
+				"v-slot:cell(firstActions)"
+			),
+			relativePath
+		)
+	}
+	for (const relativePath of [
+		"components/PkgSchedule.js",
+		"components/PkgSettingsPanel.js",
+	]) {
+		assert.ok(
+			readFileSync(join(FRONTEND, relativePath), "utf8").includes(
+				"this.$api.generic.patch"
+			),
+			relativePath
+		)
+	}
+	assert.ok(
+		readFileSync(join(FRONTEND, "components/PkgJobs.js"), "utf8").includes(
+			"post(`/pkgmgr/jobs/${row.id}/refresh/`)"
+		)
+	)
+})
+
+test("formatHour normalizes scheduler values and parsePositiveIdList is strict", async () => {
+	const { formatHour, parsePositiveIdList, formatApiError } = await loadFrontend(
+		"lib/format.js"
+	)
+	assert.equal(formatHour("02:00:00"), "02:00")
+	assert.equal(formatHour("14:30"), "14:30")
+	assert.equal(formatHour(2), "02:00")
+	assert.equal(formatHour(null), "-")
+	assert.deepEqual(parsePositiveIdList("1, 2"), { ids: [1, 2], invalid: [] })
+	assert.deepEqual(parsePositiveIdList("1, 1").ids, [1, 1])
+	for (const bad of [
+		"1abc",
+		"2.5",
+		"-3",
+		"0",
+		"9007199254740992",
+		"9007199254740993",
+		"0009007199254740993",
+	]) {
+		assert.deepEqual(parsePositiveIdList(bad).ids, [], bad)
+		assert.deepEqual(parsePositiveIdList(bad).invalid, [bad], bad)
+	}
+	assert.deepEqual(parsePositiveIdList(String(Number.MAX_SAFE_INTEGER)).ids, [
+		Number.MAX_SAFE_INTEGER,
+	])
+	assert.deepEqual(parsePositiveIdList(Number.MAX_SAFE_INTEGER).ids, [
+		Number.MAX_SAFE_INTEGER,
+	])
+	assert.deepEqual(parsePositiveIdList(Number.MAX_SAFE_INTEGER + 1).ids, [])
+	assert.equal(formatApiError({ response: { data: { detail: "readable" } } }), "readable")
+})
+
+// ---------------------------------------------------------------------------
+// Installed table and request staleness
+// ---------------------------------------------------------------------------
+
+test("installed row actions target row.asset rather than assetFilter", async () => {
+	const comp = await component("components/PkgInstalledTable.js")
+	const ctx = instantiate(comp, { data: { assetFilter: "999" } })
+	let opened = false
+	ctx.$refs.jobModal.open = () => {
+		opened = true
+	}
+	ctx.openActionModal(
+		{ asset: 5, package_id: "pkg", manager: "apt", close_before_install: false },
+		"upgrade"
+	)
+	await flush()
+	assert.deepEqual(ctx.fixedTarget, { type: "machine", ids: [5] })
+	assert.equal(ctx.assetFilter, "999")
+	assert.equal(opened, true)
+})
+
+test("installed pagination ignores stale responses", async () => {
+	const first = deferred()
+	const second = deferred()
+	let call = 0
+	const generic = makeGeneric({
+		get: () => (++call === 1 ? first.promise : second.promise),
+	})
+	const comp = await component("components/PkgInstalledTable.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	const oldLoad = ctx.load()
+	const newLoad = ctx.load()
+	second.resolve({
+		results: [{ asset: 2, package_id: "new", is_upgradable: false }],
+		next: null,
+	})
+	await newLoad
+	first.resolve({
+		results: [{ asset: 1, package_id: "old", is_upgradable: false }],
+		next: null,
+	})
+	await oldLoad
+	assert.equal(ctx.rowdata.length, 1)
+	assert.equal(ctx.rowdata[0].package_id, "new")
+})
+
+test("installed-table pagination exposes its hard-cap truncation", async () => {
+	const generic = makeGeneric({
+		get: async () => ({
+			results: Array.from({ length: 500 }, (_, id) => ({
+				asset: id + 1,
+				package_id: `pkg-${id}`,
+				is_upgradable: false,
+			})),
+			next: "next-page",
+		}),
+	})
+	const comp = await component("components/PkgInstalledTable.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+	assert.equal(ctx.truncated, true)
+	assert.equal(ctx.rowdata.length, 20000)
+	assert.equal(generic.calls.length, 40)
+})
+
+test("search ignores a late response from an older query", async () => {
+	const first = deferred()
+	const second = deferred()
+	let call = 0
+	const generic = makeGeneric({
+		get: () => (++call === 1 ? first.promise : second.promise),
+	})
+	const comp = await component("components/PkgSearch.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.query = "old"
+	const oldSearch = ctx.search()
+	ctx.query = "new"
+	const newSearch = ctx.search()
+	second.resolve({ results: [{ PackageIdentifier: "new" }], index_available: true })
+	await newSearch
+	first.resolve({ results: [{ PackageIdentifier: "old" }], index_available: false })
+	await oldSearch
+	assert.equal(ctx.results[0].PackageIdentifier, "new")
+})
+
+// ---------------------------------------------------------------------------
+// Job modal preview/confirm contract and target validation
+// ---------------------------------------------------------------------------
+
+test("job confirm reuses the exact preview request and confirms server values", async () => {
+	const preview = {
+		asset_ids: [3, 4],
+		target_count: 2,
+		close_processes: ["firefox.exe"],
+		close_processes_by_os: { windows: ["firefox.exe"] },
+	}
+	const generic = makeGeneric({
+		post: async (url) => {
+			if (url === "/pkgmgr/jobs/preview/") return preview
+			if (url === "/pkgmgr/jobs/") return { id: 42 }
+			throw new Error(`unexpected ${url}`)
+		},
+	})
+	const pushes = []
+	const ctx = await modalContext(generic)
+	ctx.$router.push = (value) => pushes.push(value)
+	ctx.targetIds = ["3"]
+	await ctx.review()
+	assert.equal(ctx.step, "review")
+	const previewCall = generic.calls.find((c) => c.url === "/pkgmgr/jobs/preview/")
+	assert.deepEqual(ctx.previewRequest, previewCall.arg)
+
+	// Mutate live form state after the preview. Confirm must use the
+	// snapshot, not effectiveTargetIds recomputed from these values.
+	ctx.targetIds = [99]
+	ctx.freeTextIds = "100"
+	await ctx.confirm()
+	const createCall = generic.calls.find((c) => c.url === "/pkgmgr/jobs/")
+	assert.deepEqual(createCall.arg.target_ids, [3])
+	assert.deepEqual(createCall.arg.confirmed_asset_ids, [3, 4])
+	assert.deepEqual(createCall.arg.confirmed_close_processes, ["firefox.exe"])
+	assert.deepEqual(createCall.arg.confirmed_close_processes_by_os, {
+		windows: ["firefox.exe"],
+	})
+	assert.equal(ctx.visible, false)
+	assert.equal(pushes.length, 1)
+})
+
+test("job creation is impossible without preview and duplicate confirms are guarded", async () => {
+	const generic = makeGeneric({ post: async () => ({ id: 1 }) })
+	const ctx = await modalContext(generic)
+	await ctx.confirm()
+	assert.equal(generic.calls.length, 0)
+	assert.equal(ctx.step, "targets")
+
+	const pending = deferred()
+	const guardedGeneric = makeGeneric({ post: () => pending.promise })
+	const guarded = await modalContext(guardedGeneric)
+	guarded.step = "review"
+	guarded.previewRequest = {
+		type: "install",
+		package_id: "pkg",
+		manager: "apt",
+		target_type: "machine",
+		target_ids: [3],
+	}
+	guarded.preview = {
+		asset_ids: [3],
+		target_count: 1,
+		close_processes: [],
+		close_processes_by_os: {},
+	}
+	const one = guarded.confirm()
+	const two = guarded.confirm()
+	pending.resolve({ id: 1 })
+	await Promise.all([one, two])
+	assert.equal(guardedGeneric.calls.filter((c) => c.url === "/pkgmgr/jobs/").length, 1)
+})
+
+test("a 409 invalidates the preview and requires a fresh review", async () => {
+	let failCreate = false
+	const generic = makeGeneric({
+		post: async (url) => {
+			if (url === "/pkgmgr/jobs/preview/") {
+				return {
+					asset_ids: [3],
+					target_count: 1,
+					close_processes: [],
+					close_processes_by_os: {},
+				}
+			}
+			if (failCreate) throw httpError(409, { detail: "stale" })
+			return { id: 1 }
+		},
+	})
+	const ctx = await modalContext(generic)
+	ctx.targetIds = [3]
+	await ctx.review()
+	failCreate = true
+	await ctx.confirm()
+	assert.equal(ctx.step, "targets")
+	assert.equal(ctx.preview, null)
+	assert.equal(ctx.previewRequest, null)
+	assert.equal(ctx.errored, true)
+	assert.match(ctx.errormsg, /error_preview_stale/)
+})
+
+test("fixed target IDs are normalized and validated, including safe integers", async () => {
+	const generic = makeGeneric({
+		post: async () => ({
+			asset_ids: [42],
+			target_count: 1,
+			close_processes: [],
+			close_processes_by_os: {},
+		}),
+	})
+	const ctx = await modalContext(generic, {
+		type: "upgrade_all",
+		fixedTarget: { type: "machine", ids: ["42"] },
+	})
+	ctx.open()
+	assert.deepEqual(ctx.targetIds, [42])
+	assert.equal(ctx.fixedTargetError, null)
+	await ctx.review()
+	assert.deepEqual(ctx.previewRequest.target_ids, [42])
+
+	for (const bad of ["1abc", "2.5", "-1", "9007199254740993"]) {
+		const invalid = await modalContext(generic, {
+			fixedTarget: { type: "machine", ids: [bad] },
+		})
+		invalid.open()
+		assert.match(invalid.fixedTargetError, /target_ids_invalid/)
+		const before = generic.calls.length
+		await invalid.review()
+		assert.equal(generic.calls.length, before)
+	}
+})
+
+test("tag targets are single-select and reject multiple IDs at review", async () => {
+	const generic = makeGeneric({ post: async () => ({}) })
+	const ctx = await modalContext(generic)
+	ctx.targetType = "tag"
+	ctx.targetIds = [7, 8]
+	ctx.targetSelection = 7
+	assert.deepEqual(ctx.targetIds, [7])
+	ctx.targetType = "multi_tag"
+	ctx.targetSelection = [7, 8]
+	assert.deepEqual(ctx.targetIds, [7, 8])
+
+	ctx.targetType = "tag"
+	ctx.targetIds = [7, 8]
+	await ctx.review()
+	assert.match(ctx.errormsg, /target_tag_exactly_one/)
+	assert.equal(generic.calls.length, 0)
+
+	ctx.targetIds = []
+	ctx.freeTextIds = "7, 8"
+	await ctx.review()
+	assert.match(ctx.errormsg, /target_tag_exactly_one/)
+	assert.equal(generic.calls.length, 0)
+})
+
+test("changing job target type clears selected IDs", async () => {
+	const generic = makeGeneric({ get: async () => ({ results: [], next: null }) })
+	const ctx = await modalContext(generic)
+	ctx.targetIds = [1, 2]
+	ctx.targetType = "tag"
+	ctx.onTargetTypeChange()
+	assert.deepEqual(ctx.targetIds, [])
+	assert.equal(ctx.freeTextIds, "")
+	await flush()
+})
+
+test("job modal loads only the active target type lazily", async () => {
+	const generic = makeGeneric({
+		get: async (url) => ({
+			results: [{ id: url === "/asset/bases/" ? 3 : 7, name: "target" }],
+			next: null,
+		})
+	})
+	const ctx = await modalContext(generic)
+	await ctx.loadTargets()
+	assert.equal(ctx.assets.length, 1)
+	assert.equal(ctx.groups, null)
+	assert.deepEqual(generic.calls.map((c) => c.url), ["/asset/bases/"])
+	ctx.targetType = "tag"
+	await ctx.loadTargets()
+	assert.equal(ctx.groups.length, 1)
+	assert.deepEqual(generic.calls.map((c) => c.url), [
+		"/asset/bases/",
+		"/asset/groups/",
+	])
+})
+
+// ---------------------------------------------------------------------------
+// Schedule, settings, and repositories
+// ---------------------------------------------------------------------------
+
+test("schedule rejects garbage and requires a nonempty scope even for machine scope", async () => {
+	const generic = makeGeneric({
+		patch: async () => ({}),
+		get: async () => ({}),
+	})
+	const comp = await component("components/PkgSchedule.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.settings.auto_upgrade_enabled = true
+	ctx.settings.auto_upgrade_scope_type = "machine"
+	ctx.scopeIdsText = ""
+	await ctx.save()
+	assert.match(ctx.scopeError, /schedule_scope_required/)
+	assert.equal(generic.calls.filter((c) => c.method === "patch").length, 0)
+
+	for (const bad of ["1abc", "2.5", "-3", "9007199254740993"]) {
+		ctx.scopeIdsText = bad
+		await ctx.save()
+		assert.match(ctx.scopeError, /schedule_scope_ids_invalid/)
+	}
+	assert.equal(generic.calls.filter((c) => c.method === "patch").length, 0)
+})
+
+test("schedule uses automation endpoint, handles PATCH response, and separates reload errors", async () => {
+	const generic = makeGeneric({
+		get: async (url) => {
+			if (url === "/pkgmgr/settings/") {
+				return { auto_upgrade_scope_ids: [], auto_upgrade_enabled: false }
+			}
+			if (url === "/pkgmgr/automation/") return { enabled: false }
+			if (url === "/asset/groups/") return { results: [], next: null }
+			throw new Error(`unexpected ${url}`)
+		},
+		patch: async () => ({ auto_upgrade_hour: "03:00", auto_upgrade_scope_ids: [1, 2] }),
+	})
+	const comp = await component("components/PkgSchedule.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+	const urls = generic.calls.map((c) => c.url)
+	assert.ok(urls.includes("/pkgmgr/automation/"))
+	assert.ok(!urls.includes("/pkgmgr/dashboard/"))
+
+	ctx.settings.auto_upgrade_enabled = true
+	ctx.settings.auto_upgrade_scope_type = "tag"
+	ctx.scopeIdsText = "1, 2"
+	await ctx.save()
+	assert.equal(ctx.saved, true)
+	assert.equal(ctx.settings.auto_upgrade_hour, "03:00")
+	const patch = generic.calls.find((c) => c.method === "patch")
+	assert.deepEqual(patch.arg.auto_upgrade_scope_ids, [1, 2])
+
+	// A failed status reload after a successful save is only a warning.
+	const failing = makeGeneric({
+		patch: async () => ({}),
+		get: async () => {
+			throw httpError(500, { detail: "reload failed" })
+		},
+	})
+	const other = instantiate(comp, { mocks: { $api: { generic: failing } } })
+	other.settings.auto_upgrade_enabled = false
+	other.scopeIdsText = ""
+	await other.save()
+	assert.equal(other.saved, true)
+	assert.equal(other.errored, false)
+	assert.match(other.refreshWarning, /error_refresh_list/)
+})
+
+test("schedule run now has a readable result and no raw JSON dump", async () => {
+	const generic = makeGeneric({
+		post: async () => ({ detail: "started" }),
+		get: async () => ({}),
+	})
+	const comp = await component("components/PkgSchedule.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.runNow()
+	assert.equal(ctx.runOk, true)
+	assert.equal(ctx.runMsg, "started")
+	const source = readFileSync(join(FRONTEND, "components/PkgSchedule.js"), "utf8")
+	assert.ok(!source.includes("JSON.stringify(runResult)"))
+})
+
+test("successful automation run stays successful when status refresh fails", async () => {
+	const generic = makeGeneric({
+		post: async () => ({ created: 1 }),
+		get: async () => {
+			throw httpError(500, { detail: "status unavailable" })
+		},
+	})
+	const comp = await component("components/PkgSchedule.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.runNow()
+	assert.equal(ctx.runOk, true)
+	assert.equal(ctx.errored, false)
+	assert.match(ctx.runMsg, /schedule_run_done/)
+	assert.match(ctx.refreshWarning, /error_refresh_list/)
+})
+
+test("settings always lists ALL_MANAGERS and adopts PATCH response values", async () => {
+	const generic = makeGeneric({ patch: async () => ({ close_grace_period: 99 }) })
+	const comp = await component("components/PkgSettingsPanel.js")
+	const ctx = instantiate(comp, {
+		props: { managers: ["apt"] },
+		mocks: { $api: { generic } },
+	})
+	assert.deepEqual(ctx.managerList, [
+		"winget",
+		"apt",
+		"pacman",
+		"flatpak",
+		"snap",
+		"dnf",
+		"pkg",
+		"brew",
+	])
+	ctx.settings.close_grace_period = 30
+	await ctx.save()
+	assert.equal(ctx.settings.close_grace_period, 99)
+	assert.equal(ctx.saved, true)
+})
+
+test("repository form is restricted and rollout targets load lazily", async () => {
+	const generic = makeGeneric({
+		get: async (url) => {
+			if (url === "/asset/bases/") {
+				return { results: [{ id: 1, name: "machine" }], next: null }
+			}
+			if (url === "/asset/groups/") {
+				return { results: [{ id: 7, name: "group" }], next: null }
+			}
+			return { results: [], next: null }
+		},
+	})
+	const comp = await component("components/PkgRepositories.js")
+	const ctx = instantiate(comp, {
+		props: { repositoryManagers: ["apt", "snap", "dnf"], managers: ["snap"] },
+		mocks: { $api: { generic } },
+	})
+	assert.deepEqual(ctx.managerList, ["apt", "dnf"])
+	const fallback = instantiate(comp, { mocks: { $api: { generic } } })
+	assert.deepEqual(fallback.managerList, ["apt", "pacman", "dnf", "flatpak", "winget"])
+	const none = instantiate(comp, {
+		props: { repositoryManagers: [] },
+		mocks: { $api: { generic } },
+	})
+	assert.deepEqual(none.managerList, [])
+	comp.watch.managerList.handler.call(none, none.managerList)
+	assert.equal(none.form.manager, "")
+	await none.saveRepo()
+	assert.match(none.actionError, /repo_no_managers/)
+
+	await ctx.openRollout({ id: 1, name: "repo" })
+	assert.deepEqual(generic.calls.map((c) => c.url), ["/asset/bases/"])
+	assert.equal(ctx.groups, null)
+	ctx.targetIds = [1, 2]
+	ctx.targetType = "tag"
+	ctx.onRolloutTargetTypeChange()
+	await flush()
+	assert.deepEqual(ctx.targetIds, [])
+	assert.ok(generic.calls.some((c) => c.url === "/asset/groups/"))
+})
+
+test("repository tag rollout enforces one ID and save/reload errors stay separate", async () => {
+	const generic = makeGeneric({
+		get: async () => ({ results: [], next: null }),
+		post: async () => ({ packages: [], targets: 1 }),
+	})
+	const comp = await component("components/PkgRepositories.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.rolloutRepo = { id: 4, name: "repo" }
+	ctx.targetType = "tag"
+	ctx.targetIds = [7, 8]
+	await ctx.doRollout()
+	assert.match(ctx.rolloutMsg, /target_tag_exactly_one/)
+	assert.equal(generic.calls.filter((c) => c.method === "post").length, 0)
+
+	ctx.rolloutTargetSelection = "7"
+	await ctx.doRollout()
+	const rollout = generic.calls.find((c) => c.url === "/pkgmgr/repositories/rollout/")
+	assert.deepEqual(rollout.arg.target_ids, [7])
+
+	const failing = makeGeneric({
+		post: async () => ({ id: 1 }),
+		get: async () => {
+			throw httpError(500, { detail: "reload failed" })
+		},
+	})
+	const other = instantiate(comp, { mocks: { $api: { generic: failing } } })
+	await other.saveRepo()
+	assert.equal(other.saved, true)
+	assert.equal(other.actionError, null)
+	assert.equal(other.errored, false)
+	assert.match(other.listWarning, /error_refresh_list/)
+})
+
+test("successful rollout is not marked failed when its reload fails", async () => {
+	const generic = makeGeneric({
+		post: async () => ({ packages: [1], targets: 2, skipped: [] }),
+		get: async () => {
+			throw httpError(500, { detail: "reload failed" })
+		},
+	})
+	const comp = await component("components/PkgRepositories.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.rolloutAll = true
+	await ctx.doRollout()
+	assert.equal(ctx.rolloutOk, true)
+	assert.match(ctx.rolloutMsg, /repo_rollout_done/)
+	assert.equal(ctx.errored, false)
+	assert.match(ctx.listWarning, /error_refresh_list/)
+})
+
+test("repository target truncation is visible rather than silent", async () => {
+	const generic = makeGeneric({
+		get: async (url) => {
+			if (url === "/asset/bases/") {
+				return {
+					results: Array.from({ length: 500 }, (_, id) => ({ id, name: `m${id}` })),
+					next: "next-page",
+				}
+			}
+			return { results: [], next: null }
+		},
+	})
+	const comp = await component("components/PkgRepositories.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.openRollout({ id: 1, name: "repo" })
+	assert.equal(ctx.targetsTruncated, true)
+	assert.equal(ctx.assets.length, 2000)
+})
+
+// ---------------------------------------------------------------------------
+// Jobs, dashboard, asset slot, detail tab, page, and plugin registration
+// ---------------------------------------------------------------------------
+
+test("jobs keep raw ISO created_at and separate retry errors from reload errors", async () => {
+	const job = {
+		id: 1,
+		type: "install",
+		target_type: "machine",
+		targets: 1,
+		status: "failed",
+		created_by_name: "admin",
+		created_at: "2024-01-02T03:04:05Z",
+	}
+	const generic = makeGeneric({ get: async () => ({ results: [job], next: null }) })
+	const comp = await component("components/PkgJobs.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+	assert.equal(ctx.rowdata[0].created_at, job.created_at)
+
+	const reloadFailure = makeGeneric({
+		post: async () => ({}),
+		get: async () => {
+			throw httpError(500, { detail: "reload failed" })
+		},
+	})
+	const other = instantiate(comp, { mocks: { $api: { generic: reloadFailure } } })
+	other.rowdata = [{ id: 1 }]
+	await other.retryJob({ id: 1 })
+	assert.equal(other.actionError, null)
+	assert.equal(other.errored, false)
+	assert.match(other.listWarning, /error_refresh_list/)
+
+	const mutationFailure = makeGeneric({
+		post: async () => {
+			throw httpError(400, { detail: "cannot retry" })
+		},
+	})
+	const third = instantiate(comp, { mocks: { $api: { generic: mutationFailure } } })
+	third.rowdata = [{ id: 1 }]
+	await third.retryJob({ id: 1 })
+	assert.equal(third.actionError, "cannot retry")
+	assert.equal(third.listWarning, null)
+})
+
+test("dashboard drilldown uses bucket/manager endpoint and accepts shared stats", async () => {
+	const generic = makeGeneric({
+		get: async () => ({
+			results: [{ asset: 3, asset_name: "machine", pending_upgrade_count: 2 }],
+			next: null,
+		}),
+	})
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.stats = { by_manager: { apt: 1 }, machines: {} }
+	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 1 })
+	let call = generic.calls.at(-1)
+	assert.equal(call.url, "/pkgmgr/dashboard/machines/")
+	assert.equal(call.arg.bucket, "lt_5")
+	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
+	call = generic.calls.at(-1)
+	assert.equal(call.arg.manager, "apt")
+
+	const shared = {
+		machines: { no_updates: 1 },
+		by_manager: {},
+		automation: { enabled: false },
+	}
+	const sharedGeneric = makeGeneric()
+	const sharedCtx = instantiate(comp, {
+		props: { sharedStats: shared },
+		mocks: { $api: { generic: sharedGeneric } },
+	})
+	await sharedCtx.load()
+	assert.equal(sharedCtx.stats, shared)
+	assert.deepEqual(sharedCtx.automationStatus, { enabled: false })
+	assert.equal(sharedGeneric.calls.length, 0)
+})
+
+test("global dashboard fixture keeps a multi-provider asset in exactly one bucket", async () => {
+	const generic = makeGeneric({
+		get: async (url, arg) => {
+			assert.equal(url, "/pkgmgr/dashboard/machines/")
+			if (arg.bucket === "lt_20") {
+				return {
+					results: [
+						{
+							asset: 42,
+							asset_name: "multi-provider",
+							manager: "",
+							pending_upgrade_count: 10,
+						},
+					],
+					next: null,
+				}
+			}
+			return { results: [], next: null }
+		},
+	})
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	// Asset 42 has apt=3 and flatpak=7. The backend's global total is 10,
+	// so it belongs to lt_20 only; asset 43 is the no_updates asset.
+	ctx.stats = {
+		machines: { no_updates: 1, lt_5: 0, lt_10: 0, lt_20: 1, lt_50: 0, gte_50: 0 },
+		by_manager: { apt: 1, flatpak: 1 },
+		managers: ["apt", "flatpak"],
+	}
+	assert.deepEqual(ctx.machinesSeries, [1, 0, 0, 1, 0, 0])
+	assert.equal(ctx.machinesSeries.reduce((sum, count) => sum + count, 0), 2)
+	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 3 })
+	let call = generic.calls.at(-1)
+	assert.equal(call.arg.bucket, "lt_20")
+	assert.equal(call.arg.manager, undefined)
+	assert.equal(ctx.drilldownManager, "")
+	assert.deepEqual(ctx.drilldown.map((row) => row.asset), [42])
+	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 1 })
+	call = generic.calls.at(-1)
+	assert.equal(call.arg.bucket, "lt_5")
+	assert.equal(call.arg.manager, undefined)
+	assert.deepEqual(ctx.drilldown, [])
+
+	// Row-shaped/legacy fixture: the frontend's compatibility path also
+	// sums 3 + 7 before bucketing, rather than counting asset 42 twice.
+	ctx.stats = {
+		managers: ["apt", "flatpak"],
+		machines: [
+			{ asset: 42, manager: "apt", pm_available: true, pending_upgrade_count: 3 },
+			{ asset: 42, manager: "flatpak", pm_available: true, pending_upgrade_count: 7 },
+			{ asset: 43, manager: "apt", pm_available: true, pending_upgrade_count: 0 },
+		],
+	}
+	assert.deepEqual(ctx.machinesSeries, [1, 0, 0, 1, 0, 0])
+})
+
+test("manager drilldown preserves Upgrade all provider and resets on global/close/load", async () => {
+	const generic = makeGeneric({ get: async () => ({ results: [], next: null }) })
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.stats = { by_manager: { apt: 1, flatpak: 1 }, machines: {} }
+	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
+	assert.equal(ctx.drilldownManager, "apt")
+	assert.equal(ctx.drilldownJobManager, "apt")
+	ctx.upgradeAll(42)
+	assert.equal(ctx.upgradeAllAssetId, 42)
+	assert.ok(comp.template.includes(':manager="drilldownJobManager"'))
+
+	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 1 })
+	assert.equal(ctx.drilldownManager, "")
+	assert.equal(ctx.drilldownJobManager, "")
+	assert.equal(generic.calls.at(-1).arg.manager, undefined)
+
+	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
+	ctx.closeDetail()
+	assert.equal(ctx.showDetail, false)
+	assert.equal(ctx.drilldownManager, "")
+	assert.deepEqual(ctx.drilldown, [])
+
+	ctx.drilldownManager = "apt"
+	ctx.showDetail = true
+	ctx.sharedStats = { machines: {} }
+	await ctx.load()
+	assert.equal(ctx.showDetail, false)
+	assert.equal(ctx.drilldownManager, "")
+	ctx.drilldownManager = "none"
+	assert.equal(ctx.drilldownJobManager, "")
+})
+
+test("dashboard drilldown drops stale rows when the manager changes or reload fails", async () => {
+	const pending = deferred()
+	let request = 0
+	const generic = makeGeneric({
+		get: async () => {
+			request++
+			if (request === 1) {
+				return {
+					results: [{ asset: 7, asset_name: "old-row", pending_upgrade_count: 2 }],
+					next: null,
+				}
+			}
+			return pending.promise
+		},
+	})
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.stats = { by_manager: { apt: 1, flatpak: 1 }, machines: {} }
+	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
+	assert.deepEqual(ctx.drilldown.map((row) => row.asset), [7])
+
+	const reloading = ctx.onManagerSliceSelected(null, null, { dataPointIndex: 1 })
+	assert.equal(ctx.drilldownManager, "flatpak")
+	assert.equal(ctx.drilldownJobManager, "flatpak")
+	assert.deepEqual(ctx.drilldown, [])
+	pending.reject(httpError(500, { detail: "reload failed" }))
+	await reloading
+	assert.match(ctx.drilldownError, /reload failed/)
+	assert.deepEqual(ctx.drilldown, [])
+	assert.equal(ctx.drilldownLoading, false)
+	assert.equal(ctx.drilldownManager, "flatpak")
+})
+
+test("dashboard drilldown caps an oversized final page with a visible warning", async () => {
+	const generic = makeGeneric({
+		get: async () => ({
+			results: Array.from({ length: 2001 }, (_, index) => ({
+				asset: index + 1,
+				pending_upgrade_count: 1,
+			})),
+			next: null,
+		}),
+	})
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 1 })
+	assert.equal(ctx.drilldown.length, 2000)
+	assert.equal(ctx.drilldown.at(-1).asset, 2000)
+	assert.equal(ctx.drilldownTruncated, true)
+})
+
+test("global Top 10 uses one capped list for short, long, and empty responses", async () => {
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp)
+	ctx.stats = {
+		top_packages: Array.from({ length: 12 }, (_, index) => ({
+			package_identifier: `pkg-${index}`,
+			count: 12 - index,
+		})),
+	}
+	assert.equal(ctx.topPackages.length, 10)
+	assert.deepEqual(ctx.topCategories, Array.from({ length: 10 }, (_, index) => `pkg-${9 - index}`))
+	assert.deepEqual(ctx.topSeries[0].data, Array.from({ length: 10 }, (_, index) => index + 3))
+	assert.equal(ctx.topCategories.length, ctx.topSeries[0].data.length)
+
+	ctx.stats = { top_packages: [{ package_identifier: "only", count: 2 }] }
+	assert.deepEqual(ctx.topCategories, ["only"])
+	assert.deepEqual(ctx.topSeries[0].data, [2])
+	ctx.stats = {}
+	assert.deepEqual(ctx.topPackages, [])
+	assert.deepEqual(ctx.topCategories, [])
+	assert.deepEqual(ctx.topSeries[0].data, [])
+})
+
+test("dashboard fetches omitted automation independently and tolerates its failure", async () => {
+	const generic = makeGeneric({
+		get: async (url) => {
+			if (url === "/pkgmgr/dashboard/") {
+				return { machines: {}, by_manager: {}, top_packages: [] }
+			}
+			if (url === "/pkgmgr/automation/") {
+				return { enabled: true, hour: "02:00:00", scope_type: "tag", scope_ids: [1] }
+			}
+			throw new Error(`unexpected ${url}`)
+		},
+	})
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+	assert.equal(ctx.automationStatus.enabled, true)
+	assert.deepEqual(generic.calls.map((c) => c.url), [
+		"/pkgmgr/dashboard/",
+		"/pkgmgr/automation/",
+	])
+
+	const failing = makeGeneric({
+		get: async (url) => {
+			if (url === "/pkgmgr/dashboard/") return { machines: {}, by_manager: {} }
+			throw httpError(500, { detail: "automation unavailable" })
+		},
+	})
+	const other = instantiate(comp, { mocks: { $api: { generic: failing } } })
+	await other.load()
+	assert.equal(other.errored, false)
+	assert.match(other.automationWarning, /automation_load_failed/)
+
+	// Shared aggregates use the same fallback without re-fetching dashboard/.
+	const sharedGeneric = makeGeneric({
+		get: async (url) => {
+			assert.equal(url, "/pkgmgr/automation/")
+			return { enabled: true, hour: 2 }
+		},
+	})
+	const sharedCtx = instantiate(comp, {
+		props: { sharedStats: { machines: {} } },
+		mocks: { $api: { generic: sharedGeneric } },
+	})
+	await sharedCtx.load()
+	assert.deepEqual(sharedGeneric.calls.map((call) => call.url), ["/pkgmgr/automation/"])
+	assert.equal(sharedCtx.automationStatus.enabled, true)
+	const watched = { machines: { no_updates: 2 } }
+	comp.watch.sharedStats.call(sharedCtx, watched)
+	await flush()
+	assert.equal(sharedCtx.stats, watched)
+	assert.equal(sharedGeneric.calls.length, 2)
+
+	// Embedded automation remains a one-request compatibility path.
+	const embedded = makeGeneric({
+		get: async () => ({ machines: {}, automation: { enabled: false } }),
+	})
+	const legacy = instantiate(comp, { mocks: { $api: { generic: embedded } } })
+	await legacy.load()
+	assert.equal(embedded.calls.length, 1)
+	assert.deepEqual(legacy.automationStatus, { enabled: false })
+})
+
+test("job results accept paginated responses and follow every page", async () => {
+	const generic = makeGeneric({
+		get: async (url, arg) => {
+			assert.equal(url, "/pkgmgr/jobs/1/results/")
+			if (arg.offset === 0) {
+				return {
+					results: [{ asset: 1, status: 3, date_created: "2024-01-01T00:00:00Z" }],
+					next: "next-page",
+				}
+			}
+			return {
+				results: [{ asset: 2, status: 0, date_created: "2024-01-01T00:00:00Z" }],
+				next: null,
+			}
+		},
+	})
+	const comp = await component("components/PkgJobs.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.showJobResults({ id: 1 })
+	assert.equal(ctx.resultsRows.length, 2)
+	assert.equal(generic.calls.length, 2)
+	assert.equal(ctx.resultsLoading, false)
+})
+
+test("asset slot renders per-manager states and accepts legacy/empty responses", async () => {
+	let machineResponse = [
+		{ id: 1, manager: "apt", pm_available: true, pending_upgrade_count: 1 },
+		{ id: 2, manager: "flatpak", pm_available: true, pending_upgrade_count: 2 },
+	]
+	const generic = makeGeneric({
+		get: async (url) => {
+			if (url === "/pkgmgr/machines/") return machineResponse
+			if (url === "/pkgmgr/installed/") {
+				return {
+					results: [
+						{ id: 1, manager: "apt", is_upgradable: false, package_id: "a" },
+						{ id: 2, manager: "flatpak", is_upgradable: true, package_id: "b" },
+					],
+					next: null,
+				}
+			}
+			return []
+		},
+	})
+	const comp = await component("components/PkgAssetSlot.js")
+	const ctx = instantiate(comp, {
+		props: { assetId: "3" },
+		mocks: { $api: { generic } },
+	})
+	ctx.permsOk = true
+	ctx.permsChecked = true
+	await ctx.load()
+	assert.equal(ctx.states.length, 2)
+	assert.deepEqual(ctx.managerTabs.map((t) => t.key), ["", "apt", "flatpak"])
+	ctx.selectedManager = "apt"
+	assert.equal(ctx.selectedState.manager, "apt")
+	assert.deepEqual(ctx.installedFiltered.map((r) => r.package_id), ["a"])
+	assert.deepEqual(ctx.upgradableFiltered.map((r) => r.package_id), [])
+
+	machineResponse = { results: [{ id: 3, manager: "apt", pm_available: true }] }
+	ctx.selectedManager = ""
+	await ctx.load()
+	assert.equal(ctx.states.length, 1)
+	assert.equal(ctx.selectedState.id, 3)
+	machineResponse = { id: 4, manager: "legacy", pm_available: false }
+	await ctx.load()
+	assert.equal(ctx.states.length, 1)
+	assert.equal(ctx.states[0].id, 4)
+	machineResponse = []
+	await ctx.load()
+	assert.deepEqual(ctx.states, [])
+})
+
+test("asset navigation to an empty ID invalidates the previous load", async () => {
+	const pending = deferred()
+	const generic = makeGeneric({ get: () => pending.promise })
+	const comp = await component("components/PkgAssetSlot.js")
+	const ctx = instantiate(comp, {
+		props: { assetId: 3 },
+		mocks: { $api: { generic } },
+	})
+	ctx.permsOk = true
+	const oldLoad = ctx.load()
+	ctx.assetId = null
+	await ctx.load()
+	pending.resolve([{ id: 99, manager: "apt", is_upgradable: false }])
+	await oldLoad
+	assert.deepEqual(ctx.states, [])
+})
+
+test("asset slot permission gate denies data loads without required permissions", async () => {
+	storage.clear()
+	const generic = makeGeneric()
+	const api = makeApi({
+		http: { get: async () => ({ data: { full_permissions: [] } }) },
+	})
+	const comp = await component("components/PkgAssetSlot.js", api)
+	const ctx = instantiate(comp, {
+		props: { assetId: 3 },
+		mocks: { $api: { generic } },
+	})
+	await ctx.checkPermissions()
+	assert.equal(ctx.permsChecked, true)
+	assert.equal(ctx.permsOk, false)
+	assert.equal(generic.calls.length, 0)
+})
+
+test("detail tab injects fresh objects and isolates wrapper failures", async () => {
+	window.location.pathname = "/inventory/machine/3"
+	storage.set(
+		"permissions",
+		["pkgmgr_view_pkgmachinestate", "pkgmgr_view_pkginstalled"].join(",")
+	)
+	const { installDetailTab } = await loadFrontend("lib/detailTab.js")
+	const http = {
+		get: async () => ({ data: [{ id: 1, name: "core" }] }),
+	}
+	installDetailTab({ http })
+	const config = { params: { expand: "inventory_sections" } }
+	const first = await http.get("/api/categories/", config)
+	const injected = first.data[1]
+	injected.name = "mutated"
+	injected.inventory_sections.push("mutated")
+	const second = await http.get("/api/categories/", config)
+	assert.equal(second.data[1].name, "Package managers")
+	assert.deepEqual(second.data[1].inventory_sections, [])
+	assert.notEqual(second.data[1], injected)
+
+	const frozen = Object.freeze([{ id: 1, name: "core" }])
+	const frozenHttp = { get: async () => ({ data: frozen }) }
+	installDetailTab({ http: frozenHttp })
+	const oldWarn = console.warn
+	console.warn = () => {}
+	let frozenResult
+	try {
+		frozenResult = await frozenHttp.get("/api/categories/", config)
+	} finally {
+		console.warn = oldWarn
+	}
+	assert.equal(frozenResult.data, frozen)
+
+	const hostError = new Error("host failure")
+	const rejectingHttp = { get: () => Promise.reject(hostError) }
+	installDetailTab({ http: rejectingHttp })
+	await assert.rejects(rejectingHttp.get("/api/categories/", config), (error) => error === hostError)
+
+	storage.clear()
+	const deniedHttp = {
+		get: async (url) =>
+			url === "myaccount/"
+				? { data: { full_permissions: [] } }
+				: { data: [{ id: 1, name: "core" }] },
+	}
+	installDetailTab({ http: deniedHttp })
+	const denied = await deniedHttp.get("/api/categories/", config)
+	assert.equal(denied.data.length, 1)
+	window.location.pathname = "/"
+})
+
+test("page uses providers endpoint, filters tabs, and chains providers after permissions", async () => {
+	storage.clear()
+	storage.set(
+		"permissions",
+		[
+			"pkgmgr_view_pkgmachinestate",
+			"pkgmgr_view_pkginstalled",
+			"pkgmgr_view_pkgpackage",
+			"pkgmgr_view_pkgjob",
+			"pkgmgr_view_pkgrepository",
+			"pkgmgr_change_pkgsettings",
+		].join(",")
+	)
+	const calls = []
+	const api = makeApi({
+		http: {
+			get: async (url) => {
+				calls.push(url)
+				if (url === "pkgmgr/providers/") {
+					return { data: { managers: ["apt"], repository_managers: ["apt", "pacman"] } }
+				}
+				return { data: { full_permissions: [] } }
+			},
+		},
+	})
+	const comp = await component("components/PkgPage.js", api)
+	const ctx = instantiate(comp, { mocks: { $route: { query: {} } } })
+	await ctx.loadManagers()
+	assert.ok(calls.includes("pkgmgr/providers/"))
+	assert.deepEqual(ctx.managers, ["apt"])
+	assert.deepEqual(ctx.repositoryManagers, ["apt", "pacman"])
+	ctx.perms = ["pkgmgr_view_pkgjob"]
+	assert.deepEqual(ctx.tabs.map((t) => t.key), ["jobs"])
+	ctx.activeTab = "dashboard"
+	ctx.ensureActiveTab()
+	assert.equal(ctx.activeTab, "jobs")
+
+	// A cache miss holds the providers request until myaccount settles.
+	storage.clear()
+	const account = deferred()
+	const chainedCalls = []
+	const chainedApi = makeApi({
+		http: {
+			get: (url) => {
+				chainedCalls.push(url)
+				if (url === "myaccount/") return account.promise
+				return {
+					data: { managers: ["apt"], repository_managers: ["apt"] },
+				}
+			},
+		},
+	})
+	const chainedComp = await component("components/PkgPage.js", chainedApi)
+	const chained = instantiate(chainedComp, { mocks: { $route: { query: {} } } })
+	const initializing = chainedComp.created.call(chained)
+	await flush()
+	assert.ok(!chainedCalls.includes("pkgmgr/providers/"))
+	account.resolve({
+		data: {
+			full_permissions: ["pkgmgr_view_pkgpackage", "pkgmgr_view_pkgmachinestate"],
+		},
+	})
+	await initializing
+	assert.ok(chainedCalls.includes("pkgmgr/providers/"))
+	assert.ok(chainedCalls.indexOf("myaccount/") < chainedCalls.indexOf("pkgmgr/providers/"))
+})
+
+test("plugin registration isolates a failed page import from later steps", async () => {
+	const oldFetch = globalThis.fetch
+	const oldWarn = console.warn
+	const oldWindow = globalThis.window
+	let slotRegistered = false
+	let detailInstalled = false
+	let routeRegistered = false
+	try {
+		globalThis.fetch = async () => ({ ok: true, json: async () => ({}) })
+		console.warn = () => {}
+		globalThis.window = { location: { pathname: "/" }, OCS_EXTENSIONS: {} }
+		const plugin = await loadFrontend("plugin.js")
+		const api = makeApi({
+			importModule: async (path) => {
+				if (path.includes("PkgPage.js")) throw new Error("broken page import")
+				if (path.includes("PkgAssetSlot.js")) return { createComponent: async () => ({}) }
+				if (path.includes("detailTab.js")) {
+					return { installDetailTab: () => { detailInstalled = true } }
+				}
+				throw new Error(`unexpected ${path}`)
+			},
+			addRoute: () => { routeRegistered = true },
+			registerSlot: () => { slotRegistered = true },
+		})
+		await globalThis.window.OCS_EXTENSIONS.pkgmgr.register(api)
+		assert.equal(routeRegistered, false)
+		assert.equal(slotRegistered, true)
+		assert.equal(detailInstalled, true)
+		assert.ok(plugin)
+	} finally {
+		globalThis.fetch = oldFetch
+		console.warn = oldWarn
+		globalThis.window = oldWindow
+	}
+})
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+let failures = 0
+try {
+	for (const { name, fn } of tests) {
+		try {
+			await fn()
+			console.log(`ok - ${name}`)
+		} catch (error) {
+			failures++
+			console.error(`not ok - ${name}`)
+			console.error(error?.stack || error)
+		}
+	}
+} finally {
+	rmSync(TMP, { recursive: true, force: true })
+}
+
+console.log(`${tests.length - failures}/${tests.length} frontend regression tests passed`)
+if (failures) process.exitCode = 1

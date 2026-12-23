@@ -1,6 +1,7 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
+	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
 
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
 	const PkgJobModal = await JobModalMod.createComponent(api)
@@ -19,6 +20,7 @@ export async function createComponent(api) {
 		data() {
 			return {
 				loading: false,
+				searchGen: 0,
 				errored: false,
 				errormsg: null,
 				query: "",
@@ -55,6 +57,9 @@ export async function createComponent(api) {
 
 		methods: {
 			async search() {
+				// latest search wins; a slow previous response must not
+				// overwrite a newer query's results
+				const gen = ++this.searchGen
 				this.loading = true
 				this.errored = false
 				try {
@@ -62,13 +67,15 @@ export async function createComponent(api) {
 						q: this.query,
 						manager: this.manager,
 					})
+					if (gen !== this.searchGen) return
 					this.results = res?.results ?? []
 					this.indexAvailable = res?.index_available ?? false
 				} catch (e) {
-					this.errormsg = e.message
+					if (gen !== this.searchGen) return
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
-					this.loading = false
+					if (gen === this.searchGen) this.loading = false
 				}
 			},
 

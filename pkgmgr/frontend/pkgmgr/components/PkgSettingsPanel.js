@@ -19,15 +19,10 @@ export async function createComponent(api) {
 
 		components: { Alert, Loader },
 
-		props: {
-			// managers detected on the fleet, passed down by PkgPage; the
-			// fallback list below applies when the prop is absent/empty
-			managers: { type: Array, default: null },
-		},
-
 		data() {
 			return {
 				loading: false,
+				loadGen: 0,
 				saving: false,
 				errored: false,
 				errormsg: null,
@@ -54,10 +49,10 @@ export async function createComponent(api) {
 		},
 
 		computed: {
+			// Always show every supported provider, including disabled ones:
+			// a provider missing from the fleet must still be re-enableable.
 			managerList() {
-				return this.managers && this.managers.length
-					? this.managers
-					: this.allManagers
+				return this.allManagers
 			},
 		},
 
@@ -77,19 +72,25 @@ export async function createComponent(api) {
 			},
 
 			async load() {
+				const gen = ++this.loadGen
 				this.loading = true
 				this.errored = false
 				try {
-					this.settings = await this.$api.generic.get("/pkgmgr/settings/")
+					const settings = await this.$api.generic.get("/pkgmgr/settings/")
+					if (gen !== this.loadGen) return
+					this.settings = { ...this.settings, ...settings }
 				} catch (e) {
-					this.errormsg = e.message
+					if (gen !== this.loadGen) return
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
-					this.loading = false
+					if (gen === this.loadGen) this.loading = false
 				}
 			},
 
 			async save() {
+				// explicit in-flight guard against duplicate PATCHes
+				if (this.saving) return
 				this.saving = true
 				this.errored = false
 				this.saved = false
@@ -104,7 +105,13 @@ export async function createComponent(api) {
 						package_retention_days: this.settings.package_retention_days,
 						disabled_managers: this.settings.disabled_managers || [],
 					}
-					await this.$api.generic.patch("/pkgmgr/settings/", payload)
+					const res = await this.$api.generic.patch("/pkgmgr/settings/", payload)
+					// The settings PATCH returns the updated object on the
+					// current backend; adopt server-normalized values when
+					// present, while remaining compatible with an empty reply.
+					if (res && typeof res === "object" && !Array.isArray(res)) {
+						this.settings = { ...this.settings, ...res }
+					}
 					this.saved = true
 				} catch (e) {
 					this.errormsg = formatApiError(e)
@@ -118,6 +125,7 @@ export async function createComponent(api) {
 			// used by Search & deploy (the other providers resolve their
 			// sources on the machines during each scan)
 			async refreshSources() {
+				if (this.refreshing) return
 				this.refreshing = true
 				this.refreshMsg = null
 				this.refreshOk = false
@@ -129,7 +137,7 @@ export async function createComponent(api) {
 						this.settings.last_index_refresh = res.last_index_refresh
 					}
 				} catch (e) {
-					this.refreshMsg = e.response?.data?.detail || e.message
+					this.refreshMsg = formatApiError(e)
 					this.refreshOk = false
 				} finally {
 					this.refreshing = false

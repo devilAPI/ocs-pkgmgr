@@ -2,6 +2,9 @@ export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
 	const Datatable = api.getComponent("Datatable")
+	const { formatApiError, formatHour } = await api.importModule(
+		"/extensions/pkgmgr/lib/format.js"
+	)
 
 	// shared job-launch modal
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
@@ -18,19 +21,77 @@ export async function createComponent(api) {
 		{ key: "gte_50", min: 50, max: Infinity },
 	]
 
+	function bucketForTotal(value) {
+		const pending = Math.max(0, Number(value) || 0)
+		return BUCKETS.find((bucket) => pending >= bucket.min && pending <= bucket.max) || BUCKETS[BUCKETS.length - 1]
+	}
+
+	// Compatibility fallback for row-shaped/legacy responses. The current
+	// backend returns the existing {no_updates, ...} aggregate object with
+	// one total per asset; if rows are supplied instead, sum each asset's
+	// available enabled providers before assigning its single bucket.
+	function bucketSeriesFromRows(rows, managers) {
+		const enabled = Array.isArray(managers) ? managers : null
+		const assets = new Map()
+		for (const row of rows || []) {
+			if (!row || row.pm_available === false) continue
+			const manager = row.manager || ""
+			if (enabled && enabled.length === 0) continue
+			if (enabled && manager && !enabled.includes(manager)) continue
+			const asset = row.asset ?? row.asset_id
+			if (asset === null || asset === undefined) continue
+			const key = String(asset)
+			if (!assets.has(key)) assets.set(key, new Map())
+			const byManager = assets.get(key)
+			const pending = Math.max(0, Number(row.pending_upgrade_count) || 0)
+			// A state is unique per asset/provider. Max also prevents a
+			// duplicated row from counting that provider twice.
+			byManager.set(manager, Math.max(byManager.get(manager) ?? 0, pending))
+		}
+		const counts = Object.fromEntries(BUCKETS.map((bucket) => [bucket.key, 0]))
+		for (const byManager of assets.values()) {
+			const total = [...byManager.values()].reduce((sum, value) => sum + value, 0)
+			counts[bucketForTotal(total).key]++
+		}
+		return BUCKETS.map((bucket) => counts[bucket.key])
+	}
+
+	// safety cap for the drilldown pagination loop; beyond this a visible
+	// warning is shown instead of silently dropping machines
+	const MAX_DRILLDOWN_ROWS = 2000
+
 	return {
 		name: "PkgDashboard",
 
 		components: { Alert, Loader, Datatable, PkgJobModal },
 
+		props: {
+			// when the parent already fetched the dashboard aggregates it
+			// can share them here; otherwise the dashboard fetches the full
+			// stats itself, once, on activation
+			sharedStats: { type: Object, default: null },
+		},
+
 		data() {
 			return {
 				loading: false,
+				loadGen: 0,
 				errored: false,
 				errormsg: null,
 				stats: null,
+				// automation is a separate lightweight endpoint on the new
+				// backend; null falls back to legacy stats.automation
+				automationStatus: null,
+				automationWarning: null,
 				showDetail: false,
+				// Active provider filter for the detail table and its job
+				// modal; empty means the global per-asset drill-down.
+				drilldownManager: "",
 				drilldown: [],
+				drilldownLoading: false,
+				drilldownGen: 0,
+				drilldownError: null,
+				drilldownTruncated: false,
 				drilldownHeader: [
 					"asset_name",
 					"pending_upgrade_count",
@@ -78,12 +139,21 @@ export async function createComponent(api) {
 				const bm = this.stats?.by_manager || {}
 				return Object.values(bm)
 			},
+			managerKeys() {
+				return Object.keys(this.stats?.by_manager || {})
+			},
 			managerLabels() {
-				const bm = this.stats?.by_manager || {}
-				return Object.keys(bm).map((m) => this.$t(`pkgmgr.manager_${m}`))
+				return this.managerKeys.map((m) => this.$t(`pkgmgr.manager_${m}`))
+			},
+			drilldownJobManager() {
+				// none/unknown are drill-down filters, not valid provider
+				// hints for the jobs API; those launches stay auto-detected.
+				return ["", "none", "unknown"].includes(this.drilldownManager)
+					? ""
+					: this.drilldownManager
 			},
 			automation() {
-				return this.stats?.automation || {}
+				return this.automationStatus ?? this.stats?.automation ?? {}
 			},
 			automationStatusMessage() {
 				const a = this.automation
@@ -100,9 +170,9 @@ export async function createComponent(api) {
 				if (!a.enabled) return this.$t("pkgmgr.automation_disabled")
 				const scope =
 					a.scope_type === "machine"
-						? this.$t("pkgmgr.automation_scope_machines")
+						? `${this.$t("pkgmgr.schedule_scope_machine")}: ${(a.scope_ids || []).join(", ") || "-"}`
 						: `${this.$t("pkgmgr.automation_scope_tags")}: ${(a.scope_ids || []).join(", ") || "-"}`
-				return `${this.$t("pkgmgr.automation_enabled_daily", { hour: a.hour || "-" })} · ${scope}`
+				return `${this.$t("pkgmgr.automation_enabled_daily", { hour: formatHour(a.hour) })} · ${scope}`
 			},
 			automationLastRun() {
 				const a = this.automation
@@ -122,25 +192,58 @@ export async function createComponent(api) {
 				return "success"
 			},
 			machinesSeries() {
-				const s = this.stats?.machines || {}
-				return BUCKETS.map((b) => s[b.key] || 0)
+				const machines = this.stats?.machines
+				// Prefer the existing aggregate object: on the current
+				// contract every value is already a per-asset total, so an
+				// asset with several providers appears in exactly one bucket.
+				if (Array.isArray(machines)) {
+					return bucketSeriesFromRows(machines, this.stats?.managers)
+				}
+				if (machines && Array.isArray(machines.results)) {
+					return bucketSeriesFromRows(machines.results, this.stats?.managers)
+				}
+				const hasBucketCounts =
+					machines &&
+					BUCKETS.some((bucket) => {
+						const value = machines[bucket.key]
+						return value !== null && value !== undefined && Number.isFinite(Number(value))
+					})
+				// Legacy row-shaped responses did not have reliable global
+				// totals; aggregate them per asset rather than per provider.
+				if (!hasBucketCounts && Array.isArray(this.stats?.machines_detail)) {
+					return bucketSeriesFromRows(this.stats.machines_detail, this.stats?.managers)
+				}
+				const counts = machines || {}
+				return BUCKETS.map((bucket) => Number(counts[bucket.key]) || 0)
 			},
 			machinesLabels() {
 				return BUCKETS.map((b) => this.$t(`pkgmgr.stat_${b.key}`))
 			},
+			// The backend may cap this global list below ten entries. Use one
+			// shared, defensively capped list for both categories and values
+			// so short/empty lists cannot make the chart axes diverge.
+			topPackages() {
+				const raw = this.stats?.top_packages
+				const rows = Array.isArray(raw)
+					? raw
+					: Array.isArray(raw?.results)
+						? raw.results
+						: []
+				return rows.filter((row) => row && typeof row === "object").slice(0, 10)
+			},
 			topCategories() {
 				// apexcharts draws the first horizontal-bar category at the
 				// bottom; reverse so the biggest count is on top
-				return (this.stats?.top_packages || [])
-					.map((p) => p.name || p.package_identifier)
+				return this.topPackages
+					.map((p) => p.name || p.package_identifier || "")
 					.reverse()
 			},
 			topSeries() {
 				return [
 					{
 						name: this.$t("pkgmgr.pending_upgrades"),
-						data: (this.stats?.top_packages || [])
-							.map((p) => p.count)
+						data: this.topPackages
+							.map((p) => Number(p.count) || 0)
 							.reverse(),
 					},
 				]
@@ -171,43 +274,177 @@ export async function createComponent(api) {
 			},
 		},
 
+		watch: {
+			// adopt stats shared by the parent instead of re-fetching
+			sharedStats(val) {
+				if (val) {
+					this.resetDrilldown()
+					this.loadGen++
+					this.stats = val
+					this.automationStatus = val.automation ?? null
+					this.automationWarning = null
+					this.loading = false
+					this.errored = false
+					if (!val.automation) this.loadAutomation(this.loadGen)
+				}
+			},
+		},
+
 		methods: {
+			resetDrilldown() {
+				// Invalidate an in-flight detail request as well as clearing
+				// the provider context used by the job modal.
+				this.drilldownGen++
+				this.showDetail = false
+				this.drilldownManager = ""
+				this.drilldown = []
+				this.drilldownLoading = false
+				this.drilldownError = null
+				this.drilldownTruncated = false
+				this.upgradeAllAssetId = null
+			},
+
+			closeDetail() {
+				this.resetDrilldown()
+			},
+
 			async load() {
+				// A new dashboard load starts a new detail context.
+				this.resetDrilldown()
+				if (this.sharedStats) {
+					// A shared payload is complete: do not issue a second
+					// request behind the parent's back, and invalidate any
+					// older self-fetch.
+					this.loadGen++
+					this.stats = this.sharedStats
+					this.automationStatus = this.sharedStats.automation ?? null
+					this.automationWarning = null
+					this.loading = false
+					this.errored = false
+					if (!this.sharedStats.automation) {
+						await this.loadAutomation(this.loadGen)
+					}
+					return
+				}
+				const gen = ++this.loadGen
 				this.loading = true
 				this.errored = false
+				this.automationWarning = null
 				try {
-					this.stats = await this.$api.generic.get("/pkgmgr/dashboard/")
-					this.showDetail = false
+					const stats = await this.$api.generic.get("/pkgmgr/dashboard/")
+					if (gen !== this.loadGen) return
+					this.stats = stats
+					// Older aggregates embedded automation; newer ones omit
+					// it and expose the lightweight endpoint instead. Avoid a
+					// second request when the embedded value is available.
+					if (stats?.automation) {
+						this.automationStatus = stats.automation
+					} else {
+						// A status failure is handled inside loadAutomation and
+						// cannot blank the charts.
+						await this.loadAutomation(gen)
+					}
 				} catch (e) {
-					this.errormsg = e.message
+					if (gen !== this.loadGen) return
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
-					this.loading = false
+					if (gen === this.loadGen) this.loading = false
 				}
 			},
 
-			// clicking a bucket slice drills down to the machines in that
-			// bucket (machines_detail carries every machine + its pending
-			// count; the range filter comes from BUCKETS)
+			async loadAutomation(gen = this.loadGen) {
+				try {
+					const automation = await this.$api.generic.get("/pkgmgr/automation/")
+					if (gen !== this.loadGen) return
+					this.automationStatus = automation || {}
+					this.automationWarning = null
+				} catch (e) {
+					if (gen !== this.loadGen) return
+					// Older backends embedded automation in dashboard/; keep
+					// that fallback and only warn when no status is available.
+					this.automationStatus = this.stats?.automation || {}
+					if (!this.stats?.automation) {
+						this.automationWarning = this.$t("pkgmgr.automation_load_failed", {
+							error: formatApiError(e),
+						})
+					}
+				}
+			},
+
+			// Clicking a global bucket slice deliberately sends no manager
+			// filter: the backend returns one row per asset with its total
+			// across available enabled providers, matching the pie bucket.
 			onPieSliceSelected(event, chartContext, config) {
 				const bucket = BUCKETS[config.dataPointIndex]
 				if (!bucket) return
-				this.drilldown = (this.stats?.machines_detail || [])
-					.filter(
-						(m) =>
-							m.pm_available &&
-							m.pending_upgrade_count >= bucket.min &&
-							m.pending_upgrade_count <= bucket.max
-					)
-					.map((m) => ({
-						...m,
-						asset_name: m.asset_name || `#${m.asset}`,
-						last_scan: m.last_scan
-							? new Date(m.last_scan).toLocaleString(this.$i18n.locale)
-							: "",
-						actions: "",
-					}))
+				return this.loadDrilldown({ bucket: bucket.key })
+			},
+
+			// clicking a manager slice drills down filtered by provider
+			onManagerSliceSelected(event, chartContext, config) {
+				const manager = this.managerKeys[config.dataPointIndex]
+				if (!manager) return
+				return this.loadDrilldown({ manager })
+			},
+
+			async loadDrilldown(filters = {}) {
+				// Store the provider before the request starts. A global
+				// bucket call has no manager and therefore clears any prior
+				// manager-slice context.
+				this.drilldownManager = filters.manager || ""
+				this.upgradeAllAssetId = null
+				this.drilldown = []
+				const gen = ++this.drilldownGen
+				this.drilldownLoading = true
+				this.drilldownError = null
+				this.drilldownTruncated = false
 				this.showDetail = true
+				try {
+					let offset = 0
+					let rows = []
+					let truncated = false
+					for (;;) {
+						const res = await this.$api.generic.get("/pkgmgr/dashboard/machines/", {
+							...filters,
+							limit: 500,
+							offset,
+						})
+						if (gen !== this.drilldownGen) return
+						const results = res?.results ?? res ?? []
+						rows = rows.concat(results)
+						// Check the cap even when this is the last page: a
+						// server that ignores the requested limit must not
+						// bypass the visible truncation warning.
+						if (
+							rows.length > MAX_DRILLDOWN_ROWS ||
+							(res?.next &&
+								(rows.length >= MAX_DRILLDOWN_ROWS || !results.length))
+						) {
+							truncated = true
+							break
+						}
+						if (!res?.next || !results.length) break
+						offset += results.length
+					}
+					if (gen !== this.drilldownGen) return
+					this.drilldownTruncated = truncated
+					this.drilldown = (truncated ? rows.slice(0, MAX_DRILLDOWN_ROWS) : rows).map(
+						(m) => ({
+							...m,
+							asset_name: m.asset_name || `#${m.asset}`,
+							last_scan: m.last_scan
+								? new Date(m.last_scan).toLocaleString(this.$i18n.locale)
+								: "",
+							actions: "",
+						})
+					)
+				} catch (e) {
+					if (gen !== this.drilldownGen) return
+					this.drilldownError = formatApiError(e)
+				} finally {
+					if (gen === this.drilldownGen) this.drilldownLoading = false
+				}
 			},
 
 			upgradeAll(assetId) {
@@ -226,6 +463,10 @@ export async function createComponent(api) {
 				<Alert v-if="errored" variant="danger" :message="errormsg" />
 				<Loader v-else-if="loading" />
 				<template v-else>
+					<div v-if="automationWarning" class="alert alert-warning alert-dismissible fade show" role="alert">
+						{{ automationWarning }}
+						<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="automationWarning = null"></button>
+					</div>
 					<Alert
 						v-if="automationStatusMessage"
 						:variant="automationVariant"
@@ -253,8 +494,9 @@ export async function createComponent(api) {
 								<div class="card-body">
 									<apexchart
 										type="pie"
-									:options="managerPieOptions"
-									:series="managerSeries"
+										:options="managerPieOptions"
+										:series="managerSeries"
+										@dataPointSelection="onManagerSliceSelected"
 									/>
 								</div>
 							</div>
@@ -274,9 +516,22 @@ export async function createComponent(api) {
 					</div>
 
 					<div v-if="showDetail" class="card mt-3">
-						<div class="card-header">{{ $t('pkgmgr.dashboard_drilldown') }}</div>
+						<div class="card-header d-flex justify-content-between align-items-center">
+							<span>{{ $t('pkgmgr.dashboard_drilldown') }}</span>
+							<button class="btn-close" @click="closeDetail"></button>
+						</div>
 						<div class="card-body">
+							<div v-if="drilldownError" class="alert alert-danger alert-dismissible fade show" role="alert">
+								{{ drilldownError }}
+								<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="drilldownError = null"></button>
+							</div>
+							<div v-if="drilldownTruncated" class="alert alert-warning alert-dismissible fade show" role="alert">
+								{{ $t('pkgmgr.list_truncated', { count: drilldown.length }) }}
+								<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="drilldownTruncated = false"></button>
+							</div>
+							<Loader v-if="drilldownLoading" />
 							<Datatable
+								v-else
 								:rowdata="drilldown"
 								:rowheader="drilldownHeader"
 								translationkey="pkgmgr."
@@ -304,6 +559,7 @@ export async function createComponent(api) {
 					:key="jobModalKey"
 					:type="'upgrade_all'"
 					:package-id="''"
+					:manager="drilldownJobManager"
 					:fixed-target="{ type: 'machine', ids: [upgradeAllAssetId] }"
 				/>
 			</div>

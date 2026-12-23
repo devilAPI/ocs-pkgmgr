@@ -1,11 +1,15 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
-	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
+	const { formatApiError, normalizePositiveIds, parsePositiveIdList } = await api.importModule(
+		"/extensions/pkgmgr/lib/format.js"
+	)
 
-	// fallback when the managers prop is absent/empty (kept in sync with
-	// the other manager pickers; snap must not be missing again)
-	const FALLBACK_MANAGERS = ["apt", "pacman", "dnf", "flatpak", "snap", "winget"]
+	// Repository registration is supported only by these providers. Do not
+	// offer snap/pkg/brew (or every detected manager) in the add form.
+	const REPO_MANAGERS = ["apt", "pacman", "dnf", "flatpak", "winget"]
+	const MAX_TARGETS = 2000
+	const MAX_REPOS = 2000
 
 	return {
 		name: "PkgRepositories",
@@ -13,17 +17,27 @@ export async function createComponent(api) {
 		components: { Alert, Loader },
 
 		props: {
-			// managers detected on the fleet, passed down by PkgPage
+			// provided by PkgPage from GET /pkgmgr/providers/; the fixed
+			// fallback below keeps the form usable if that request fails
+			repositoryManagers: { type: Array, default: null },
+			// kept for compatibility with older callers; detected fleet
+			// managers must not widen the repository form's choices
 			managers: { type: Array, default: null },
 		},
 
 		data() {
 			return {
 				loading: false,
+				loadGen: 0,
 				errored: false,
 				errormsg: null,
+				// reload failure after a successful mutation: warning only
+				listWarning: null,
+				// save/delete mutation failure: dismissible, content stays
+				actionError: null,
 				saved: false,
 				repos: [],
+				reposTruncated: false,
 				saving: false,
 				deletingId: null,
 				rolloutBusy: false,
@@ -35,8 +49,16 @@ export async function createComponent(api) {
 				rolloutOverride: false,
 				targetType: "machine",
 				targetIds: [],
-				assets: [],
-				groups: [],
+				rolloutFreeText: "",
+				// null = not loaded yet; targets are fetched lazily per type
+				assets: null,
+				groups: null,
+				assetsTruncated: false,
+				groupsTruncated: false,
+				targetsTruncated: false,
+				targetsLoading: false,
+				targetsError: null,
+				targetsGen: 0,
 				// add form
 				form: {
 					name: "",
@@ -54,24 +76,117 @@ export async function createComponent(api) {
 
 		computed: {
 			managerList() {
-				return this.managers && this.managers.length
-					? this.managers
-					: FALLBACK_MANAGERS
+				// null/undefined means the lightweight endpoint was not
+				// available; an explicit [] must remain empty (all capable
+				// providers may be disabled).
+				if (!Array.isArray(this.repositoryManagers)) return REPO_MANAGERS
+				return this.repositoryManagers.filter((m) => REPO_MANAGERS.includes(m))
+			},
+			rolloutTargetOptions() {
+				const list = this.targetType === "machine" ? this.assets : this.groups
+				return list || []
+			},
+			// tag is a single-group target; machine and multi_tag retain
+			// multi-ID selection for snapshots/unions.
+			rolloutTargetSelection: {
+				get() {
+					if (this.targetType === "tag") {
+						return this.targetIds.length ? this.targetIds[0] : ""
+					}
+					return this.targetIds
+				},
+				set(value) {
+					if (this.targetType === "tag") {
+						this.targetIds = value === "" || value === null || value === undefined ? [] : [value]
+					} else {
+						this.targetIds = Array.isArray(value)
+							? value
+							: value === "" || value === null || value === undefined
+								? []
+								: [value]
+					}
+				},
+			},
+			rolloutFreeTextParsed() {
+				return parsePositiveIdList(this.rolloutFreeText)
+			},
+			rolloutSelectedParsed() {
+				return normalizePositiveIds(this.targetIds)
+			},
+			rolloutEffectiveTargetIds() {
+				const ids = [...this.rolloutSelectedParsed.ids]
+				for (const id of this.rolloutFreeTextParsed.ids) {
+					if (!ids.includes(id)) ids.push(id)
+				}
+				return ids
+			},
+		},
+
+		watch: {
+			// Clear IDs for programmatic type changes too. The select's
+			// change handler owns lazy loading and truncation state.
+			targetType(newType, oldType) {
+				if (newType === oldType) return
+				this.targetIds = []
+				this.rolloutFreeText = ""
+				this.targetsError = null
+			},
+			// Keep the add-form value valid when the providers response
+			// arrives or changes (including an explicitly empty list).
+			managerList: {
+				immediate: true,
+				handler(list) {
+					if (!list.includes(this.form.manager)) {
+						this.form.manager = list[0] || ""
+					}
+				},
 			},
 		},
 
 		methods: {
-			async load() {
+			// options.soft is used after a successful mutation: a reload
+			// failure then produces a warning, never a "save/rollout failed"
+			// error. The generation guard makes the newest load win.
+			async load(options = {}) {
+				const soft = options?.soft === true
+				const gen = ++this.loadGen
 				this.loading = true
 				this.errored = false
+				this.listWarning = null
 				try {
-					const res = await this.$api.generic.get("/pkgmgr/repositories/", { limit: 500 })
-					this.repos = res?.results ?? res ?? []
+					let offset = 0
+					let rows = []
+					let truncated = false
+					for (;;) {
+						const res = await this.$api.generic.get("/pkgmgr/repositories/", {
+							limit: 500,
+							offset,
+						})
+						if (gen !== this.loadGen) return
+						const results = res?.results ?? res ?? []
+						rows = rows.concat(results)
+						if (!res?.next || !results.length) break
+						if (rows.length >= MAX_REPOS) {
+							truncated = true
+							break
+						}
+						offset += results.length
+					}
+					if (gen !== this.loadGen) return
+					this.repos = truncated ? rows.slice(0, MAX_REPOS) : rows
+					this.reposTruncated = truncated
 				} catch (e) {
-					this.errormsg = e.message
-					this.errored = true
+					if (gen !== this.loadGen) return
+					if (soft || this.repos.length) {
+						this.listWarning = this.$t("pkgmgr.error_refresh_list", {
+							error: formatApiError(e),
+						})
+					} else {
+						this.errormsg = formatApiError(e)
+						this.errored = true
+					}
 				} finally {
-					this.loading = false
+					if (gen === this.loadGen) this.loading = false
 				}
 			},
 
@@ -80,57 +195,110 @@ export async function createComponent(api) {
 				if (this.saving) return
 				this.errored = false
 				this.errormsg = null
+				this.actionError = null
+				this.listWarning = null
+				this.saved = false
+				if (!this.managerList.includes(this.form.manager)) {
+					if (this.managerList.length) {
+						// Props can arrive after the form was created; never
+						// submit a manager that is not in the offered list.
+						this.form.manager = this.managerList[0]
+					} else {
+						this.actionError = this.$t("pkgmgr.repo_no_managers")
+						return
+					}
+				}
 				this.saving = true
 				try {
 					await this.$api.generic.post("/pkgmgr/repositories/", this.form)
-					this.saved = true
-					this.form = {
-						name: "", manager: "apt", url: "", key_url: "",
-						suite: "", components: "", extra_args: "",
-						enabled: true, notes: "",
-					}
-					await this.load()
 				} catch (e) {
-					this.errormsg = formatApiError(e)
-					this.errored = true
-				} finally {
+					this.actionError = formatApiError(e)
 					this.saving = false
+					return
 				}
+				this.saving = false
+				this.saved = true
+				this.form = {
+					name: "",
+					manager: this.managerList[0] || "",
+					url: "",
+					key_url: "",
+					suite: "",
+					components: "",
+					extra_args: "",
+					enabled: true,
+					notes: "",
+				}
+				// separate reload: its failure must not turn a successful
+				// save into an error
+				await this.load({ soft: true })
 			},
 
 			async removeRepo(repo) {
 				// in-flight guard: a second click while the DELETE is
 				// running used to 404 (repo already gone server-side)
 				if (this.deletingId !== null) return
-				this.errored = false
+				this.actionError = null
+				this.listWarning = null
 				if (!window.confirm(this.$t("pkgmgr.repo_delete_confirm", { name: repo.name }))) return
 				this.deletingId = repo.id
 				try {
 					await this.$api.generic.delete(`/pkgmgr/repositories/${repo.id}/`)
-					await this.load()
 				} catch (e) {
-					this.errormsg = formatApiError(e)
-					this.errored = true
-				} finally {
+					this.actionError = formatApiError(e)
 					this.deletingId = null
+					return
 				}
+				this.deletingId = null
+				await this.load({ soft: true })
 			},
 
 			// ---- rollout (register on clients) -----------------------
-			// follow the API's pagination (res.next) so machines beyond
-			// the first 500 stay targetable; the cap keeps huge fleets
-			// from hammering the browser
-			async fetchAllTargets(route) {
-				let offset = 0
-				let rows = []
-				for (;;) {
-					const res = await this.$api.generic.get(route, { limit: 500, offset })
-					const results = res?.results ?? res ?? []
-					rows = rows.concat(results)
-					if (!res?.next || !results.length || rows.length >= 2000) break
-					offset += results.length
+			// Load only the currently selected target type, and only when
+			// the rollout modal needs it. The pagination cap is always
+			// accompanied by a visible warning and free-text ID entry.
+			async loadRolloutTargets() {
+				if (this.rolloutAll) return
+				const type = this.targetType
+				const key = type === "machine" ? "assets" : "groups"
+				// Invalidate an older type's loop even when this list is cached.
+				const gen = ++this.targetsGen
+				if (this[key] !== null) {
+					this.targetsTruncated = key === "assets" ? this.assetsTruncated : this.groupsTruncated
+					this.targetsLoading = false
+					this.targetsError = null
+					return
 				}
-				return rows.slice(0, 2000)
+				const route = type === "machine" ? "/asset/bases/" : "/asset/groups/"
+				this.targetsLoading = true
+				this.targetsError = null
+				try {
+					let offset = 0
+					let rows = []
+					let truncated = false
+					for (;;) {
+						const res = await this.$api.generic.get(route, { limit: 500, offset })
+						if (gen !== this.targetsGen || type !== this.targetType) return
+						const results = res?.results ?? res ?? []
+						rows = rows.concat(results)
+						if (!res?.next || !results.length) break
+						if (rows.length >= MAX_TARGETS) {
+							truncated = true
+							break
+						}
+						offset += results.length
+					}
+					if (gen !== this.targetsGen || type !== this.targetType) return
+					this[key] = truncated ? rows.slice(0, MAX_TARGETS) : rows
+					if (key === "assets") this.assetsTruncated = truncated
+					else this.groupsTruncated = truncated
+					this.targetsTruncated = truncated
+				} catch (e) {
+					if (gen !== this.targetsGen || type !== this.targetType) return
+					this.targetsError = formatApiError(e)
+				} finally {
+					if (gen === this.targetsGen) this.targetsLoading = false
+				}
 			},
 
 			async openRollout(repo) {
@@ -139,26 +307,21 @@ export async function createComponent(api) {
 				this.rolloutOverride = false
 				this.targetType = "machine"
 				this.targetIds = []
+				this.rolloutFreeText = ""
 				this.rolloutMsg = null
 				this.rolloutOk = false
-				if (!this.assets.length) {
-					try {
-						this.assets = await this.fetchAllTargets("/asset/bases/")
-					} catch (e) {
-						this.rolloutMsg = this.$t("pkgmgr.error_load_targets", {
-							error: formatApiError(e),
-						})
-					}
-				}
-				if (!this.groups.length) {
-					try {
-						this.groups = await this.fetchAllTargets("/asset/groups/")
-					} catch (e) {
-						this.rolloutMsg = this.$t("pkgmgr.error_load_targets", {
-							error: formatApiError(e),
-						})
-					}
-				}
+				this.targetsError = null
+				await this.loadRolloutTargets()
+			},
+
+			// Never carry selected IDs across target types: machine IDs and
+			// tag IDs belong to different namespaces.
+			onRolloutTargetTypeChange() {
+				this.targetIds = []
+				this.rolloutFreeText = ""
+				this.targetsError = null
+				this.targetsTruncated = false
+				this.loadRolloutTargets()
 			},
 
 			// the global "re-register on all clients" button
@@ -167,35 +330,60 @@ export async function createComponent(api) {
 				this.rolloutAll = true
 				this.rolloutOverride = false
 				this.rolloutMsg = null
+				this.targetIds = []
+				this.rolloutFreeText = ""
 			},
 
 			async doRollout() {
-				this.rolloutBusy = true
+				// explicit in-flight guard against duplicate rollouts
+				if (this.rolloutBusy) return
 				this.rolloutMsg = null
+				this.rolloutOk = false
+				let targetIds = []
+				if (!this.rolloutAll) {
+					if (
+						this.rolloutFreeTextParsed.invalid.length ||
+						this.rolloutSelectedParsed.invalid.length
+					) {
+						this.rolloutMsg = this.$t("pkgmgr.target_ids_invalid")
+						return
+					}
+					targetIds = this.rolloutEffectiveTargetIds
+					if (!targetIds.length) {
+						this.rolloutMsg = this.$t("pkgmgr.error_no_targets")
+						return
+					}
+					if (this.targetType === "tag" && targetIds.length !== 1) {
+						this.rolloutMsg = this.$t("pkgmgr.target_tag_exactly_one")
+						return
+					}
+				}
+				this.rolloutBusy = true
+				let res = null
 				try {
-					const payload = {
+					res = await this.$api.generic.post("/pkgmgr/repositories/rollout/", {
 						repo_ids: this.rolloutRepo ? [this.rolloutRepo.id] : [],
 						target_type: this.rolloutAll ? "all" : this.targetType,
-						target_ids: this.rolloutAll ? [] : this.targetIds,
+						target_ids: this.rolloutAll ? [] : targetIds,
 						override: this.rolloutOverride,
-					}
-					const res = await this.$api.generic.post(
-						"/pkgmgr/repositories/rollout/", payload
-					)
-					this.rolloutOk = true
-					this.rolloutMsg = this.$t("pkgmgr.repo_rollout_done", {
-						packages: (res?.packages || []).length,
-						targets: res?.targets ?? 0,
-					}) + (res?.skipped?.length ? " (" + res.skipped.join(", ") + ")" : "")
-					this.rolloutRepo = null
-					this.rolloutAll = false
-					await this.load()
+					})
 				} catch (e) {
 					this.rolloutOk = false
 					this.rolloutMsg = formatApiError(e)
-				} finally {
 					this.rolloutBusy = false
+					return
 				}
+				this.rolloutBusy = false
+				this.rolloutOk = true
+				this.rolloutMsg =
+					this.$t("pkgmgr.repo_rollout_done", {
+						packages: (res?.packages || []).length,
+						targets: res?.targets ?? 0,
+					}) + (res?.skipped?.length ? " (" + res.skipped.join(", ") + ")" : "")
+				this.rolloutRepo = null
+				this.rolloutAll = false
+				// A reload failure is a warning, not a failed rollout.
+				await this.load({ soft: true })
 			},
 
 			formatDate(value) {
@@ -210,7 +398,16 @@ export async function createComponent(api) {
 
 		template: `
 			<div>
-				<Alert v-if="errored" variant="danger" :message="errormsg" />
+				<Alert v-if="errored && !repos.length" variant="danger" :message="errormsg" />
+				<div v-if="actionError" class="alert alert-danger alert-dismissible fade show" role="alert">
+					{{ actionError }}
+					<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="actionError = null"></button>
+				</div>
+				<div v-if="listWarning" class="alert alert-warning alert-dismissible fade show" role="alert">
+					{{ listWarning }}
+					<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="listWarning = null"></button>
+				</div>
+				<Alert v-if="saved" variant="success" :message="$t('pkgmgr.settings_saved')" />
 				<Alert v-if="rolloutMsg" :variant="rolloutOk ? 'success' : 'danger'" :message="rolloutMsg" />
 
 				<div class="d-flex justify-content-between align-items-center mb-3">
@@ -222,7 +419,7 @@ export async function createComponent(api) {
 				<div class="card mb-3">
 					<div class="card-header">{{ $t('pkgmgr.repo_list') }}</div>
 					<div class="card-body">
-						<Loader v-if="loading" />
+						<Loader v-if="loading && !repos.length" />
 						<table v-else-if="repos.length" class="table table-striped">
 							<thead>
 								<tr>
@@ -255,6 +452,10 @@ export async function createComponent(api) {
 							</tbody>
 						</table>
 						<p v-else class="text-muted mb-0">{{ $t('pkgmgr.repo_empty') }}</p>
+						<div v-if="reposTruncated" class="alert alert-warning alert-dismissible fade show mt-2 mb-0" role="alert">
+							{{ $t('pkgmgr.list_truncated', { count: repos.length }) }}
+							<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="reposTruncated = false"></button>
+						</div>
 					</div>
 				</div>
 
@@ -266,7 +467,7 @@ export async function createComponent(api) {
 								<input v-model="form.name" class="form-control" :placeholder="$t('pkgmgr.repo_name')" />
 							</div>
 							<div class="col-md-2">
-								<select v-model="form.manager" class="form-select">
+								<select v-model="form.manager" class="form-select" :disabled="!managerList.length">
 									<option v-for="m in managerList" :key="m" :value="m">{{ $t('pkgmgr.manager_' + m) }}</option>
 								</select>
 							</div>
@@ -290,7 +491,10 @@ export async function createComponent(api) {
 								<input v-model="form.extra_args" class="form-control" :placeholder="$t('pkgmgr.repo_extra_args')" />
 							</div>
 						</div>
-						<button class="btn btn-primary" :disabled="saving" @click="saveRepo">{{ $t('generic.save') }}</button>
+						<p v-if="!managerList.length" class="text-muted small">
+							{{ $t('pkgmgr.repo_no_managers') }}
+						</p>
+						<button class="btn btn-primary" :disabled="saving || !managerList.length" @click="saveRepo">{{ $t('generic.save') }}</button>
 					</div>
 				</div>
 
@@ -312,17 +516,40 @@ export async function createComponent(api) {
 							<div class="modal-body">
 								<template v-if="!rolloutAll">
 									<label class="form-label">{{ $t('pkgmgr.target_type') }}</label>
-									<select v-model="targetType" class="form-select mb-2">
+									<select v-model="targetType" class="form-select mb-2" @change="onRolloutTargetTypeChange">
 										<option value="machine">{{ $t('pkgmgr.target_machine') }}</option>
 										<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
 										<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
 									</select>
-									<select v-if="targetType === 'machine'" v-model="targetIds" multiple class="form-select mb-2">
-										<option v-for="a in assets" :key="a.id" :value="a.id">{{ a.name }}</option>
+									<Loader v-if="targetsLoading" />
+									<div v-if="targetsError" class="alert alert-danger py-2">{{ targetsError }}</div>
+									<select
+										v-model="rolloutTargetSelection"
+										:multiple="targetType !== 'tag'"
+										class="form-select mb-2"
+										size="8"
+									>
+										<option v-for="t in rolloutTargetOptions" :key="t.id" :value="t.id">{{ t.name }}</option>
 									</select>
-									<select v-else v-model="targetIds" multiple class="form-select mb-2">
-										<option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option>
-									</select>
+									<div v-if="targetType === 'tag'" class="form-text">
+										{{ $t('pkgmgr.target_tag_exactly_one') }}
+									</div>
+									<div v-if="targetsTruncated" class="alert alert-warning py-2">
+										{{ $t('pkgmgr.targets_truncated', { count: rolloutTargetOptions.length }) }}
+									</div>
+									<div class="mb-2">
+										<label class="form-label">{{ $t('pkgmgr.target_ids_free') }}</label>
+										<input
+											v-model="rolloutFreeText"
+											type="text"
+											class="form-control"
+											:class="{ 'is-invalid': rolloutFreeTextParsed.invalid.length }"
+											placeholder="1, 2, 3"
+										/>
+										<div v-if="rolloutFreeTextParsed.invalid.length" class="invalid-feedback">
+											{{ $t('pkgmgr.target_ids_invalid') }}
+										</div>
+									</div>
 								</template>
 								<p v-else class="text-muted">{{ $t('pkgmgr.repo_reregister_all_hint') }}</p>
 								<div class="form-check mt-3">
@@ -337,7 +564,7 @@ export async function createComponent(api) {
 								<button class="btn btn-secondary" @click="rolloutRepo = null; rolloutAll = false">
 									{{ $t('generic.cancel') }}
 								</button>
-								<button class="btn btn-primary" :disabled="rolloutBusy || (!rolloutAll && !targetIds.length)" @click="doRollout">
+								<button class="btn btn-primary" :disabled="rolloutBusy || (!rolloutAll && !rolloutEffectiveTargetIds.length)" @click="doRollout">
 									{{ $t('pkgmgr.repo_rollout') }}
 								</button>
 							</div>

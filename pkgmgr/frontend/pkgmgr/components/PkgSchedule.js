@@ -1,7 +1,9 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
-	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
+	const { formatApiError, formatHour, parsePositiveIdList } = await api.importModule(
+		"/extensions/pkgmgr/lib/format.js"
+	)
 
 	const weekdays = [0, 1, 2, 3, 4, 5, 6]
 
@@ -13,12 +15,19 @@ export async function createComponent(api) {
 		data() {
 			return {
 				loading: false,
+				loadGen: 0,
+				automationGen: 0,
 				saving: false,
 				running: false,
 				errored: false,
 				errormsg: null,
 				saved: false,
-				runResult: null,
+				// dismissible warning: a reload after a successful
+				// save/run failed (the save/run itself succeeded)
+				refreshWarning: null,
+				// human-readable result of "Run now" (never raw JSON)
+				runMsg: null,
+				runOk: false,
 				// inline validation error for the scope-ids text field
 				scopeError: null,
 				settings: {
@@ -60,11 +69,11 @@ export async function createComponent(api) {
 					})
 				}
 				if (a.recurrence !== "hourly" && a.hour) {
-					when += `, ${String(a.hour).slice(0, 5)}`
+					when += `, ${formatHour(a.hour)}`
 				}
 				const scope =
 					a.scope_type === "machine"
-						? this.$t("pkgmgr.automation_scope_machines")
+						? `${this.$t("pkgmgr.schedule_scope_machine")}: ${(a.scope_ids || []).join(", ") || "-"}`
 						: `${this.$t("pkgmgr.automation_scope_tags")}: ${(a.scope_ids || []).join(", ") || "-"}`
 				return `${when} · ${scope}`
 			},
@@ -98,50 +107,77 @@ export async function createComponent(api) {
 
 		methods: {
 			async load() {
+				const gen = ++this.loadGen
+				// Invalidate any older standalone automation refresh.
+				this.automationGen++
 				this.loading = true
 				this.errored = false
 				try {
-					// the three requests are independent: run them in
-					// parallel, keep the assignments as before
-					const [settings, stats, groupsRes] = await Promise.all([
+					// settings + the lightweight automation endpoint (NOT
+					// the full dashboard aggregates) + the groups hint list
+					const [settings, automation, groupsRes] = await Promise.all([
 						this.$api.generic.get("/pkgmgr/settings/"),
-						this.$api.generic.get("/pkgmgr/dashboard/"),
+						this.$api.generic.get("/pkgmgr/automation/"),
 						this.$api.generic.get("/asset/groups/", {
 							limit: 500,
 						}),
 					])
-					this.settings = settings
+					if (gen !== this.loadGen) return
+					// merge over the defaults so missing keys never break
+					// the form
+					this.settings = { ...this.settings, ...settings }
 					this.scopeIdsText = (settings.auto_upgrade_scope_ids || []).join(", ")
-					this.automation = stats?.automation || {}
+					this.automation = automation || {}
 					this.groups = groupsRes?.results ?? groupsRes ?? []
 				} catch (e) {
-					this.errormsg = e.message
+					if (gen !== this.loadGen) return
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
-					this.loading = false
+					if (gen === this.loadGen) this.loading = false
+				}
+			},
+
+			// soft reload of just the automation status after a successful
+			// save/run; a failure here is a warning, never "save failed"
+			async refreshAutomation() {
+				const gen = ++this.automationGen
+				try {
+					const automation = await this.$api.generic.get("/pkgmgr/automation/")
+					if (gen !== this.automationGen) return
+					this.automation = automation || {}
+					this.refreshWarning = null
+				} catch (e) {
+					if (gen !== this.automationGen) return
+					this.refreshWarning = this.$t("pkgmgr.error_refresh_list", {
+						error: formatApiError(e),
+					})
 				}
 			},
 
 			async save() {
-				// validate before saving: tag NAMES typed here used to
-				// parse into an empty id list, making the nightly
-				// automation a silent no-op that still showed "enabled"
-				const text = this.scopeIdsText.trim()
-				let scopeIds = []
-				if (text) {
-					scopeIds = text
-						.split(",")
-						.map((s) => parseInt(s.trim(), 10))
-						.filter((n) => !isNaN(n))
-					if (!scopeIds.length) {
-						this.scopeError = this.$t("pkgmgr.schedule_scope_ids_invalid")
-						return
-					}
+				// in-flight guard: a double-click used to save twice
+				if (this.saving) return
+				// validate before saving: every token must be a positive
+				// integer ("1abc", "2.5", "-3" and partial garbage are
+				// rejected - parseInt alone would silently accept them),
+				// and an enabled schedule needs a nonempty scope
+				const { ids: scopeIds, invalid } = parsePositiveIdList(this.scopeIdsText)
+				if (invalid.length) {
+					this.scopeError = this.$t("pkgmgr.schedule_scope_ids_invalid")
+					return
+				}
+				if (this.settings.auto_upgrade_enabled && !scopeIds.length) {
+					// An enabled schedule always needs an explicit, nonempty
+					// scope - including machine scope.
+					this.scopeError = this.$t("pkgmgr.schedule_scope_required")
+					return
 				}
 				this.scopeError = null
 				this.saving = true
 				this.errored = false
 				this.saved = false
+				this.refreshWarning = null
 				try {
 					// send only the schedule fields owned by this tab;
 					// spreading the whole settings object would clobber
@@ -158,33 +194,53 @@ export async function createComponent(api) {
 						auto_upgrade_scope_type: this.settings.auto_upgrade_scope_type,
 						auto_upgrade_scope_ids: scopeIds,
 					}
-					this.settings = await this.$api.generic.patch("/pkgmgr/settings/", payload)
+					const res = await this.$api.generic.patch("/pkgmgr/settings/", payload)
+					// reflect server-normalized values when the PATCH
+					// answers with the updated settings object
+					if (res && typeof res === "object" && !Array.isArray(res)) {
+						this.settings = { ...this.settings, ...res }
+						if (Array.isArray(res.auto_upgrade_scope_ids)) {
+							this.scopeIdsText = res.auto_upgrade_scope_ids.join(", ")
+						}
+					}
 					this.saved = true
-					await this.load()
 				} catch (e) {
 					this.errormsg = formatApiError(e)
 					this.errored = true
-				} finally {
 					this.saving = false
+					return
 				}
+				this.saving = false
+				// reload the automation status separately: a failure here
+				// must not be presented as a failed save
+				await this.refreshAutomation()
 			},
 
 			async runNow() {
+				// in-flight guard: a double-click used to trigger two runs
+				if (this.running) return
 				this.running = true
-				this.runResult = null
+				this.runMsg = null
+				this.runOk = false
 				this.errored = false
+				this.refreshWarning = null
 				try {
-					this.runResult = await this.$api.generic.post(
+					const res = await this.$api.generic.post(
 						"/pkgmgr/automation/run/",
 						{}
 					)
-					await this.load()
+					this.runOk = true
+					this.runMsg =
+						(res && typeof res.detail === "string" && res.detail) ||
+						this.$t("pkgmgr.schedule_run_done")
 				} catch (e) {
-					this.errormsg = formatApiError(e)
-					this.errored = true
-				} finally {
+					this.runOk = false
+					this.runMsg = formatApiError(e)
 					this.running = false
+					return
 				}
+				this.running = false
+				await this.refreshAutomation()
 			},
 		},
 
@@ -196,11 +252,11 @@ export async function createComponent(api) {
 			<div>
 				<Alert v-if="errored" variant="danger" :message="errormsg" />
 				<Alert v-if="saved" variant="success" :message="$t('pkgmgr.settings_saved')" />
-				<Alert
-					v-if="runResult"
-					variant="info"
-					:message="$t('pkgmgr.schedule_run_result') + ': ' + JSON.stringify(runResult)"
-				/>
+				<Alert v-if="runMsg" :variant="runOk ? 'success' : 'danger'" :message="runMsg" />
+				<div v-if="refreshWarning" class="alert alert-warning alert-dismissible fade show" role="alert">
+					{{ refreshWarning }}
+					<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="refreshWarning = null"></button>
+				</div>
 				<Loader v-if="loading" />
 				<template v-else>
 					<Alert
@@ -272,10 +328,11 @@ export async function createComponent(api) {
 									<div class="mb-2">
 										<label class="form-label">{{ $t('pkgmgr.settings_auto_scope') }}</label>
 										<select v-model="settings.auto_upgrade_scope_type" class="form-select">
+											<option value="machine">{{ $t('pkgmgr.schedule_scope_machine') }}</option>
 											<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
 											<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
 										</select>
-										<div v-if="groups.length" class="text-muted small">
+										<div v-if="groups.length && settings.auto_upgrade_scope_type !== 'machine'" class="text-muted small">
 											{{ $t('pkgmgr.settings_available_groups') }}:
 											{{ groups.map(g => g.id + ' (' + g.name + ')').join(', ') }}
 										</div>

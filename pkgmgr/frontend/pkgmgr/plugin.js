@@ -13,9 +13,7 @@ window.OCS_EXTENSIONS["pkgmgr"] = {
 		const locales = ["en", "fr", "de"]
 		const results = await Promise.allSettled(
 			locales.map(async (loc) => {
-				const r = await fetch(
-					api.withBase(`extensions/pkgmgr/locales/${loc}.json`)
-				)
+				const r = await fetch(api.withBase(`extensions/pkgmgr/locales/${loc}.json`))
 				if (!r.ok) {
 					throw new Error(`HTTP ${r.status} for ${loc}.json`)
 				}
@@ -24,7 +22,11 @@ window.OCS_EXTENSIONS["pkgmgr"] = {
 		)
 		for (const res of results) {
 			if (res.status === "fulfilled") {
-				api.mergeI18n(res.value.loc, res.value.data)
+				try {
+					api.mergeI18n(res.value.loc, res.value.data)
+				} catch (e) {
+					console.warn(`[pkgmgr] locale merge failed (${res.value.loc}); continuing`, e)
+				}
 			} else {
 				console.warn(
 					`[pkgmgr] locale could not be loaded (${res.reason}); continuing without it`
@@ -32,45 +34,72 @@ window.OCS_EXTENSIONS["pkgmgr"] = {
 			}
 		}
 
-		const AppLayout = api.getComponent("AppLayout")
+		// Every registration step below is isolated. A broken import or a
+		// failed registration must never prevent later extension features
+		// (asset slot, detail tab) from being installed.
+		let PkgPage = null
+		try {
+			const pageMod = await api.importModule("/extensions/pkgmgr/components/PkgPage.js")
+			PkgPage = await pageMod.createComponent(api)
+		} catch (e) {
+			console.warn("[pkgmgr] page import failed; continuing with other registrations", e)
+		}
 
-		const pageMod = await api.importModule("/extensions/pkgmgr/components/PkgPage.js")
-		const PkgPage = await pageMod.createComponent(api)
+		if (PkgPage) {
+			try {
+				const AppLayout = api.getComponent("AppLayout")
+				api.addRoute({
+					path: "/pkgmgr",
+					name: "PkgPage",
+					component: PkgPage,
+					meta: { layout: AppLayout, requireAuth: true },
+				})
+			} catch (e) {
+				console.warn("[pkgmgr] route registration failed; continuing", e)
+			}
 
-		api.addRoute({
-			path: "/pkgmgr",
-			name: "PkgPage",
-			component: PkgPage,
-			meta: { layout: AppLayout, requireAuth: true },
-		})
+			// top-level menu entry (same shape as baseMenu header items),
+			// permission-gated by the page itself
+			try {
+				api.addMenuItem({
+					type: "header",
+					index: "pkgmgr",
+					headerKey: "pkgmgr.menu_title",
+					link: "/pkgmgr",
+					route: "PkgPage",
+					icon: "download",
+				})
+			} catch (e) {
+				console.warn("[pkgmgr] menu registration failed; continuing", e)
+			}
+		}
 
-		// top-level menu entry (same shape as baseMenu header items),
-		// permission-gated by the page itself
-		api.addMenuItem({
-			type: "header",
-			index: "pkgmgr",
-			headerKey: "pkgmgr.menu_title",
-			link: "/pkgmgr",
-			route: "PkgPage",
-			icon: "download",
-		})
-
-		// machine detail page section. The platform has no extension slot for
+		// Machine detail page section. The platform has no extension slot for
 		// whole tabs on the asset detail page, so the tab is built without
 		// touching core: we inject a synthetic "Package managers" category
 		// into the categories/ response the Detail page fetches (only there)
 		// and core renders a real b-tab for it. PkgAssetSlot teleports its
-		// UI into that tab's pane; see docs/FINDINGS.md.
-		const slotMod = await api.importModule(
-			"/extensions/pkgmgr/components/PkgAssetSlot.js"
-		)
-		api.registerSlot("inventory.asset.detail.afterAccountInfo", {
-			component: async () => slotMod.createComponent(api),
-		})
+		// UI into that tab's pane; see docs/FINDINGS.md. The slot component
+		// performs its own authoritative permission check before loading or
+		// rendering data, so registration itself remains safe at boot time.
+		try {
+			const slotMod = await api.importModule(
+				"/extensions/pkgmgr/components/PkgAssetSlot.js"
+			)
+			api.registerSlot("inventory.asset.detail.afterAccountInfo", {
+				component: async () => slotMod.createComponent(api),
+			})
+		} catch (e) {
+			console.warn("[pkgmgr] asset slot registration failed; continuing", e)
+		}
 
 		// own tab on the asset detail page (mechanism lives in lib/detailTab.js)
-		const tabMod = await api.importModule("/extensions/pkgmgr/lib/detailTab.js")
-		tabMod.installDetailTab(api)
+		try {
+			const tabMod = await api.importModule("/extensions/pkgmgr/lib/detailTab.js")
+			tabMod.installDetailTab(api)
+		} catch (e) {
+			console.warn("[pkgmgr] detail tab registration failed; continuing", e)
+		}
 
 		// NOTE: a bulk action on machine lists is not possible: the core
 		// plugin API has no registerBulkAction and the machine-list slot is
