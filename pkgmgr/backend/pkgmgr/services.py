@@ -1117,10 +1117,10 @@ REPO_SCRIPTS = {
     "LIN": "linux/repo-add.sh",
 }
 PACMAN_FULL_SYNC_NOTICE = (
-    "Arch Linux: this rollout does not synchronize package databases. Run a "
-    "full explicit pacman -Syu on each target before resolving or installing "
-    "packages from the new repository. Plain pacman -S does not sync the new "
-    "repo; never attempt a partial upgrade."
+    "Arch Linux: this rollout does not synchronize package databases. Until "
+    "a full explicit pacman -Syu runs on each target, packages from the new "
+    "repository remain invisible to pacman -Si/-S. Run that full upgrade "
+    "before resolving or installing them; never attempt a partial upgrade."
 )
 
 
