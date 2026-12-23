@@ -468,9 +468,34 @@ class PkgmgrDashboardView(APIView):
 
     def get(self, request):
         machines = PkgMachineState.objects.all()
-        missing = [m for m in machines if m.pm_available and m.pending_upgrade_count > 0]
-        up_to_date = [m for m in machines if m.pm_available and m.pending_upgrade_count == 0]
-        unavailable = [m for m in machines if not m.pm_available]
+
+        # machines by pending-update bucket; "unavailable" (no package
+        # manager) is NOT a bucket here - those machines are counted in
+        # the by-manager chart instead (manager key "none")
+        def bucket(pending):
+            if pending == 0:
+                return "no_updates"
+            if pending < 5:
+                return "lt_5"
+            if pending < 10:
+                return "lt_10"
+            if pending < 20:
+                return "lt_20"
+            if pending < 50:
+                return "lt_50"
+            return "gte_50"
+
+        machines_stats = {
+            "no_updates": 0,
+            "lt_5": 0,
+            "lt_10": 0,
+            "lt_20": 0,
+            "lt_50": 0,
+            "gte_50": 0,
+        }
+        for m in machines:
+            if m.pm_available:
+                machines_stats[bucket(m.pending_upgrade_count)] += 1
 
         # provider tabs: every enabled provider is listed (tabs stay
         # visible even without data); managers_with_data marks the ones
@@ -535,25 +560,26 @@ class PkgmgrDashboardView(APIView):
 
         return Response(
             {
-                "machines": {
-                    "missing_updates": len(missing),
-                    "up_to_date": len(up_to_date),
-                    "unavailable": len(unavailable),
-                },
+                "machines": machines_stats,
                 "top_packages": list(top),
                 "by_manager": by_manager,
                 "managers": managers,
                 "managers_with_data": managers_with_data,
                 "automation": automation,
-                "missing_detail": [
+                # every machine with its pending count; the frontend filters
+                # this per clicked pie slice (bucket drill-down)
+                "machines_detail": [
                     {
                         "asset": m.asset_id,
                         "asset_name": m.asset.name,
+                        "manager": m.manager,
+                        "pm_available": m.pm_available,
                         "pending_upgrade_count": m.pending_upgrade_count,
                         "last_scan": m.last_scan,
                     }
                     for m in sorted(
-                        missing, key=lambda m: -m.pending_upgrade_count
+                        machines,
+                        key=lambda m: -(m.pending_upgrade_count or 0),
                     )
                 ],
             }

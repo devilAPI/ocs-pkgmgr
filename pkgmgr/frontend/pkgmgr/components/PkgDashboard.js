@@ -7,6 +7,17 @@ export async function createComponent(api) {
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
 	const PkgJobModal = await JobModalMod.createComponent(api)
 
+	// machines-by-update-status buckets; index = pie slice index. The
+	// backend counts the same buckets (no_updates, lt_5, ... gte_50).
+	const BUCKETS = [
+		{ key: "no_updates", min: 0, max: 0 },
+		{ key: "lt_5", min: 1, max: 4 },
+		{ key: "lt_10", min: 5, max: 9 },
+		{ key: "lt_20", min: 10, max: 19 },
+		{ key: "lt_50", min: 20, max: 49 },
+		{ key: "gte_50", min: 50, max: Infinity },
+	]
+
 	return {
 		name: "PkgDashboard",
 
@@ -33,11 +44,6 @@ export async function createComponent(api) {
 					chart: { type: "pie" },
 					labels: [],
 					legend: { position: "bottom" },
-				},
-				topBarOptions: {
-					chart: { type: "bar" },
-					xaxis: { categories: [] },
-					plotOptions: { bar: { horizontal: true } },
 				},
 			}
 		},
@@ -101,25 +107,51 @@ export async function createComponent(api) {
 			},
 			machinesSeries() {
 				const s = this.stats?.machines || {}
-				return [s.missing_updates || 0, s.up_to_date || 0, s.unavailable || 0]
+				return BUCKETS.map((b) => s[b.key] || 0)
 			},
 			machinesLabels() {
-				return [
-					this.$t("pkgmgr.stat_missing_updates"),
-					this.$t("pkgmgr.stat_up_to_date"),
-					this.$t("pkgmgr.stat_unavailable"),
-				]
+				return BUCKETS.map((b) => this.$t(`pkgmgr.stat_${b.key}`))
 			},
 			topCategories() {
-				return (this.stats?.top_packages || []).map((p) => p.name || p.package_id)
+				// apexcharts draws the first horizontal-bar category at the
+				// bottom; reverse so the biggest count is on top
+				return (this.stats?.top_packages || [])
+					.map((p) => p.name || p.package_identifier)
+					.reverse()
 			},
 			topSeries() {
 				return [
 					{
 						name: this.$t("pkgmgr.pending_upgrades"),
-						data: (this.stats?.top_packages || []).map((p) => p.count),
+						data: (this.stats?.top_packages || [])
+							.map((p) => p.count)
+							.reverse(),
 					},
 				]
+			},
+			topBarOptions() {
+				return {
+					chart: {
+						type: "bar",
+						height: 380,
+					},
+					plotOptions: {
+						bar: { horizontal: true, borderRadius: 2 },
+					},
+					dataLabels: {
+						enabled: true,
+						style: { fontSize: "12px" },
+					},
+					xaxis: {
+						categories: this.topCategories,
+						labels: {
+							trim: false,
+							hideOverlappingLabels: false,
+						},
+					},
+					grid: { padding: { left: 8, right: 24 } },
+					tooltip: { enabled: true },
+				}
 			},
 		},
 
@@ -138,10 +170,20 @@ export async function createComponent(api) {
 				}
 			},
 
-			// hard requirement: clicking the missing-updates slice drills down
+			// clicking a bucket slice drills down to the machines in that
+			// bucket (machines_detail carries every machine + its pending
+			// count; the range filter comes from BUCKETS)
 			onPieSliceSelected(event, chartContext, config) {
-				if (config.dataPointIndex === 0) {
-					this.drilldown = (this.stats?.missing_detail || []).map((m) => ({
+				const bucket = BUCKETS[config.dataPointIndex]
+				if (!bucket) return
+				this.drilldown = (this.stats?.machines_detail || [])
+					.filter(
+						(m) =>
+							m.pm_available &&
+							m.pending_upgrade_count >= bucket.min &&
+							m.pending_upgrade_count <= bucket.max
+					)
+					.map((m) => ({
 						...m,
 						asset_name: m.asset_name || `#${m.asset}`,
 						last_scan: m.last_scan
@@ -149,8 +191,7 @@ export async function createComponent(api) {
 							: "",
 						actions: "",
 					}))
-					this.showDetail = true
-				}
+				this.showDetail = true
 			},
 
 			upgradeAll(assetId) {
@@ -211,9 +252,6 @@ export async function createComponent(api) {
 										:options="topBarOptions"
 										:series="topSeries"
 									/>
-									<div v-if="topCategories.length" class="text-muted small">
-										{{ topCategories.join(' · ') }}
-									</div>
 								</div>
 							</div>
 						</div>
