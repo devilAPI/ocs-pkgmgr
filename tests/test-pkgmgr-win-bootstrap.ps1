@@ -13,8 +13,9 @@ $errors = $null
 [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors) > $null
 Assert-That ($errors.Count -eq 0) 'bootstrap.ps1 parses'
 $source = Get-Content -LiteralPath $script -Raw
-Assert-That ($source -match '/inheritance:r') 'bootstrap removes inherited ACLs'
-Assert-That ($source -match '/T') 'bootstrap repairs existing files recursively'
+Assert-That ($source -match 'SetAccessRuleProtection\(\$true, \$false\)') 'bootstrap replaces inherited ACLs explicitly'
+Assert-That ($source -match 'Get-PkgMgrTree' -and $source -match 'SetAccessControl') 'bootstrap repairs every file and directory recursively'
+Assert-That ($source -notmatch 'icacls\.exe') 'fragile icacls recursive invocation is not used'
 Assert-That ($source -match 'S-1-5-18' -and $source -match 'S-1-5-32-544') 'bootstrap grants SYSTEM and Administrators'
 Assert-That ($source -match 'WindowsIdentity.*GetCurrent') 'bootstrap grants the current agent identity'
 

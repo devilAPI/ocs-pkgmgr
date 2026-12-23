@@ -181,6 +181,28 @@ function Stop-ProcessTree {
     }
 }
 
+function ConvertTo-TextFromBoundedBuffer {
+    param([byte[]]$Buffer, [int]$Count)
+    if ($Count -le 0) { return '' }
+    # Windows PowerShell and wsl.exe may redirect UTF-16LE (with or without
+    # a BOM), while pwsh commonly uses UTF-8. Detect before splitting lines.
+    if ($Count -ge 2 -and $Buffer[0] -eq 255 -and $Buffer[1] -eq 254) {
+        return [System.Text.Encoding]::Unicode.GetString($Buffer, 2, $Count - 2)
+    }
+    if ($Count -ge 2 -and $Buffer[0] -eq 254 -and $Buffer[1] -eq 255) {
+        return [System.Text.Encoding]::BigEndianUnicode.GetString($Buffer, 2, $Count - 2)
+    }
+    if ($Count -ge 3 -and $Buffer[0] -eq 239 -and $Buffer[1] -eq 187 -and $Buffer[2] -eq 191) {
+        return [System.Text.Encoding]::UTF8.GetString($Buffer, 3, $Count - 3)
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($Buffer, 0, $Count)
+    if (($Count % 2) -eq 0 -and $text.IndexOf([char]0) -ge 0) {
+        $wide = [System.Text.Encoding]::Unicode.GetString($Buffer, 0, $Count)
+        if ($wide.IndexOf([char]0) -lt 0) { return $wide }
+    }
+    return $text
+}
+
 function Read-BoundedLines {
     param([string]$Path, [int]$MaxLines = 10000, [int]$MaxBytes = 1048576)
     if (-not (Test-Path $Path)) { return @() }
@@ -203,7 +225,7 @@ function Read-BoundedLines {
         $stream.Dispose()
         $stream = $null
         if ($read -eq 0) { return @() }
-        $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+        $text = ConvertTo-TextFromBoundedBuffer -Buffer $buffer -Count $read
         $allLines = @($text -split '\r?\n')
         if ($allLines.Count -gt 0 -and $allLines[$allLines.Count - 1] -eq '') {
             $allLines = @($allLines | Select-Object -First ($allLines.Count - 1))

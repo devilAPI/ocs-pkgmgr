@@ -42,14 +42,57 @@ if ($env:OS -ne 'Windows_NT') {
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-# /T repairs existing scripts/logs/state files as well as future children.
-# icacls is called directly (not through Start-Process), so quoted identities
-# containing spaces remain one argument on Windows PowerShell 5.1.
-& icacls.exe $StageDir /inheritance:r /grant:r `
-    "${identity}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' `
-    /T | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "icacls failed for $StageDir with exit code $LASTEXITCODE"
+
+function Get-PkgMgrTree {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.LinkType -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "reparse point refused: $Path"
+    }
+    Write-Output $item
+    if ($item.PSIsContainer) {
+        foreach ($child in [System.IO.Directory]::GetFileSystemEntries($Path)) {
+            Get-PkgMgrTree -Path $child
+        }
+    }
 }
-Write-Output "pkgmgr stage/log/state ACL secured for $identity"
+
+function Set-PkgMgrAcl {
+    param([System.IO.FileSystemInfo]$Item, [string]$AgentIdentity)
+    if ($Item.PSIsContainer) {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+            [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    } else {
+        $acl = New-Object System.Security.AccessControl.FileSecurity
+        $inheritance = [System.Security.AccessControl.InheritanceFlags]::None
+    }
+    # Explicitly replace inherited rules on every object. This avoids the
+    # Windows icacls /T + /inheritance:r behavior that can leave child files
+    # with an empty DACL. New children of directories inherit these rules.
+    $acl.SetAccessRuleProtection($true, $false)
+    $identities = @(
+        (New-Object System.Security.Principal.NTAccount($AgentIdentity)),
+        (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')),
+        (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'))
+    )
+    foreach ($principal in $identities) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $principal,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            $inheritance,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.SetAccessRule($rule)
+    }
+    $Item.SetAccessControl($acl)
+}
+
+# Enumerate and validate the complete tree before changing any ACL.
+$items = @(Get-PkgMgrTree -Path $StageDir)
+foreach ($item in $items) {
+    Set-PkgMgrAcl -Item $item -AgentIdentity $identity
+}
+Write-Output "pkgmgr stage/log/state ACL secured for $identity ($($items.Count) objects)"
 exit 0
