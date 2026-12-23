@@ -89,7 +89,7 @@ export async function createComponent(api) {
 						package_retention_days: this.settings.package_retention_days,
 						disabled_managers: this.settings.disabled_managers || [],
 					}
-					await this.$api.generic.put("/pkgmgr/settings/", payload)
+					await this.$api.generic.patch("/pkgmgr/settings/", payload)
 					this.saved = true
 				} catch (e) {
 					this.errormsg = e.response?.data

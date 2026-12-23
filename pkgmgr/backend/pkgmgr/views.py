@@ -306,9 +306,11 @@ class PkgSettingsView(APIView):
     def get(self, request):
         return Response(PkgSettingsSerializer(PkgSettings.load()).data)
 
-    def put(self, request):
+    def _update(self, request, partial=False):
         settings = PkgSettings.load()
-        serializer = PkgSettingsSerializer(settings, data=request.data)
+        serializer = PkgSettingsSerializer(
+            settings, data=request.data, partial=partial
+        )
         serializer.is_valid(raise_exception=True)
         serializer.save()
         # keep the automation Scheduler row in sync with the toggle
@@ -316,6 +318,14 @@ class PkgSettingsView(APIView):
 
         sync_scheduler_row(settings)
         return Response(serializer.data)
+
+    def put(self, request):
+        return self._update(request, partial=False)
+
+    def patch(self, request):
+        # the frontend's generic API client has get/post/patch/delete
+        # (no put); Settings and Schedule both save via patch
+        return self._update(request, partial=True)
 
 
 class SettingsChangePermissions(DefaultModelPermissions):

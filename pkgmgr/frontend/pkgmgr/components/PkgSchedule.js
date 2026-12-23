@@ -110,14 +110,25 @@ export async function createComponent(api) {
 				this.errored = false
 				this.saved = false
 				try {
+					// send only the schedule fields owned by this tab;
+					// spreading the whole settings object would clobber
+					// changes saved from the Settings tab with stale
+					// values
 					const payload = {
-						...this.settings,
+						auto_upgrade_enabled: this.settings.auto_upgrade_enabled,
+						auto_upgrade_hour: this.settings.auto_upgrade_hour,
+						auto_upgrade_recurrence: this.settings.auto_upgrade_recurrence,
+						auto_upgrade_day_of_week: this.settings.auto_upgrade_day_of_week,
+						auto_upgrade_day_of_month: this.settings.auto_upgrade_day_of_month,
+						auto_upgrade_notify_enabled: this.settings.auto_upgrade_notify_enabled,
+						auto_upgrade_notify_email: this.settings.auto_upgrade_notify_email,
+						auto_upgrade_scope_type: this.settings.auto_upgrade_scope_type,
 						auto_upgrade_scope_ids: this.scopeIdsText
 							.split(",")
 							.map((s) => parseInt(s.trim(), 10))
 							.filter((n) => !isNaN(n)),
 					}
-					this.settings = await this.$api.generic.put("/pkgmgr/settings/", payload)
+					this.settings = await this.$api.generic.patch("/pkgmgr/settings/", payload)
 					this.saved = true
 					await this.load()
 				} catch (e) {
