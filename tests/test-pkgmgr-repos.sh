@@ -61,6 +61,7 @@ run_repo_add() { # run_repo_add <def-json-string>: runs repo-add.sh on it
   printf '%s' "$1" > "$SB/def.json"
   OUT="$(PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_APT_DIR="$APTD" \
     PKG_KEYRINGS_DIR="$KEYS" PKG_PACMAN_DIR="$PACD" PKG_DNF_DIR="$DNFD" \
+    PKG_APT_MAIN_LIST="$SB/apt-main.list" PKG_PACMAN_MAIN="$SB/pacman-main.conf" \
     FAKE_STATE="$SB" bash "$REPO_ADD" "$SB/def.json" 2>"$ERRF")"
   RC=$?
 }
@@ -166,6 +167,25 @@ mk_flatpak() {
   fake flatpak <<'EOF'
 #!/bin/bash
 echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+STATE="$FAKE_STATE/flatpak-remotes.state"
+case "$1" in
+  remotes)
+    [ -f "$STATE" ] && cat "$STATE"
+    exit 0
+    ;;
+  remote-add)
+    name=""
+    for a in "${@:2}"; do
+      case "$a" in --*) ;; *) [ -z "$name" ] && name="$a" ;; esac
+    done
+    touch "$STATE"
+    grep -qx "$name" "$STATE" 2>/dev/null || echo "$name" >> "$STATE"
+    exit 0
+    ;;
+  remote-modify)
+    exit 0
+    ;;
+esac
 exit 0
 EOF
 }
@@ -203,7 +223,7 @@ assert_file_equals "$APTD/pkgmgr-norepo.list" \
 if [ ! -e "$KEYS/pkgmgr-norepo.gpg" ]; then ok 'apt without key_url writes no keyring'; else bad 'apt without key_url wrote a keyring'; fi
 if called 'apt-get update'; then ok 'apt without key_url still runs apt-get update'; else bad 'apt without key_url skipped apt-get update'; fi
 
-echo '== 3. apt idempotent: re-run succeeds and rewrites the same file =='
+echo '== 3. apt re-run: default leaves the file untouched, override rewrites =='
 new_sandbox s3
 mk_curl; mk_gpg; mk_apt_get
 DEF='{"name":"myrepo","manager":"apt","url":"https://example.com/deb","key_url":"https://example.com/key.asc","suite":"trixie","components":"main"}'
@@ -212,12 +232,37 @@ RC1=$RC; cp "$APTD/pkgmgr-myrepo.list" "$SB/first.list"
 run_repo_add "$DEF"
 if [ $RC1 -eq 0 ] && [ $RC -eq 0 ]; then ok 'apt re-run exits 0 both times'; else bad "apt re-run exit first=$RC1 second=$RC"; fi
 assert_no_stdout 'apt re-run: stdout stays empty'
+if grep -q 'already registered' "$ERRF"; then ok 'apt re-run (default) logs already-registered and skips'; else bad 'apt re-run (default) missing already-registered log'; fi
+if [ "$(calls apt-get)" -eq 1 ]; then ok 'apt re-run (default) does not run apt-get update again'; else bad "apt-get called $(calls apt-get) times, expected 1"; fi
 if diff -q "$SB/first.list" "$APTD/pkgmgr-myrepo.list" >/dev/null 2>&1; then
-  ok 'apt re-run overwrites the .list with identical content'
+  ok 'apt re-run (default) leaves the .list untouched'
 else
-  bad 'apt re-run changed the .list content'
+  bad 'apt re-run (default) changed the .list content'
 fi
-if [ "$(calls apt-get)" -eq 2 ]; then ok 'apt runs apt-get update on every run'; else bad "apt-get called $(calls apt-get) times, expected 2"; fi
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","key_url":"https://example.com/key.asc","suite":"trixie","components":"main","override":true}'
+assert_exit 0 'apt re-run with override exits 0'
+if [ "$(calls apt-get)" -eq 2 ]; then ok 'apt re-run with override runs apt-get update again'; else bad "apt-get called $(calls apt-get) times after override, expected 2"; fi
+if grep -q 'override requested' "$ERRF"; then ok 'override run logs the override'; else bad 'override run not logged'; fi
+
+echo '== 3b. apt foreign configuration: never touched, with or without override =='
+new_sandbox s3b
+mk_curl; mk_gpg; mk_apt_get
+mkdir -p "$APTD"
+printf 'deb https://example.com/deb trixie main\n' > "$APTD/zabbix.list"
+printf 'deb https://example.com/deb trixie main\n' > "$SB/apt-main.list"
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","key_url":"https://example.com/key.asc","suite":"trixie","components":"main"}'
+assert_exit 0 'apt foreign config: default run exits 0'
+if [ ! -e "$APTD/pkgmgr-myrepo.list" ]; then ok 'apt foreign config: pkgmgr writes no file of its own'; else bad 'apt foreign config: pkgmgr wrote its own file'; fi
+if ! called 'apt-get update'; then ok 'apt foreign config: default run registers nothing'; else bad 'apt foreign config: default run ran apt-get update'; fi
+if grep -q 'foreign' "$ERRF"; then ok 'apt foreign config is logged as foreign'; else bad 'apt foreign config not logged'; fi
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","key_url":"https://example.com/key.asc","suite":"trixie","components":"main","override":true}'
+assert_exit 0 'apt foreign config: override run exits 0'
+if [ ! -e "$APTD/pkgmgr-myrepo.list" ]; then ok 'apt foreign config: override still writes nothing'; else bad 'apt foreign config: override wrote a file'; fi
+if [ "$(cat "$APTD/zabbix.list" 2>/dev/null)" = 'deb https://example.com/deb trixie main' ]; then
+  ok 'apt foreign config: zabbix.list untouched even with override'
+else
+  bad 'apt foreign config: zabbix.list was modified'
+fi
 
 echo '== 4. apt key fetch failure exits 1 with a FAILURE log =='
 new_sandbox s4
@@ -265,6 +310,23 @@ assert_no_stdout 'pacman lsign failure: stdout stays empty'
 if grep -q 'lsign' "$ERRF"; then ok 'pacman lsign failure is logged'; else bad 'pacman lsign failure not logged'; fi
 if called 'pacman -Sy'; then ok 'pacman -Sy still runs after lsign failure'; else bad 'pacman -Sy skipped after lsign failure'; fi
 
+echo '== 6b. pacman re-run: default skips, override rewrites =='
+new_sandbox s6b
+mk_curl; mk_gpg; mk_pacman
+DEF='{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman","extra_args":""}'
+run_repo_add "$DEF"
+run_repo_add "$DEF"
+assert_exit 0 'pacman re-run (default) exits 0'
+if grep -q 'already registered' "$ERRF"; then ok 'pacman re-run (default) skips with a log line'; else bad 'pacman re-run (default) missing already-registered log'; fi
+if [ "$(calls pacman)" -eq 1 ]; then ok 'pacman -Sy only on the first run'; else bad "pacman called $(calls pacman) times, expected 1"; fi
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://new.example.com/pacman","extra_args":"","override":true}'
+assert_exit 0 'pacman re-run with override exits 0'
+if grep -q 'Server = https://new.example.com/pacman' "$PACD/pkgmgr-myrepo.conf"; then
+  ok 'pacman override rewrites the conf with the new url'
+else
+  bad 'pacman override did not rewrite the conf'
+fi
+
 # ---------------------------------------------------------------------- dnf
 
 echo '== 7. dnf: .repo with gpgkey, then dnf -q makecache =='
@@ -294,6 +356,23 @@ else
   bad 'dnf without key_url wrote a gpgkey line'
 fi
 
+echo '== 8b. dnf re-run: default skips, override rewrites =='
+new_sandbox s8b
+mk_dnf
+DEF='{"name":"myrepo","manager":"dnf","url":"https://example.com/rpms","key_url":"https://example.com/key.asc","extra_args":""}'
+run_repo_add "$DEF"
+run_repo_add "$DEF"
+assert_exit 0 'dnf re-run (default) exits 0'
+if grep -q 'already registered' "$ERRF"; then ok 'dnf re-run (default) skips with a log line'; else bad 'dnf re-run (default) missing already-registered log'; fi
+if [ "$(calls dnf)" -eq 1 ]; then ok 'dnf makecache only on the first run'; else bad "dnf called $(calls dnf) times, expected 1"; fi
+run_repo_add '{"name":"myrepo","manager":"dnf","url":"https://new.example.com/rpms","extra_args":"","override":true}'
+assert_exit 0 'dnf re-run with override exits 0'
+if grep -q 'baseurl=https://new.example.com/rpms' "$DNFD/pkgmgr-myrepo.repo"; then
+  ok 'dnf override rewrites the .repo with the new url'
+else
+  bad 'dnf override did not rewrite the .repo'
+fi
+
 # ------------------------------------------------------------------ flatpak
 
 echo '== 9. flatpak: remote-add --if-not-exists with extra_args =='
@@ -308,7 +387,7 @@ else
   bad 'flatpak remote-add call wrong: '"$(grep '^flatpak ' "$CALLS")"
 fi
 
-echo '== 10. flatpak idempotent re-run succeeds =='
+echo '== 10. flatpak re-run: default skips, override re-points via remote-modify =='
 new_sandbox s10
 mk_flatpak
 DEF='{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo","extra_args":""}'
@@ -317,7 +396,19 @@ RC1=$RC
 run_repo_add "$DEF"
 if [ $RC1 -eq 0 ] && [ $RC -eq 0 ]; then ok 'flatpak re-run exits 0 both times'; else bad "flatpak re-run exit first=$RC1 second=$RC"; fi
 assert_no_stdout 'flatpak re-run: stdout stays empty'
-if [ "$(calls flatpak)" -eq 2 ]; then ok 'flatpak invoked once per run'; else bad "flatpak called $(calls flatpak) times, expected 2"; fi
+if grep -q 'already registered' "$ERRF"; then ok 'flatpak re-run (default) skips with a log line'; else bad 'flatpak re-run (default) missing already-registered log'; fi
+if [ "$(grep -c '^flatpak remote-add' "$CALLS" 2>/dev/null)" -eq 1 ]; then
+  ok 'flatpak remote-add called only once (second run skips)'
+else
+  bad "flatpak remote-add called $(grep -c '^flatpak remote-add' "$CALLS") times, expected 1"
+fi
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://new.example.com/repo.flatpakrepo","extra_args":"","override":true}'
+assert_exit 0 'flatpak override re-run exits 0'
+if grep -q '^flatpak remote-modify --url=https://new.example.com/repo.flatpakrepo myrepo' "$CALLS"; then
+  ok 'flatpak override runs remote-modify with the new url'
+else
+  bad 'flatpak override remote-modify call wrong: '"$(grep '^flatpak remote-modify' "$CALLS")"
+fi
 
 # ------------------------------------------------------------- error paths
 
@@ -366,6 +457,7 @@ new_sandbox s15
 mk_apt_get
 OUT="$(PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_APT_DIR="$APTD" \
   PKG_KEYRINGS_DIR="$KEYS" PKG_PACMAN_DIR="$PACD" PKG_DNF_DIR="$DNFD" \
+  PKG_APT_MAIN_LIST="$SB/apt-main.list" PKG_PACMAN_MAIN="$SB/pacman-main.conf" \
   FAKE_STATE="$SB" bash "$REPO_ADD" "$SB/def.json" 2>"$ERRF")"
 RC=$?
 assert_exit 2 'missing definition file exits 2'
@@ -410,6 +502,16 @@ if grep -q "'winget'" "$REPO_ADD_PS1"; then
   ok "repo-add.ps1 enforces manager 'winget'"
 else
   bad "repo-add.ps1: manager check for 'winget' missing"
+fi
+if grep -qF "PSObject.Properties['override']" "$REPO_ADD_PS1" && grep -q 'Override' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 parses the override flag from the definition'
+else
+  bad 'repo-add.ps1: override flag parsing missing'
+fi
+if grep -qF 'leaving the existing configuration untouched' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 skips existing sources by default'
+else
+  bad 'repo-add.ps1: default skip for existing sources missing'
 fi
 
 # ------------------------------------------------------------------- pwsh
@@ -476,10 +578,18 @@ EOF
   fi
   if ls "$LOGS"/repo-add-*.log >/dev/null 2>&1; then ok 'ps1 writes a repo-add-<timestamp>.log'; else bad 'ps1 did not write a log file'; fi
 
-  printf '%s' '{"name":"myrepo","manager":"winget","url":"https://example.com/source","extra_args":"--trust-level existing"}' > "$WDEF"
   touch "$SB/winget-source-exists"   # now winget source list reports it
+  run_ps1 "$WDEF_DEF"
+  if [ "$PSRC" -eq 0 ]; then ok 'ps1 existing source without override exits 0 (left untouched)'; else bad "ps1 existing source (default) exit $PSRC"; fi
+  if ! grep -qF 'winget source update' "$CALLS"; then
+    ok 'ps1 existing source without override runs no source update'
+  else
+    bad 'ps1 existing source without override unexpectedly updated the source'
+  fi
+
+  printf '%s' '{"name":"myrepo","manager":"winget","url":"https://example.com/source","extra_args":"--trust-level existing","override":true}' > "$WDEF"
   run_ps1 "$(cat "$WDEF")"
-  if [ "$PSRC" -eq 0 ]; then ok 'ps1 existing source exits 0'; else bad "ps1 existing source exit $PSRC"; fi
+  if [ "$PSRC" -eq 0 ]; then ok 'ps1 existing source with override exits 0'; else bad "ps1 existing source exit $PSRC"; fi
   if grep -qF 'winget source update --name myrepo --arg https://example.com/source --trust-level existing' "$CALLS"; then
     ok 'ps1 runs winget source update and appends extra_args to the arg'
   else

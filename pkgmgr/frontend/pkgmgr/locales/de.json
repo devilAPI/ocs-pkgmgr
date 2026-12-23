@@ -55,6 +55,8 @@
     "job_type_upgrade_all": "Alle aktualisieren",
     "job_type_install": "Installieren",
     "job_type_upgrade": "Aktualisieren",
+    "job_type_uninstall": "Deinstallieren",
+    "job_type_reinstall": "Neu installieren",
     "job_status_pending": "Ausstehend",
     "job_status_packaged": "Verpackt",
     "job_status_assigned": "Zugewiesen",
@@ -177,7 +179,9 @@
     "repo_rollout": "Ausrollen",
     "repo_rollout_done": "Rollout erstellt: {packages} Paket(e) für {targets} Ziel(e).",
     "repo_reregister_all": "Repos auf allen Clients neu registrieren",
-    "repo_reregister_all_hint": "Überträgt jedes aktivierte Repositorium auf alle Maschinen seines Betriebssystems. Vorhandene Einträge werden überschrieben (idempotent).",
+    "repo_reregister_all_hint": "Überträgt jedes aktivierte Repositorium auf alle Maschinen seines Betriebssystems. Maschinen, die ein Repositorium bereits haben, behalten ihre bestehende Konfiguration - nichts wird überschrieben, sofern unten Überschreiben nicht aktiviert ist.",
+    "repo_override": "Bestehende Repositoriums-Konfiguration überschreiben",
+    "repo_override_hint": "Aus (Standard): Maschinen, die das Repositorium bereits haben - egal wie es konfiguriert wurde, z. B. ein manuell eingerichtetes Monitoring-Repo - werden nicht angefasst. Ein: pkgmgr registriert seine eigene Konfiguration neu; fremde Konfigurationen werden nie verändert.",
     "repo_delete_confirm": "Repositorium {name} löschen?"
   }
 }

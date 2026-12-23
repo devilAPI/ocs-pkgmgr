@@ -20,6 +20,7 @@ export async function createComponent(api) {
 				// rollout modal state
 				rolloutRepo: null,
 				rolloutAll: false,
+				rolloutOverride: false,
 				targetType: "machine",
 				targetIds: [],
 				assets: [],
@@ -93,6 +94,7 @@ export async function createComponent(api) {
 			async openRollout(repo) {
 				this.rolloutRepo = repo
 				this.rolloutAll = false
+				this.rolloutOverride = false
 				this.targetType = "machine"
 				this.targetIds = []
 				this.rolloutMsg = null
@@ -114,6 +116,7 @@ export async function createComponent(api) {
 			openReregisterAll() {
 				this.rolloutRepo = null
 				this.rolloutAll = true
+				this.rolloutOverride = false
 				this.rolloutMsg = null
 			},
 
@@ -125,6 +128,7 @@ export async function createComponent(api) {
 						repo_ids: this.rolloutRepo ? [this.rolloutRepo.id] : [],
 						target_type: this.rolloutAll ? "all" : this.targetType,
 						target_ids: this.rolloutAll ? [] : this.targetIds,
+						override: this.rolloutOverride,
 					}
 					const res = await this.$api.generic.post(
 						"/pkgmgr/repositories/rollout/", payload
@@ -269,6 +273,13 @@ export async function createComponent(api) {
 									</select>
 								</template>
 								<p v-else class="text-muted">{{ $t('pkgmgr.repo_reregister_all_hint') }}</p>
+								<div class="form-check mt-3">
+									<input id="rolloutOverride" v-model="rolloutOverride" type="checkbox" class="form-check-input" />
+									<label class="form-check-label" for="rolloutOverride">
+										{{ $t('pkgmgr.repo_override') }}
+									</label>
+								</div>
+								<p class="form-text mb-0">{{ $t('pkgmgr.repo_override_hint') }}</p>
 							</div>
 							<div class="modal-footer">
 								<button class="btn btn-secondary" @click="rolloutRepo = null; rolloutAll = false">

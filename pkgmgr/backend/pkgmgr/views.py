@@ -375,9 +375,12 @@ class PkgmgrRepoRolloutView(APIView):
     """Roll out (register) custom repositories on target machines.
 
     Body: {"repo_ids": [...], "target_type": "machine|tag|multi_tag|all",
-    "target_ids": [...]} - "all" ignores target_ids and targets every
-    machine of the repository's OS. This is also the "re-register on all
-    clients" action.
+    "target_ids": [...], "override": false} - "all" ignores target_ids
+    and targets every machine of the repository's OS. This is also the
+    "re-register on all clients" action. override (default false) must
+    be set explicitly to replace a repository configuration that a
+    client already has; without it, clients that already have the repo
+    are left untouched.
     """
 
     permission_classes = [DefaultModelPermissions]
@@ -386,6 +389,7 @@ class PkgmgrRepoRolloutView(APIView):
     def post(self, request):
         repo_ids = request.data.get("repo_ids") or []
         target_type = request.data.get("target_type") or "machine"
+        override = bool(request.data.get("override", False))
         if target_type not in ("machine", "tag", "multi_tag", "all"):
             return Response(
                 {"target_type": ["must be machine, tag, multi_tag or all"]}, 400
@@ -421,7 +425,9 @@ class PkgmgrRepoRolloutView(APIView):
             return Response({"target_ids": ["no machines resolve"]}, 400)
 
         try:
-            packages, skipped = build_repository_rollout(repos, asset_ids)
+            packages, skipped = build_repository_rollout(
+                repos, asset_ids, override=override
+            )
         except ValueError as exc:
             return Response({"detail": str(exc)}, 400)
         except Exception:

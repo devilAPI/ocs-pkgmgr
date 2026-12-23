@@ -55,6 +55,8 @@
     "job_type_upgrade_all": "Tout mettre à jour",
     "job_type_install": "Installer",
     "job_type_upgrade": "Mettre à jour",
+    "job_type_uninstall": "Désinstaller",
+    "job_type_reinstall": "Réinstaller",
     "job_status_pending": "En attente",
     "job_status_packaged": "Paquet créé",
     "job_status_assigned": "Assigné",
@@ -177,7 +179,9 @@
     "repo_rollout": "Déployer",
     "repo_rollout_done": "Déploiement créé : {packages} paquet(s) pour {targets} cible(s).",
     "repo_reregister_all": "Réenregistrer les dépôts sur tous les clients",
-    "repo_reregister_all_hint": "Pousse chaque dépôt activé vers toutes les machines de son OS. Les entrées existantes sont écrasées (idempotent).",
+    "repo_reregister_all_hint": "Pousse chaque dépôt activé vers toutes les machines de son OS. Les machines ayant déjà le dépôt conservent leur configuration existante - rien n'est écrasé sauf si vous activez le remplacement ci-dessous.",
+    "repo_override": "Remplacer la configuration de dépôt existante",
+    "repo_override_hint": "Désactivé (par défaut) : les machines ayant déjà le dépôt - peu importe comment il a été configuré, p. ex. un dépôt de supervision installé à la main - ne sont pas modifiées. Activé : pkgmgr réenregistre sa propre configuration ; les configurations tierces ne sont jamais modifiées.",
     "repo_delete_confirm": "Supprimer le dépôt {name} ?"
   }
 }

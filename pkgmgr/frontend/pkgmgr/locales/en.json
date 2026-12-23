@@ -55,6 +55,8 @@
     "job_type_upgrade_all": "Upgrade all",
     "job_type_install": "Install",
     "job_type_upgrade": "Upgrade",
+    "job_type_uninstall": "Uninstall",
+    "job_type_reinstall": "Reinstall",
     "job_status_pending": "Pending",
     "job_status_packaged": "Packaged",
     "job_status_assigned": "Assigned",
@@ -177,7 +179,9 @@
     "repo_rollout": "Rollout",
     "repo_rollout_done": "Rollout created: {packages} package(s) for {targets} target(s).",
     "repo_reregister_all": "Re-register repos on all clients",
-    "repo_reregister_all_hint": "Pushes every enabled repository to all machines of its OS. Existing entries are overwritten (idempotent).",
+    "repo_reregister_all_hint": "Pushes every enabled repository to all machines of its OS. Clients that already have a repository keep their existing configuration - nothing is overwritten unless you enable override below.",
+    "repo_override": "Override existing repository configuration",
+    "repo_override_hint": "Off (default): machines that already have the repository - however it was configured, e.g. a hand-set-up monitoring repo - are left completely untouched. On: pkgmgr re-registers its own configuration on those machines; foreign configurations are never modified.",
     "repo_delete_confirm": "Delete repository {name}?"
   }
 }

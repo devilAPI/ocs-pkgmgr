@@ -11,8 +11,17 @@
 # Definition JSON (same keys on both OS):
 #   {"name": "myrepo", "manager": "apt", "url": "https://...",
 #    "key_url": "https://...", "suite": "trixie",
-#    "components": "main contrib", "extra_args": ""}
-# key_url / suite / components / extra_args may be empty or missing.
+#    "components": "main contrib", "extra_args": "",
+#    "override": false}
+# key_url / suite / components / extra_args may be empty or missing;
+# override (boolean, default false) re-registers a repository that is
+# already present on the machine. WITHOUT override the script never
+# touches an existing configuration: when the repo is already
+# registered - via pkgmgr's own file OR any foreign configuration
+# containing the same URL (e.g. a hand-set-up monitoring repo) - it
+# logs "already registered" and exits 0 without writing anything.
+# With override, pkgmgr rewrites ITS OWN namespaced file only; a
+# foreign configuration is still never touched (logged instead).
 #
 # Managers:
 #   apt     /etc/apt/sources.list.d/pkgmgr-<name>.list (signed-by keyring
@@ -25,8 +34,9 @@
 #           set), then dnf -q makecache (non-fatal)
 #   flatpak flatpak remote-add --if-not-exists <name> <url> [extra_args]
 #
-# Idempotent: config files are overwritten verbatim, flatpak relies on
-# --if-not-exists.
+# Idempotent: by default an already-registered repository is left
+# untouched; with "override": true pkgmgr's own config file is
+# rewritten (foreign configurations are never modified).
 #
 # Exit codes (hard contract):
 #   0   success (repo registered; cache-refresh failures are logged only)
@@ -48,8 +58,10 @@ TIMEOUT_SECONDS=120
 LOG_DIR="${PKG_LOG_DIR:-/var/log}"
 LOG_FILE="$LOG_DIR/ocs-pkgmgr-repo-add.log"
 APT_SOURCES_DIR="${PKG_APT_DIR:-/etc/apt/sources.list.d}"
+APT_MAIN_LIST="${PKG_APT_MAIN_LIST:-/etc/apt/sources.list}"
 KEYRINGS_DIR="${PKG_KEYRINGS_DIR:-/usr/share/keyrings}"
 PACMAN_CONF_DIR="${PKG_PACMAN_DIR:-/etc/pacman.d}"
+PACMAN_MAIN="${PKG_PACMAN_MAIN:-/etc/pacman.conf}"
 YUM_REPOS_DIR="${PKG_DNF_DIR:-/etc/yum.repos.d}"
 
 # ------------------------------------------------------------------ logging
@@ -116,9 +128,10 @@ if ! command -v python3 >/dev/null 2>&1; then
   fail 2 "python3 not found - cannot parse the repository definition"
 fi
 
-# python3 parses the definition and emits the seven fields separated by
+# python3 parses the definition and emits the fields separated by
 # ASCII \x1f (unit separator: a non-whitespace delimiter, so empty fields
-# survive the shell handshake - a tab would collapse them in `read`)
+# survive the shell handshake - a tab would collapse them in `read`);
+# the 8th field is the override flag ("1" or empty)
 DEF_RAW="$(tmo "$TIMEOUT_SECONDS" python3 -c '
 import json, sys
 
@@ -144,10 +157,12 @@ for key in fields:
         sys.stderr.write("definition field %r has control characters\n" % key)
         sys.exit(1)
     out.append(val)
+out.append("1" if data.get("override") in (True, 1, "1", "true", "True")
+           else "")
 sys.stdout.write("\x1f".join(out))
 ' "$DEF_FILE")" || fail 2 "cannot parse definition file $DEF_FILE"
 
-IFS=$'\x1f' read -r NAME MANAGER URL KEY_URL SUITE COMPONENTS EXTRA_ARGS \
+IFS=$'\x1f' read -r NAME MANAGER URL KEY_URL SUITE COMPONENTS EXTRA_ARGS OVERRIDE \
   <<<"$DEF_RAW"
 
 # the name is used inside file paths: only [A-Za-z0-9._-] is accepted
@@ -166,6 +181,68 @@ esac
 [ -n "$URL" ] || fail 2 "repository url is missing"
 
 log "=== pkgmgr repo-add start (pid $$) name=$NAME manager=$MANAGER ==="
+
+# ------------------------------------------------- already-registered check
+# Prints "own" when pkgmgr's config file for this repository exists,
+# "foreign" when any other configuration references the same URL (a
+# hand-set-up repository pkgmgr must never touch), nothing when the
+# repository is not registered. Reads only; writes nothing.
+already_registered() {
+  case "$MANAGER" in
+    apt)
+      if [ -f "$APT_SOURCES_DIR/pkgmgr-$NAME.list" ]; then
+        printf 'own\n'
+        return 0
+      fi
+      if grep -rlF -- "$URL" "$APT_SOURCES_DIR" 2>/dev/null \
+          | grep -qvF "$APT_SOURCES_DIR/pkgmgr-$NAME.list" \
+        || { [ -r "$APT_MAIN_LIST" ] && grep -qF -- "$URL" "$APT_MAIN_LIST"; }; then
+        printf 'foreign\n'
+      fi
+      ;;
+    pacman)
+      if [ -f "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf" ]; then
+        printf 'own\n'
+        return 0
+      fi
+      if grep -rlF -- "$URL" "$PACMAN_CONF_DIR" 2>/dev/null \
+          | grep -qvF "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf" \
+        || { [ -r "$PACMAN_MAIN" ] && grep -qF -- "$URL" "$PACMAN_MAIN"; }; then
+        printf 'foreign\n'
+      fi
+      ;;
+    dnf)
+      if [ -f "$YUM_REPOS_DIR/pkgmgr-$NAME.repo" ]; then
+        printf 'own\n'
+        return 0
+      fi
+      if grep -rlF -- "$URL" "$YUM_REPOS_DIR" 2>/dev/null \
+          | grep -qvF "$YUM_REPOS_DIR/pkgmgr-$NAME.repo"; then
+        printf 'foreign\n'
+      fi
+      ;;
+    flatpak)
+      local remotes
+      remotes="$(tmo "$TIMEOUT_SECONDS" flatpak remotes 2>/dev/null)" || remotes=""
+      if [ -n "$remotes" ] \
+        && printf '%s\n' "$remotes" | awk '{print $1}' | grep -qx "$NAME"; then
+        printf 'own\n'
+      fi
+      ;;
+  esac
+  return 0
+}
+
+REG_STATE="$(already_registered)"
+if [ -n "$REG_STATE" ] && [ -z "$OVERRIDE" ]; then
+  log "repository '$NAME' already registered ($REG_STATE configuration) - leaving the existing configuration untouched (override to replace)"
+  exit 0
+fi
+if [ "$REG_STATE" = "foreign" ]; then
+  log "repository '$NAME' has a foreign configuration with the same url - pkgmgr never touches it; remove it manually to let pkgmgr manage this repository"
+  exit 0
+fi
+[ -n "$OVERRIDE" ] && log "override requested - re-registering repository '$NAME'"
 
 # ----------------------------------------------------------------- managers
 
@@ -303,6 +380,17 @@ repo_flatpak() {
   command -v flatpak >/dev/null 2>&1 \
     || fail 1 "flatpak not found - cannot add remote $NAME"
   local rc=0
+  if [ "$REG_STATE" = "own" ] && [ -n "$OVERRIDE" ]; then
+    # the remote exists; override re-points it at the definition's url
+    # (remote-add --if-not-exists would silently do nothing)
+    # shellcheck disable=SC2086
+    if tmo "$TIMEOUT_SECONDS" flatpak remote-modify --url="$URL" "$NAME" $EXTRA_ARGS >/dev/null; then
+      log "flatpak: remote $NAME updated (override)"
+    else
+      fail 1 "flatpak remote-modify failed for $NAME"
+    fi
+    return 0
+  fi
   if [ -n "$EXTRA_ARGS" ]; then
     # extra_args word-splits by contract (flatpak remote filter flags)
     # shellcheck disable=SC2086

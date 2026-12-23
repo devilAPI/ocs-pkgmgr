@@ -12,10 +12,19 @@
 
   Definition JSON (same keys on both OS):
     {"name": "myrepo", "manager": "winget", "url": "https://...",
-     "key_url": "", "suite": "", "components": "", "extra_args": ""}
+     "key_url": "", "suite": "", "components": "", "extra_args": "",
+     "override": false}
 
-  Registers a winget source, or updates it when it already exists:
+  override (boolean, default false): when the winget source already
+  exists, the script leaves it untouched and exits 0 ("already
+  registered"). With override=true the source is re-registered via
+  'winget source update'. Machine-specific or hand-set-up sources are
+  never removed.
+
+  Registers a winget source when it does not exist yet:
     winget source add --name <name> --arg <url> --accept-source-agreements
+  When the source already exists, the default is to LEAVE IT UNTOUCHED
+  (exit 0); with "override": true in the definition it is updated:
     winget source update --name <name> --arg <url>
   extra_args is appended to the --arg value.
 
@@ -85,6 +94,10 @@ $Name = [string]$definition.name
 $Manager = [string]$definition.manager
 $Url = ([string]$definition.url).Trim()
 $ExtraArgs = ([string]$definition.extra_args).Trim()
+$Override = $false
+if ($definition.PSObject.Properties['override'] -and $definition.override) {
+    $Override = $true
+}
 
 # the name is used in winget source registration: only [A-Za-z0-9._-]
 if ($Name -notmatch '^[A-Za-z0-9._-]+$') {
@@ -186,7 +199,11 @@ if ($listResult.Code -eq 0) {
 }
 
 if ($exists) {
-    Write-Log "source '$Name' already registered - updating"
+    if (-not $Override) {
+        Write-Log "source '$Name' already registered - leaving the existing configuration untouched (override to replace)"
+        exit 0
+    }
+    Write-Log "override requested - source '$Name' already registered, updating"
     $result = Invoke-WingetBounded -WingetArgs @('source', 'update', '--name', $Name, '--arg', $SourceArg)
     $action = 'source update'
 } else {
