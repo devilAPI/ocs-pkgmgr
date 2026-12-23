@@ -19,14 +19,14 @@ export async function createComponent(api) {
 					auto_upgrade_scope_type: "tag",
 					auto_upgrade_scope_ids: [],
 					auto_upgrade_hour: "02:00",
+				auto_upgrade_notify_enabled: false,
+				auto_upgrade_notify_email: "",
 					close_before_install_default: true,
 					close_grace_period: 30,
 					log_retention_days: 30,
 					winget_source: "winget",
 					index_refresh_interval_hours: 24,
 				},
-				groups: [],
-				scopeIdsText: "",
 			}
 		},
 
@@ -36,11 +36,6 @@ export async function createComponent(api) {
 				this.errored = false
 				try {
 					this.settings = await this.$api.generic.get("/winget/settings/")
-					this.scopeIdsText = (this.settings.auto_upgrade_scope_ids || []).join(", ")
-					const res = await this.$api.generic.get("/asset/groups/", {
-						limit: 500,
-					})
-					this.groups = res?.results ?? res ?? []
 				} catch (e) {
 					this.errormsg = e.message
 					this.errored = true
@@ -54,14 +49,16 @@ export async function createComponent(api) {
 				this.errored = false
 				this.saved = false
 				try {
+					// send only the fields owned by this tab; schedule fields
+					// are managed by the Schedule tab
 					const payload = {
-						...this.settings,
-						auto_upgrade_scope_ids: this.scopeIdsText
-							.split(",")
-							.map((s) => parseInt(s.trim(), 10))
-							.filter((n) => !isNaN(n)),
+						close_before_install_default: this.settings.close_before_install_default,
+						close_grace_period: this.settings.close_grace_period,
+						log_retention_days: this.settings.log_retention_days,
+						winget_source: this.settings.winget_source,
+						index_refresh_interval_hours: this.settings.index_refresh_interval_hours,
 					}
-					this.settings = await this.$api.generic.put("/winget/settings/", payload)
+					await this.$api.generic.put("/winget/settings/", payload)
 					this.saved = true
 				} catch (e) {
 					this.errormsg = e.response?.data
@@ -119,40 +116,6 @@ export async function createComponent(api) {
 										type="number"
 										class="form-control"
 									/>
-								</div>
-							</div>
-							<div class="col-md-6">
-								<h6>{{ $t('winget.settings_automation') }}</h6>
-								<p class="text-muted small">{{ $t('winget.settings_automation_hint') }}</p>
-								<div class="form-check mb-2">
-									<input
-										id="auto-upgrade"
-										v-model="settings.auto_upgrade_enabled"
-										type="checkbox"
-										class="form-check-input"
-									/>
-									<label class="form-check-label" for="auto-upgrade">
-										{{ $t('winget.settings_auto_upgrade') }}
-									</label>
-								</div>
-								<div class="mb-2">
-									<label class="form-label">{{ $t('winget.settings_auto_scope') }}</label>
-									<select v-model="settings.auto_upgrade_scope_type" class="form-select">
-										<option value="tag">{{ $t('winget.target_tag') }}</option>
-										<option value="multi_tag">{{ $t('winget.target_multi_tag') }}</option>
-									</select>
-									<div v-if="groups.length" class="text-muted small">
-										{{ $t('winget.settings_available_groups') }}:
-										{{ groups.map(g => g.id + ' (' + g.name + ')').join(', ') }}
-									</div>
-								</div>
-								<div class="mb-2">
-									<label class="form-label">{{ $t('winget.settings_auto_scope_ids') }}</label>
-									<input v-model="scopeIdsText" type="text" class="form-control" placeholder="1, 2" />
-								</div>
-								<div class="mb-2">
-									<label class="form-label">{{ $t('winget.settings_auto_hour') }}</label>
-									<input v-model="settings.auto_upgrade_hour" type="time" class="form-control" />
 								</div>
 							</div>
 						</div>

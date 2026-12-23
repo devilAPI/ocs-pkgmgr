@@ -65,6 +65,7 @@ def run_auto_upgrade():
         return {"created": 0, "reason": "no machines with pending upgrades"}
 
     created, failed = 0, 0
+    created_jobs = []
     for chunk in (targets[i:i + CHUNK_SIZE] for i in range(0, len(targets), CHUNK_SIZE)):
         job = WingetJob.objects.create(
             type="upgrade_all",
@@ -77,6 +78,7 @@ def run_auto_upgrade():
         try:
             build_deployment_package(job, _store_script(RUNNER_FILE), RUNNER_FILE)
             created += 1
+            created_jobs.append(job)
         except Exception:
             logger.exception(
                 "winget auto-upgrade: package creation failed for job %s",
@@ -89,7 +91,68 @@ def run_auto_upgrade():
     result = {"created": created, "targets": len(targets), "pruned": pruned}
     if failed:
         result["failed"] = failed
+
+    # failure notification (opt-in): refresh job statuses from deployment
+    # results and email the configured recipient when anything failed
+    try:
+        from .services import refresh_job_status
+
+        for job in created_jobs:
+            refresh_job_status(job)
+        if settings.auto_upgrade_notify_enabled and settings.auto_upgrade_notify_email:
+            failed_jobs = [
+                j for j in created_jobs if j.status in ("failed", "partial")
+            ] + list(
+                WingetJob.objects.filter(
+                    automated=True, status__in=("failed", "partial"),
+                    created_at__date=timezone.localdate(),
+                ).exclude(id__in=[j.id for j in created_jobs])
+            )
+            if failed or failed_jobs:
+                _notify_failure(settings, failed_jobs, failed, created, len(targets))
+            result["notified"] = bool(failed or failed_jobs)
+    except Exception:
+        logger.exception("winget auto-upgrade: notification failed")
+
     return result
+
+
+def _notify_failure(settings, failed_jobs, build_failures, packages_created, targets):
+    """Best-effort email about failed automated upgrades; never raises."""
+    from django.core.mail import send_mail
+
+    lines = [
+        "The winget extension auto-upgrade run had failures.",
+        "",
+        f"Targets with pending upgrades: {targets}",
+        f"Packages created: {packages_created}",
+        f"Package build failures: {build_failures}",
+    ]
+    if failed_jobs:
+        lines.append("")
+        lines.append("Failed / partial jobs:")
+        for job in failed_jobs:
+            summary = job.result_summary or {}
+            lines.append(
+                f"  - Job #{job.id} [{job.status}] "
+                f"targets={len(job.asset_ids or [])} "
+                f"success={summary.get('success', '?')} "
+                f"errors={summary.get('errors', '?')} "
+                f"{(summary.get('error') or '')[:200]}"
+            )
+    lines.append("")
+    lines.append("See the OCS console > Winget > Jobs for details and retry options.")
+    send_mail(
+        subject="[OCS winget] automatic upgrade run reported failures",
+        message="\n".join(lines),
+        from_email=None,  # server default (DEFAULT_FROM_EMAIL)
+        recipient_list=[settings.auto_upgrade_notify_email],
+        fail_silently=True,
+    )
+    logger.info(
+        "winget auto-upgrade: failure notification sent to %s",
+        settings.auto_upgrade_notify_email,
+    )
 
 
 class WingetAutoUpgradeTask:
@@ -107,21 +170,30 @@ def sync_scheduler_row(settings=None):
         settings = WingetSettings.load()
     row = Scheduler.objects.filter(name=TASK_NAME).first()
     if settings.auto_upgrade_enabled:
-        Scheduler.objects.update_or_create(
-            name=TASK_NAME,
-            defaults={
-                "description": "Winget extension: automatic upgrades of pending packages",
-                "active": True,
-                "recurrence": "daily",
-                "hour": settings.auto_upgrade_hour,
-                "is_protected": True,
-                "last_execution": row.last_execution if row else None,
-            },
-        )
+        defaults = {
+            "description": "Winget extension: automatic upgrades of pending packages",
+            "active": True,
+            "recurrence": settings.auto_upgrade_recurrence or "daily",
+            "hour": settings.auto_upgrade_hour,
+            "is_protected": True,
+            "last_execution": row.last_execution if row else None,
+        }
+        # day_of_week / day_of_month only apply to their recurrence; pass
+        # them only then so the core's own scheduling rules stay in charge
+        if defaults["recurrence"] == "weekly":
+            defaults["day_of_week"] = settings.auto_upgrade_day_of_week
+        elif defaults["recurrence"] == "monthly":
+            defaults["day_of_month"] = settings.auto_upgrade_day_of_month
+        Scheduler.objects.update_or_create(name=TASK_NAME, defaults=defaults)
     elif row:
-        # keep the configured hour in sync even while disabled, so a later
-        # re-enable does not silently run at the previous time
+        # keep the configured schedule in sync even while disabled, so a
+        # later re-enable does not silently run at the previous time
         row.active = False
         row.is_protected = False
+        row.recurrence = settings.auto_upgrade_recurrence or "daily"
         row.hour = settings.auto_upgrade_hour
-        row.save(update_fields=["active", "is_protected", "hour"])
+        if row.recurrence == "weekly":
+            row.day_of_week = settings.auto_upgrade_day_of_week
+        if row.recurrence == "monthly":
+            row.day_of_month = settings.auto_upgrade_day_of_month
+        row.save()

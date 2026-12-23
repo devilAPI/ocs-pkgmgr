@@ -95,6 +95,8 @@ function Invoke-WingetCapture {
         $outFile = [System.IO.Path]::GetTempFileName()
         $errFile = [System.IO.Path]::GetTempFileName()
         $proc = Start-Process -FilePath $script:WingetExe -ArgumentList $WingetArgs -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        # cache the handle: without it ExitCode is null after WaitForExit
+        $null = $proc.Handle
         if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
             try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
             return @{ Code = 124; Output = @("winget timed out after $TimeoutSec seconds") }

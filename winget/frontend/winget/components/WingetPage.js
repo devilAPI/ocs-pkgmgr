@@ -10,6 +10,8 @@ export async function createComponent(api) {
 	const WingetSearch = await SearchMod.createComponent(api)
 	const JobsMod = await api.importModule("/extensions/winget/components/WingetJobs.js")
 	const WingetJobs = await JobsMod.createComponent(api)
+	const ScheduleMod = await api.importModule("/extensions/winget/components/WingetSchedule.js")
+	const WingetSchedule = await ScheduleMod.createComponent(api)
 	const SettingsMod = await api.importModule("/extensions/winget/components/WingetSettingsPanel.js")
 	const WingetSettingsPanel = await SettingsMod.createComponent(api)
 
@@ -18,6 +20,7 @@ export async function createComponent(api) {
 		{ key: "installed", label: "winget.tab_installed" },
 		{ key: "deploy", label: "winget.tab_deploy" },
 		{ key: "jobs", label: "winget.tab_jobs" },
+		{ key: "schedule", label: "winget.tab_schedule" },
 		{ key: "settings", label: "winget.tab_settings" },
 	]
 
@@ -31,6 +34,7 @@ export async function createComponent(api) {
 			WingetInstalledTable,
 			WingetSearch,
 			WingetJobs,
+			WingetSchedule,
 			WingetSettingsPanel,
 		},
 
@@ -82,6 +86,7 @@ export async function createComponent(api) {
 						<WingetInstalledTable v-show="activeTab === 'installed'" />
 						<WingetSearch v-show="activeTab === 'deploy'" />
 						<WingetJobs v-show="activeTab === 'jobs'" />
+						<WingetSchedule v-show="activeTab === 'schedule'" />
 						<WingetSettingsPanel v-show="activeTab === 'settings'" />
 					</template>
 				</div>

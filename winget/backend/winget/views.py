@@ -282,6 +282,44 @@ class WingetDashboardView(APIView):
             .annotate(count=Count("asset"))
             .order_by("-count")[:10]
         )
+
+        # automation status for the dashboard card (plan §6)
+        from .automation_task import TASK_NAME
+        from .models import WingetJob
+
+        winget_settings = WingetSettings.load()
+        scheduler = None
+        try:
+            from automation.scheduler.models import Scheduler
+
+            scheduler = Scheduler.objects.filter(name=TASK_NAME).first()
+        except Exception:
+            logger.debug("winget: scheduler row unavailable", exc_info=True)
+        last_job = (
+            WingetJob.objects.filter(automated=True).order_by("-created_at").first()
+        )
+        automation = {
+            "enabled": bool(
+                scheduler and scheduler.active and winget_settings.auto_upgrade_enabled
+            ),
+            "scope_type": winget_settings.auto_upgrade_scope_type,
+            "scope_ids": winget_settings.auto_upgrade_scope_ids or [],
+            "hour": scheduler.hour if scheduler else None,
+            "recurrence": scheduler.recurrence if scheduler else None,
+            "day_of_week": scheduler.day_of_week if scheduler else None,
+            "day_of_month": scheduler.day_of_month if scheduler else None,
+            "last_execution": scheduler.last_execution if scheduler else None,
+            "last_job": None
+            if not last_job
+            else {
+                "id": last_job.id,
+                "status": last_job.status,
+                "created_at": last_job.created_at,
+                "targets": len(last_job.asset_ids or []),
+                "summary": last_job.result_summary,
+            },
+        }
+
         return Response(
             {
                 "machines": {
@@ -290,6 +328,7 @@ class WingetDashboardView(APIView):
                     "unavailable": len(unavailable),
                 },
                 "top_packages": list(top),
+                "automation": automation,
                 "missing_detail": [
                     {
                         "asset": m.asset_id,
@@ -363,6 +402,23 @@ class WingetIngestView(APIView):
             return Response({"asset": ["not found"]}, 404)
         state = ingest_asset(asset)
         return Response(WingetMachineStateSerializer(state).data)
+
+
+class WingetAutomationRunView(APIView):
+    """Run the auto-upgrade task immediately (Schedule tab 'Run now')."""
+
+    permission_classes = [DefaultModelPermissions]
+    queryset = WingetJob.objects.all()  # POST -> add_wingetjob
+
+    def post(self, request):
+        from .automation_task import run_auto_upgrade
+
+        try:
+            result = run_auto_upgrade()
+        except Exception:
+            logger.exception("winget: manual automation run failed")
+            return Response({"detail": "run failed; see server logs"}, 500)
+        return Response(result)
 
 
 class WingetPruneView(APIView):

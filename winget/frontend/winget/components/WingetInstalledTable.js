@@ -128,7 +128,17 @@ export async function createComponent(api) {
 					title="winget/installed"
 					@reload-datatable="load"
 				>
-					<template v-slot:cell(actions)="slotProps">
+					<template v-slot:cell(scope)="slotProps">
+					{{ slotProps.row.item.scope }}
+					<span
+						v-if="slotProps.row.item.user_scope_only"
+						class="badge text-bg-warning ms-1"
+						:title="$t('winget.user_scope_only_hint')"
+					>
+						{{ $t('winget.user_scope_only') }}
+					</span>
+				</template>
+				<template v-slot:cell(actions)="slotProps">
 						<button
 							v-if="slotProps.row.item.available_version"
 							class="btn btn-sm btn-primary"

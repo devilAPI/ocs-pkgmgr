@@ -45,13 +45,10 @@ window.OCS_EXTENSIONS["winget"] = {
 			component: async () => slotMod.createComponent(api),
 		})
 
-		// machine-list bulk action slot (if the core exposes one)
-		if (typeof api.registerBulkAction === "function") {
-			const bulkMod = await api.importModule(
-				"/extensions/winget/components/WingetBulkAction.js"
-			)
-			api.registerBulkAction(await bulkMod.createComponent(api))
-		}
+		// NOTE: a bulk action on machine lists is not possible: the core
+		// plugin API has no registerBulkAction and the machine-list slot is
+		// commented out in core. Use the Winget page target picker (machine,
+		// tag, multi-tag) or the machine detail slot instead.
 
 		void PageHeader
 	},

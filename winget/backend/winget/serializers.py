@@ -160,6 +160,23 @@ class WingetSettingsSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("index refresh interval must be at least 1 hour")
         return value
 
+    def validate_auto_upgrade_recurrence(self, value):
+        if value not in ("hourly", "daily", "weekly", "monthly"):
+            raise serializers.ValidationError(
+                "recurrence must be hourly, daily, weekly or monthly"
+            )
+        return value
+
+    def validate_auto_upgrade_day_of_week(self, value):
+        if value is not None and not (0 <= value <= 6):
+            raise serializers.ValidationError("day of week must be between 0 (Monday) and 6 (Sunday)")
+        return value
+
+    def validate_auto_upgrade_day_of_month(self, value):
+        if value is not None and not (1 <= value <= 31):
+            raise serializers.ValidationError("day of month must be between 1 and 31")
+        return value
+
     class Meta:
         model = WingetSettings
         fields = [
@@ -167,6 +184,11 @@ class WingetSettingsSerializer(serializers.ModelSerializer):
             "auto_upgrade_scope_type",
             "auto_upgrade_scope_ids",
             "auto_upgrade_hour",
+            "auto_upgrade_recurrence",
+            "auto_upgrade_day_of_week",
+            "auto_upgrade_day_of_month",
+            "auto_upgrade_notify_enabled",
+            "auto_upgrade_notify_email",
             "close_before_install_default",
             "close_grace_period",
             "log_retention_days",

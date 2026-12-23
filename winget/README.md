@@ -18,9 +18,12 @@ Django `backend/` app + Vue `frontend/` module. **No core file is modified.**
 - **Update management** — one-click "Upgrade all (winget)" per machine
   (machine detail slot), per tag / multi-tag (Winget page target picker),
   per-row upgrades for single packages.
-- **Automation** — scheduled automatic upgrades via the v3 **automation
-  scheduler** (`manage.py automation`), configured on the Settings tab.
-  This is the v3 replacement of the v2 scheduledTasks PHP plugin.
+- **Automation** — its own **Schedule** tab: hourly/daily/weekly/monthly
+  recurrence, day of week/month, scope (tag / multi-tag), "Run now" button,
+  last-run status and optional **email-on-failure** notifications
+  (uses the server's SMTP configuration). Scheduled runs go through the
+  v3 **automation scheduler** (`manage.py automation`); this is the v3
+  replacement of the v2 scheduledTasks PHP plugin.
 - **Analytics** — Dashboard with apexcharts pies; clicking the
   "updates missing" slice drills down to the affected machines with
   per-machine pending-upgrade counts and an "Upgrade all" button.
@@ -101,6 +104,12 @@ scheduled mode is the v3-native replacement; do not reuse the v2 plugin's
 agent scripts.
 
 ## Known limitations
+
+- A bulk action on the core machine **list** pages is not possible without
+  core patches: the plugin API has no `registerBulkAction` and the
+  machine-list extension slot is commented out in core. Use the Winget
+  page target picker (machine / tag / multi-tag) or the machine detail
+  section instead.
 
 - `DeploymentAction.command` is limited to 200 chars by the core model;
   the runner script path/arguments are kept minimal for this reason.
