@@ -218,6 +218,52 @@ case "$cmd" in
         fi
         exit 0
         ;;
+    uninstall)
+        cask=0
+        pkg=""
+        for a in "$@"; do
+            case "$a" in
+                --cask) cask=1 ;;
+                -*) ;;
+                *)      pkg="$a" ;;
+            esac
+        done
+        for bad in ${FAKE_BREW_UNINSTALL_FAIL:-}; do
+            if [ "$bad" = "$pkg" ] && [ "$cask" -eq 0 ]; then
+                printf 'Error: No available formula with the name "%s".\n' "$pkg" >&2
+                exit 1
+            fi
+        done
+        if [ "$cask" -eq 1 ]; then
+            printf '%s\n' "==> Uninstalling Cask $pkg"
+        else
+            printf '%s\n' "==> Uninstalling $pkg"
+        fi
+        exit 0
+        ;;
+    reinstall)
+        cask=0
+        pkg=""
+        for a in "$@"; do
+            case "$a" in
+                --cask) cask=1 ;;
+                -*) ;;
+                *)      pkg="$a" ;;
+            esac
+        done
+        for bad in ${FAKE_BREW_REINSTALL_FAIL:-}; do
+            if [ "$bad" = "$pkg" ] && [ "$cask" -eq 0 ]; then
+                printf 'Error: No available formula with the name "%s".\n' "$pkg" >&2
+                exit 1
+            fi
+        done
+        if [ "$cask" -eq 1 ]; then
+            printf '%s\n' "==> Reinstalling Cask $pkg"
+        else
+            printf '%s\n' "==> Reinstalling $pkg"
+        fi
+        exit 0
+        ;;
     services)
         exit 0
         ;;
@@ -534,6 +580,155 @@ assert_eq "timeout: exit 1 on hung brew upgrade" "$T10_RC" "1"
 assert_contains "timeout: FAILURE summary" "$(cat "$T10/out.txt")" "FAILURE exit="
 check "timeout: runner returned within ~5s (took ${T10_ELAPSED}s)" $([ "$T10_ELAPSED" -le 5 ]; echo $?)
 file_contains "timeout: timed-out command recorded" "$T10/calls" '^upgrade --greedy$'
+
+# ========================================================================
+echo "== 11. runner Uninstall: right args, idempotent skip =="
+T11="$WORK/uninstall"
+FB11="$T11/bin"
+make_fake_brew "$FB11"
+mkdir -p "$T11/logs"
+: >"$T11/calls"
+RUNNER_ARGS="-Mode Uninstall -PackageId wget"
+run_runner "$T11/out.txt" \
+    "PATH=$FB11:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T11/logs" \
+    "FAKE_BREW_CALLS=$T11/calls" \
+    "FAKE_BREW_LIST=$(printf 'wget 1.21.4\nvim 9.1')"
+check "runner Uninstall: exit 0" $? "$(cat "$T11/out.txt")"
+assert_eq "runner Uninstall: single-line SUCCESS summary" "$(head -n 1 "$T11/out.txt")" "SUCCESS: brew Uninstall wget completed"
+assert_eq "runner Uninstall: only one stdout line" "$(wc -l <"$T11/out.txt")" "1"
+file_contains "runner Uninstall: brew uninstall called with right args" "$T11/calls" '^uninstall wget$'
+file_not_contains "runner Uninstall: no --cask fallback for a formula" "$T11/calls" 'uninstall --cask'
+T11b="$WORK/uninstall-absent"
+FB11b="$T11b/bin"
+make_fake_brew "$FB11b"
+mkdir -p "$T11b/logs"
+: >"$T11b/calls"
+RUNNER_ARGS="-Mode Uninstall -PackageId wget"
+run_runner "$T11b/out.txt" \
+    "PATH=$FB11b:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T11b/logs" \
+    "FAKE_BREW_CALLS=$T11b/calls" \
+    "FAKE_BREW_LIST=vim 9.1"
+check "runner Uninstall (absent): exit 0" $? "$(cat "$T11b/out.txt")"
+assert_eq "runner Uninstall (absent): ALREADY-ABSENT summary" "$(head -n 1 "$T11b/out.txt")" "ALREADY-ABSENT: wget"
+file_not_contains "runner Uninstall (absent): no brew uninstall run" "$T11b/calls" '^uninstall'
+
+# ========================================================================
+echo "== 12. runner Uninstall of a cask + 'No available formula' retry =="
+T12="$WORK/uninstall-cask"
+FB12="$T12/bin"
+make_fake_brew "$FB12"
+mkdir -p "$T12/logs"
+: >"$T12/calls"
+RUNNER_ARGS="-Mode Uninstall -PackageId firefox"
+run_runner "$T12/out.txt" \
+    "PATH=$FB12:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T12/logs" \
+    "FAKE_BREW_CALLS=$T12/calls" \
+    "FAKE_BREW_LIST=vim 9.1" \
+    "FAKE_BREW_CASK_LIST=firefox 126.0"
+check "runner Uninstall cask: exit 0" $? "$(cat "$T12/out.txt")"
+assert_eq "runner Uninstall cask: SUCCESS summary" "$(head -n 1 "$T12/out.txt")" "SUCCESS: brew Uninstall firefox completed"
+file_contains "runner Uninstall cask: known cask uninstalled with --cask" "$T12/calls" '^uninstall --cask firefox$'
+T12b="$WORK/uninstall-cask-retry"
+FB12b="$T12b/bin"
+make_fake_brew "$FB12b"
+mkdir -p "$T12b/logs"
+: >"$T12b/calls"
+RUNNER_ARGS="-Mode Uninstall -PackageId slack"
+run_runner "$T12b/out.txt" \
+    "PATH=$FB12b:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T12b/logs" \
+    "FAKE_BREW_CALLS=$T12b/calls" \
+    "FAKE_BREW_LIST=slack 1.0" \
+    "FAKE_BREW_UNINSTALL_FAIL=slack"
+check "runner Uninstall cask retry: exit 0" $? "$(cat "$T12b/out.txt")"
+assert_eq "runner Uninstall cask retry: SUCCESS summary" "$(head -n 1 "$T12b/out.txt")" "SUCCESS: brew Uninstall slack completed"
+file_contains "runner Uninstall cask retry: formula uninstall attempted first" "$T12b/calls" '^uninstall slack$'
+file_contains "runner Uninstall cask retry: retried with --cask" "$T12b/calls" '^uninstall --cask slack$'
+
+# ========================================================================
+echo "== 13. runner Reinstall: happy path, cask, absent = plain install =="
+T13="$WORK/reinstall"
+FB13="$T13/bin"
+make_fake_brew "$FB13"
+mkdir -p "$T13/logs"
+: >"$T13/calls"
+RUNNER_ARGS="-Mode Reinstall -PackageId wget"
+run_runner "$T13/out.txt" \
+    "PATH=$FB13:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T13/logs" \
+    "FAKE_BREW_CALLS=$T13/calls" \
+    "FAKE_BREW_LIST=$(printf 'wget 1.21.4\nvim 9.1')"
+check "runner Reinstall: exit 0" $? "$(cat "$T13/out.txt")"
+assert_eq "runner Reinstall: single-line SUCCESS summary" "$(head -n 1 "$T13/out.txt")" "SUCCESS: brew Reinstall wget completed"
+file_contains "runner Reinstall: brew reinstall called with right args" "$T13/calls" '^reinstall wget$'
+T13b="$WORK/reinstall-cask"
+FB13b="$T13b/bin"
+make_fake_brew "$FB13b"
+mkdir -p "$T13b/logs"
+: >"$T13b/calls"
+RUNNER_ARGS="-Mode Reinstall -PackageId firefox"
+run_runner "$T13b/out.txt" \
+    "PATH=$FB13b:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T13b/logs" \
+    "FAKE_BREW_CALLS=$T13b/calls" \
+    "FAKE_BREW_LIST=vim 9.1" \
+    "FAKE_BREW_CASK_LIST=firefox 126.0"
+check "runner Reinstall cask: exit 0" $? "$(cat "$T13b/out.txt")"
+assert_eq "runner Reinstall cask: SUCCESS summary" "$(head -n 1 "$T13b/out.txt")" "SUCCESS: brew Reinstall firefox completed"
+file_contains "runner Reinstall cask: known cask reinstalled with --cask" "$T13b/calls" '^reinstall --cask firefox$'
+T13c="$WORK/reinstall-absent"
+FB13c="$T13c/bin"
+make_fake_brew "$FB13c"
+mkdir -p "$T13c/logs"
+: >"$T13c/calls"
+RUNNER_ARGS="-Mode Reinstall -PackageId wget"
+run_runner "$T13c/out.txt" \
+    "PATH=$FB13c:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T13c/logs" \
+    "FAKE_BREW_CALLS=$T13c/calls" \
+    "FAKE_BREW_LIST=vim 9.1"
+check "runner Reinstall (absent): exit 0" $? "$(cat "$T13c/out.txt")"
+assert_eq "runner Reinstall (absent): SUCCESS summary" "$(head -n 1 "$T13c/out.txt")" "SUCCESS: brew Reinstall wget completed"
+file_contains "runner Reinstall (absent): falls back to a plain install" "$T13c/calls" '^install wget$'
+file_not_contains "runner Reinstall (absent): no brew reinstall on absent package" "$T13c/calls" '^reinstall'
+T13d="$WORK/reinstall-cask-retry"
+FB13d="$T13d/bin"
+make_fake_brew "$FB13d"
+mkdir -p "$T13d/logs"
+: >"$T13d/calls"
+RUNNER_ARGS="-Mode Reinstall -PackageId slack"
+run_runner "$T13d/out.txt" \
+    "PATH=$FB13d:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T13d/logs" \
+    "FAKE_BREW_CALLS=$T13d/calls" \
+    "FAKE_BREW_LIST=slack 1.0" \
+    "FAKE_BREW_REINSTALL_FAIL=slack"
+check "runner Reinstall cask retry: exit 0" $? "$(cat "$T13d/out.txt")"
+assert_eq "runner Reinstall cask retry: SUCCESS summary" "$(head -n 1 "$T13d/out.txt")" "SUCCESS: brew Reinstall slack completed"
+file_contains "runner Reinstall cask retry: formula reinstall attempted first" "$T13d/calls" '^reinstall slack$'
+file_contains "runner Reinstall cask retry: retried with --cask" "$T13d/calls" '^reinstall --cask slack$'
+
+# ========================================================================
+echo "== 14. runner: invalid mode rejection =="
+T14="$WORK/invalid-mode"
+FB14="$T14/bin"
+make_fake_brew "$FB14"
+mkdir -p "$T14/logs"
+: >"$T14/calls"
+RUNNER_ARGS="-Mode Destroy -PackageId wget"
+run_runner "$T14/out.txt" \
+    "PATH=$FB14:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T14/logs" \
+    "FAKE_BREW_CALLS=$T14/calls" \
+    "FAKE_BREW_LIST=vim 9.1"
+RC14=$?
+assert_eq "runner invalid mode: exit 1" "$RC14" "1"
+assert_contains "runner invalid mode: FAILURE summary with exit code" "$(cat "$T14/out.txt")" "FAILURE exit="
+assert_contains "runner invalid mode: summary names the valid modes" "$(cat "$T14/out.txt")" "Uninstall|Reinstall"
+file_not_contains "runner invalid mode: no brew invocation" "$T14/calls" 'uninstall'
 
 # ========================================================================
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

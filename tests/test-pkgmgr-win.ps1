@@ -148,10 +148,11 @@ if ($payload) {
 
 Write-Host "== runner: parameter validation =="
 $runnerSource = Get-Content $runner -Raw
-Assert-That ($runnerSource -match "\[ValidateSet\('Install', 'Upgrade', 'UpgradeAll'\)\]") 'runner validates Mode'
+Assert-That ($runnerSource -match "\[ValidateSet\('Install', 'Upgrade', 'UpgradeAll', 'Uninstall', 'Reinstall'\)\]") 'runner validates Mode (Install/Upgrade/UpgradeAll/Uninstall/Reinstall)'
 Assert-That ($runnerSource -match 'CloseMainWindow') 'runner closes processes gracefully first'
 Assert-That ($runnerSource -match 'Stop-Process') 'runner force-stops stubborn processes'
 Assert-That ($runnerSource -match 'ALREADY-INSTALLED') 'runner is idempotent on Install'
+Assert-That ($runnerSource -match 'ALREADY-ABSENT') 'runner is idempotent on Uninstall'
 Assert-That (($runnerSource -match [regex]::Escape("'--scope'")) -and ($runnerSource -match [regex]::Escape("'machine'"))) 'runner prefers machine scope'
 Assert-That ($runnerSource -match '--accept-package-agreements') 'runner accepts agreements'
 Assert-That ($runnerSource -match '\[ValidateRange\(1, 3650\)\]') 'runner validates LogRetentionDays (1..3650)'
@@ -166,6 +167,132 @@ Assert-That ($runnerSource -match '-1978335189') 'runner treats -1978335189 as r
 Assert-That ($runnerSource -match '65535') 'runner treats UpgradeAll 65535 as already up to date'
 $exitMapOk = ($runnerSource -match 'exit 2' -and $runnerSource -match 'exit 3010' -and $runnerSource -match 'exit 1' -and $runnerSource -match 'exit 0')
 Assert-That $exitMapOk 'runner has 0 / 3010 / 1 / 2 exit codes'
+
+Write-Host "== runner source: Uninstall / Reinstall =="
+# the shared uninstall invocation: --id, --silent, agreements, interactivity
+# off - and NO --scope (winget matches the recorded installation)
+$uninstallBlockOk = ($runnerSource -match [regex]::Escape("'uninstall',")) `
+    -and ($runnerSource -match [regex]::Escape("'--accept-source-agreements',")) `
+    -and ($runnerSource -match [regex]::Escape('$uninstallArgs'))
+Assert-That $uninstallBlockOk 'runner builds a shared winget uninstall argument list'
+$uninstallBranch = [regex]::Match($runnerSource, "(?s)'Uninstall' \{.*?\n    \}")
+Assert-That ($uninstallBranch.Success -and $uninstallBranch.Value -match 'Invoke-WingetCommand -WingetArgs \$uninstallArgs') 'Uninstall branch runs the shared uninstall args through the timeout wrapper'
+Assert-That ($uninstallBranch.Value -notmatch '--scope') 'Uninstall does NOT force --scope (per-user stays per-user)'
+Assert-That ($runnerSource -match [regex]::Escape('not installed - nothing to remove')) 'Uninstall pre-check logs the idempotent skip'
+# Reinstall: uninstall first, then the same install flags as the Install path
+$reinstallBranch = [regex]::Match($runnerSource, "(?s)'Reinstall' \{.*?\n    \}")
+Assert-That $reinstallBranch.Success 'runner has a Reinstall branch'
+$reinstallUninstallIdx = $reinstallBranch.Value.IndexOf('Invoke-WingetCommand -WingetArgs $uninstallArgs')
+$reinstallInstallIdx = $reinstallBranch.Value.IndexOf("(@('install', '--id',")
+Assert-That ($reinstallBranch.Success -and $reinstallBranch.Value -match '\$packageInstalled') 'Reinstall guards the uninstall step on the installed pre-check'
+Assert-That (($reinstallUninstallIdx -ge 0) -and ($reinstallInstallIdx -ge 0) -and ($reinstallUninstallIdx -lt $reinstallInstallIdx)) 'Reinstall uninstalls first, then installs'
+Assert-That ($reinstallBranch.Success -and $reinstallBranch.Value -match [regex]::Escape("'--scope', 'machine'")) 'Reinstall install step prefers machine scope like Install'
+Assert-That ($reinstallBranch.Success -and $reinstallBranch.Value -match [regex]::Escape("'--exact'")) 'Reinstall install step uses --exact like Install'
+Assert-That ($runnerSource -match [regex]::Escape('not installed - reinstall runs as a plain install')) 'Reinstall of a not-installed package degrades to a plain install'
+
+Write-Host "== runner: invalid -Mode is rejected =="
+# parameter binding fails before the script body runs (bad input rejection)
+$pwshForReject = if ($pwshExe) { $pwshExe } else { 'pwsh' }
+& $pwshForReject -NoProfile -File $runner -Mode Destroy -PackageId x *>$null
+Assert-That ($LASTEXITCODE -ne 0) "runner rejects an invalid -Mode (exit $LASTEXITCODE)"
+
+Write-Host "== runner: runtime fixture with a fake winget (POSIX hosts only) =="
+# On POSIX hosts pwsh can execute a scripted fake winget.exe, giving the same
+# kind of hermetic coverage the Linux/macOS suites have. On Windows these
+# checks are skipped; the source-level assertions above cover the contract.
+if ($IsLinux -or $IsMacOS) {
+    $fwDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ocs-fake-winget-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $fwDir -Force | Out-Null
+    $fakeExe = Join-Path $fwDir 'winget.exe'
+    @'
+#!/bin/bash
+# fake winget for the pkgmgr Windows runner tests (records every invocation)
+printf '%s\n' "winget $*" >> "${FAKE_WINGET_CALLS:?fake winget: FAKE_WINGET_CALLS not set}"
+case "$1" in
+    --version)
+        printf 'v1.7.1\n'
+        exit 0
+        ;;
+    list)
+        # 7zip.7zip is installed (header + dashes + 1 row), anything else absent
+        if [ "$3" = "7zip.7zip" ]; then
+            printf 'Name   Id          Version  Source\n'
+            printf -- '-----  ----------  -------  ------\n'
+            printf '7-Zip  7zip.7zip   24.08    winget\n'
+        fi
+        exit 0
+        ;;
+    uninstall)
+        printf 'Successfully uninstalled\n'
+        exit 0
+        ;;
+    install)
+        printf 'Successfully installed\n'
+        exit 0
+        ;;
+    upgrade)
+        printf 'Successfully upgraded\n'
+        exit 0
+        ;;
+esac
+exit 1
+'@ | Set-Content -Path $fakeExe
+    & chmod +x $fakeExe
+
+    # run the real runner against the fake winget in a child pwsh
+    function Invoke-RunnerFixture {
+        param([string[]]$RunnerArgs, [string]$CallsFile)
+        Remove-Item -ErrorAction SilentlyContinue $CallsFile
+        $env:FAKE_WINGET_CALLS = $CallsFile
+        $out = & $pwshExe -NoProfile -File $runner @RunnerArgs 2>$null
+        $code = $LASTEXITCODE
+        $calls = if (Test-Path $CallsFile) { @(Get-Content $CallsFile) } else { @() }
+        return @{ Code = $code; Output = @($out); Calls = $calls }
+    }
+    $fwCalls = Join-Path $fwDir 'calls.log'
+    $env:ProgramData = $fwDir          # action logs stay inside the temp dir
+
+    # before the fake winget goes on PATH: no winget on POSIX hosts, so a
+    # valid Uninstall must exit 2 (winget unavailable) without side effects
+    & $pwshExe -NoProfile -File $runner -Mode Uninstall -PackageId x 2>$null | Out-Null
+    Assert-That ($LASTEXITCODE -eq 2) "Uninstall without winget exits 2 (was $LASTEXITCODE)"
+    & $pwshExe -NoProfile -File $runner -Mode Reinstall -PackageId x 2>$null | Out-Null
+    Assert-That ($LASTEXITCODE -eq 2) "Reinstall without winget exits 2 (was $LASTEXITCODE)"
+
+    $savedPath = $env:PATH
+    $env:PATH = "${fwDir}:$env:PATH"
+
+    # Uninstall happy path: right command, no --scope, exit 0
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Uninstall', '-PackageId', '7zip.7zip') -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 0) "Uninstall happy path exits 0 (was $($r.Code))"
+    Assert-That (($r.Output -join ' ') -match 'SUCCESS') 'Uninstall happy path prints SUCCESS'
+    Assert-That ($r.Calls -contains 'winget uninstall --id 7zip.7zip --silent --accept-source-agreements --disable-interactivity') 'Uninstall calls winget uninstall with the right arguments'
+    Assert-That (@($r.Calls | Where-Object { $_ -match 'uninstall' -and $_ -match '--scope' }).Count -eq 0) 'Uninstall never passes --scope'
+
+    # Uninstall of an absent package: idempotent ALREADY-ABSENT, exit 0
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Uninstall', '-PackageId', 'Absent.App') -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 0) "Uninstall of an absent package exits 0 (was $($r.Code))"
+    Assert-That (($r.Output -join ' ') -match 'ALREADY-ABSENT: Absent\.App') 'Uninstall of an absent package prints ALREADY-ABSENT'
+    Assert-That (@($r.Calls | Where-Object { $_ -match 'uninstall' }).Count -eq 0) 'Uninstall of an absent package never invokes winget uninstall'
+
+    # Reinstall happy path: uninstall first, then the Install-path install flags
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Reinstall', '-PackageId', '7zip.7zip') -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 0) "Reinstall happy path exits 0 (was $($r.Code))"
+    Assert-That (($r.Output -join ' ') -match 'SUCCESS') 'Reinstall happy path prints SUCCESS'
+    Assert-That ($r.Calls -contains 'winget uninstall --id 7zip.7zip --silent --accept-source-agreements --disable-interactivity') 'Reinstall uninstalls with the shared uninstall arguments'
+    Assert-That ($r.Calls -contains 'winget install --id 7zip.7zip --exact --scope machine --silent --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity') 'Reinstall installs with the Install-path flags (machine scope)'
+
+    # Reinstall of a not-installed package: plain install, no uninstall step
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Reinstall', '-PackageId', 'Absent.App') -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 0) "Reinstall of an absent package exits 0 (was $($r.Code))"
+    Assert-That ($r.Calls -contains 'winget install --id Absent.App --exact --scope machine --silent --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity') 'Reinstall of an absent package runs a plain install'
+    Assert-That (@($r.Calls | Where-Object { $_ -match 'uninstall' }).Count -eq 0) 'Reinstall of an absent package skips the uninstall step'
+
+    $env:PATH = $savedPath
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $fwDir
+} else {
+    Write-Host "  (skipped: fake-winget runtime fixture needs a POSIX host)"
+}
 
 if ($script:Failures -gt 0) {
     Write-Host "`n$($script:Failures) assertion(s) FAILED" -ForegroundColor Red
