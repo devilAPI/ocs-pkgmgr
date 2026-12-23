@@ -26,16 +26,20 @@
   When the source already exists, the default is to LEAVE IT UNTOUCHED
   (exit 0); with "override": true in the definition it is updated:
     winget source update --name <name> --arg <url>
-  extra_args is appended to the --arg value.
+  The URL is passed as the --arg value ALONE (it is validated to contain no
+  whitespace, no leading dash and no quotes, so the unquoted ArgumentList
+  join in Start-Process cannot split or inject tokens). extra_args is NOT
+  supported on the winget path (arbitrary winget argument injection): it
+  is logged as ignored when present.
 
   Logs to %ProgramData%\OCSInventory\pkgmgr\logs\repo-add-<timestamp>.log
   (env PKG_LOG_DIR overrides the log directory - used by the fixture tests).
 
-  Exit codes:
+  Exit codes (hard contract, aligned with repo-add.sh on Linux):
     0  success (source registered or updated)
     1  failure (winget unavailable / winget command failed)
     2  bad input (missing definition file, bad JSON, unsafe name,
-       manager is not winget, missing url)
+       manager is not winget, missing/unsafe url)
 
   PowerShell 5.1 compatible.
 #>
@@ -109,10 +113,20 @@ if ($Manager -ne 'winget') {
 if (-not $Url) {
     Exit-BadInput 'repository url is missing'
 }
-$SourceArg = $Url
-if ($ExtraArgs) {
-    $SourceArg = ($Url + ' ' + $ExtraArgs)
+# the URL goes into the winget --arg value, which Start-Process joins into
+# the command line WITHOUT quoting: whitespace would split tokens, a leading
+# dash would read as a winget option, quotes would break the join. Reject
+# all three up front (same idea as the name validation above).
+if ($Url -match '\s' -or $Url.StartsWith('-') -or $Url -match '["'']') {
+    Exit-BadInput "unsafe repository url '$Url' (no whitespace, no leading dash, no quotes)"
 }
+# extra_args is NOT supported on the winget path: appending it to --arg (or
+# to the winget argument list) would allow arbitrary winget argument
+# injection from server-controlled data.
+if ($ExtraArgs) {
+    Write-Log "extra_args ignored for winget"
+}
+$SourceArg = $Url
 
 Write-Log "name=$Name manager=$Manager arg=$SourceArg"
 

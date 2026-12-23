@@ -1,6 +1,7 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
+	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
 
 	const weekdays = [0, 1, 2, 3, 4, 5, 6]
 
@@ -18,6 +19,8 @@ export async function createComponent(api) {
 				errormsg: null,
 				saved: false,
 				runResult: null,
+				// inline validation error for the scope-ids text field
+				scopeError: null,
 				settings: {
 					auto_upgrade_enabled: false,
 					auto_upgrade_scope_type: "tag",
@@ -52,7 +55,9 @@ export async function createComponent(api) {
 					when += ` (${this.$t(`pkgmgr.weekday_${a.day_of_week}`)})`
 				}
 				if (a.recurrence === "monthly" && a.day_of_month) {
-					when += ` (day ${a.day_of_month})`
+					when += " " + this.$t("pkgmgr.recurrence_day_of_month", {
+						day: a.day_of_month,
+					})
 				}
 				if (a.recurrence !== "hourly" && a.hour) {
 					when += `, ${String(a.hour).slice(0, 5)}`
@@ -84,19 +89,31 @@ export async function createComponent(api) {
 			},
 		},
 
+		watch: {
+			// editing the field clears its validation error
+			scopeIdsText() {
+				this.scopeError = null
+			},
+		},
+
 		methods: {
 			async load() {
 				this.loading = true
 				this.errored = false
 				try {
-					this.settings = await this.$api.generic.get("/pkgmgr/settings/")
-					this.scopeIdsText = (this.settings.auto_upgrade_scope_ids || []).join(", ")
-					const stats = await this.$api.generic.get("/pkgmgr/dashboard/")
+					// the three requests are independent: run them in
+					// parallel, keep the assignments as before
+					const [settings, stats, groupsRes] = await Promise.all([
+						this.$api.generic.get("/pkgmgr/settings/"),
+						this.$api.generic.get("/pkgmgr/dashboard/"),
+						this.$api.generic.get("/asset/groups/", {
+							limit: 500,
+						}),
+					])
+					this.settings = settings
+					this.scopeIdsText = (settings.auto_upgrade_scope_ids || []).join(", ")
 					this.automation = stats?.automation || {}
-					const res = await this.$api.generic.get("/asset/groups/", {
-						limit: 500,
-					})
-					this.groups = res?.results ?? res ?? []
+					this.groups = groupsRes?.results ?? groupsRes ?? []
 				} catch (e) {
 					this.errormsg = e.message
 					this.errored = true
@@ -106,6 +123,22 @@ export async function createComponent(api) {
 			},
 
 			async save() {
+				// validate before saving: tag NAMES typed here used to
+				// parse into an empty id list, making the nightly
+				// automation a silent no-op that still showed "enabled"
+				const text = this.scopeIdsText.trim()
+				let scopeIds = []
+				if (text) {
+					scopeIds = text
+						.split(",")
+						.map((s) => parseInt(s.trim(), 10))
+						.filter((n) => !isNaN(n))
+					if (!scopeIds.length) {
+						this.scopeError = this.$t("pkgmgr.schedule_scope_ids_invalid")
+						return
+					}
+				}
+				this.scopeError = null
 				this.saving = true
 				this.errored = false
 				this.saved = false
@@ -123,18 +156,13 @@ export async function createComponent(api) {
 						auto_upgrade_notify_enabled: this.settings.auto_upgrade_notify_enabled,
 						auto_upgrade_notify_email: this.settings.auto_upgrade_notify_email,
 						auto_upgrade_scope_type: this.settings.auto_upgrade_scope_type,
-						auto_upgrade_scope_ids: this.scopeIdsText
-							.split(",")
-							.map((s) => parseInt(s.trim(), 10))
-							.filter((n) => !isNaN(n)),
+						auto_upgrade_scope_ids: scopeIds,
 					}
 					this.settings = await this.$api.generic.patch("/pkgmgr/settings/", payload)
 					this.saved = true
 					await this.load()
 				} catch (e) {
-					this.errormsg = e.response?.data
-						? JSON.stringify(e.response.data)
-						: e.message
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
 					this.saving = false
@@ -152,9 +180,7 @@ export async function createComponent(api) {
 					)
 					await this.load()
 				} catch (e) {
-					this.errormsg = e.response?.data
-						? JSON.stringify(e.response.data)
-						: e.message
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
 					this.running = false
@@ -256,7 +282,8 @@ export async function createComponent(api) {
 									</div>
 									<div class="mb-2">
 										<label class="form-label">{{ $t('pkgmgr.settings_auto_scope_ids') }}</label>
-										<input v-model="scopeIdsText" type="text" class="form-control" placeholder="1, 2" />
+										<input v-model="scopeIdsText" type="text" class="form-control" :class="{ 'is-invalid': scopeError }" placeholder="1, 2" />
+										<div v-if="scopeError" class="invalid-feedback">{{ scopeError }}</div>
 									</div>
 
 									<h6 class="mt-3">{{ $t('pkgmgr.schedule_notifications') }}</h6>

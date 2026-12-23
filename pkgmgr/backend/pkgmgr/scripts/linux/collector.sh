@@ -823,11 +823,15 @@ resolve_pm_state
 
 JSON="$(build_json)"
 
-# cache the scan (best effort; failure is logged, never fatal)
+# cache the scan (best effort; failure is logged, never fatal). The write
+# is ATOMIC: write to a temp file first, then mv -f it over the cache file,
+# so a killed collector never leaves truncated JSON behind (which would be
+# served for the next 24h).
 if mkdir -p "$CACHE_DIR" 2>/dev/null; then
-  if printf '%s\n' "$JSON" > "$CACHE_FILE" 2>/dev/null; then
+  if printf '%s\n' "$JSON" > "$CACHE_FILE.tmp" 2>/dev/null && mv -f "$CACHE_FILE.tmp" "$CACHE_FILE" 2>/dev/null; then
     log "scan cached to $CACHE_FILE"
   else
+    rm -f "$CACHE_FILE.tmp" 2>/dev/null
     log "warning: cannot write cache file $CACHE_FILE"
   fi
 else

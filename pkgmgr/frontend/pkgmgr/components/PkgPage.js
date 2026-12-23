@@ -1,6 +1,7 @@
 export async function createComponent(api) {
 	const PageHeader = api.getComponent("PageHeader")
 	const Alert = api.getComponent("Alert")
+	const Loader = api.getComponent("Loader")
 
 	const DashboardMod = await api.importModule("/extensions/pkgmgr/components/PkgDashboard.js")
 	const PkgDashboard = await DashboardMod.createComponent(api)
@@ -33,6 +34,7 @@ export async function createComponent(api) {
 		components: {
 			PageHeader,
 			Alert,
+			Loader,
 			PkgDashboard,
 			PkgInstalledTable,
 			PkgSearch,
@@ -47,6 +49,10 @@ export async function createComponent(api) {
 				activeTab: "dashboard",
 				installedProvider: "all",
 				managers: [],
+				// true until checkPermissions() settles: the tab UI must not
+				// render (and fire its requests) for a user who ends up
+				// denied
+				checking: true,
 				errored: false,
 				errormsg: null,
 			}
@@ -71,11 +77,24 @@ export async function createComponent(api) {
 			},
 		},
 
+		watch: {
+			// the page is already mounted when PkgJobModal / PkgSearch push
+			// ?tab=jobs / ?tab=repositories, so the deep-link handling in
+			// created() never runs again - follow the query here
+			"$route.query.tab"(tab) {
+				if (tab && this.tabKeys.includes(tab)) {
+					this.activeTab = tab
+				}
+			},
+		},
+
 		created() {
 			if (this.$route.query.tab && this.tabKeys.includes(this.$route.query.tab)) {
 				this.activeTab = this.$route.query.tab
 			}
-			this.checkPermissions()
+			this.checkPermissions().finally(() => {
+				this.checking = false
+			})
 			this.loadManagers()
 		},
 
@@ -134,6 +153,7 @@ export async function createComponent(api) {
 				<PageHeader :page-title="$t('pkgmgr.menu_title')" />
 				<div class="page-body">
 					<Alert v-if="errored" variant="danger" :message="errormsg" />
+					<Loader v-else-if="checking" />
 					<template v-else>
 						<ul class="nav nav-tabs mb-3">
 							<li v-for="tab in tabs" :key="tab.key" class="nav-item">
@@ -147,8 +167,10 @@ export async function createComponent(api) {
 								</a>
 							</li>
 						</ul>
-						<PkgDashboard v-show="activeTab === 'dashboard'" />
-						<div v-show="activeTab === 'installed'">
+						<!-- v-if (not v-show): tabs fetch on first activation
+						instead of all of them hammering the API on page load -->
+						<PkgDashboard v-if="activeTab === 'dashboard'" />
+						<div v-if="activeTab === 'installed'">
 							<ul class="nav nav-pills mb-3">
 								<li v-for="sub in installedSubTabs" :key="sub.key" class="nav-item">
 									<a
@@ -166,11 +188,11 @@ export async function createComponent(api) {
 								:manager="installedProvider === 'all' ? '' : installedProvider"
 							/>
 						</div>
-						<PkgSearch v-show="activeTab === 'deploy'" />
-						<PkgJobs v-show="activeTab === 'jobs'" />
-						<PkgSchedule v-show="activeTab === 'schedule'" />
-						<PkgRepositories v-show="activeTab === 'repositories'" />
-						<PkgSettingsPanel v-show="activeTab === 'settings'" />
+						<PkgSearch v-if="activeTab === 'deploy'" :managers="managers" />
+						<PkgJobs v-if="activeTab === 'jobs'" />
+						<PkgSchedule v-if="activeTab === 'schedule'" />
+						<PkgRepositories v-if="activeTab === 'repositories'" :managers="managers" />
+						<PkgSettingsPanel v-if="activeTab === 'settings'" :managers="managers" />
 					</template>
 				</div>
 			</div>

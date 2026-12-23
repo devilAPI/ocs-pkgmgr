@@ -52,6 +52,9 @@ export async function createComponent(api) {
 
 		methods: {
 			async load() {
+				// re-entrancy guard: two rapid searches used to run two
+				// concurrent 40-page loops and interleave their rows
+				if (this.loading) return
 				this.loading = true
 				this.errored = false
 				try {

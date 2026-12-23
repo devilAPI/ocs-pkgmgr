@@ -236,7 +236,16 @@ function Invoke-WingetScan {
     try {
         $listRes = Invoke-WingetCapture -WingetArgs @('list', '--source', 'winget', '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
         if ($listRes.Code -eq 0) {
-            $installed = Convert-WingetList -Lines @($listRes.Output | ForEach-Object { "$_" })
+            $listLines = @($listRes.Output | ForEach-Object { "$_" })
+            if ((Find-TableHeader -Lines $listLines -Columns @('Name', 'Id', 'Version')) -ge 0) {
+                $installed = Convert-WingetList -Lines $listLines
+            } else {
+                # exit 0 but no recognizable table header: a localized (non-
+                # English) header or unexpected prose. Zero rows with an
+                # EMPTY error would silently report nothing fleet-wide - keep
+                # the failure visible instead.
+                $errorText = 'winget table header not recognized (unsupported locale?)'
+            }
         } elseif ($listRes.Code -eq 124) {
             # timeout: treat as failed scan (empty result set), keep going
             $errorText = "$(@($listRes.Output)[0])"
@@ -254,8 +263,8 @@ function Invoke-WingetScan {
             if ($errorText) { $errorText = "$errorText; " }
             $errorText += "$(@($upRes.Output)[0])"
         } else {
-            # exit code 0xffff already-up-to-date is not an error; others noted
-            if ($upRes.Code -ne -1) {
+            # exit -1 / 65535 (0xffff) already-up-to-date is not an error; others noted
+            if ($upRes.Code -ne -1 -and $upRes.Code -ne 65535) {
                 if ($errorText) { $errorText = "$errorText; " }
                 $errorText += "winget upgrade exit $($upRes.Code)"
             }
@@ -279,7 +288,9 @@ if (-not $NoCache -and (Test-Path $cacheFile)) {
         $age = (Get-Date) - (Get-Item $cacheFile).LastWriteTime
         # the cache must hold the row-list format; ignore anything else
         if ($age.TotalDays -lt 1 -and $cached -is [array] -and $cached.Count -gt 0) {
-            $cached | ConvertTo-Json -Depth 5 -Compress
+            # -InputObject keeps the array shape when it holds a single row
+            # (the pipeline operator would unroll it into a bare object)
+            ConvertTo-Json -InputObject @($cached) -Depth 5 -Compress
             exit 0
         }
     } catch { }
@@ -363,9 +374,12 @@ if ($rows.Count -eq 0) {
 
 try {
     if (-not (Test-Path $CacheDir)) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
-    $rows | ConvertTo-Json -Depth 5 | Set-Content -Path $cacheFile -Encoding UTF8
+    # -InputObject keeps the array shape when there is exactly one row
+    # (the pipeline operator would unroll it into a bare object)
+    ConvertTo-Json -InputObject @($rows) -Depth 5 | Set-Content -Path $cacheFile -Encoding UTF8
 } catch { }
 
 # single-line JSON array on stdout for the template section field
-$rows | ConvertTo-Json -Depth 5 -Compress
+# (-InputObject, not the pipeline: a 1-row array must stay an array)
+ConvertTo-Json -InputObject @($rows) -Depth 5 -Compress
 exit 0

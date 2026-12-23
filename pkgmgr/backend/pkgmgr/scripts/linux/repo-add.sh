@@ -36,14 +36,18 @@
 #
 # Idempotent: by default an already-registered repository is left
 # untouched; with "override": true pkgmgr's own config file is
-# rewritten (foreign configurations are never modified).
+# rewritten (foreign configurations are never modified). When pkgmgr's
+# own file exists but holds a DIFFERENT url than the definition, the
+# re-registration is refused with exit 1 unless override is set (a
+# server-side url edit must never be silently ignored).
 #
-# Exit codes (hard contract):
+# Exit codes (hard contract, aligned with repo-add.ps1 on Windows):
 #   0   success (repo registered; cache-refresh failures are logged only)
-#   1   failure (key fetch/dearmor/import, config write, manager call)
-#   2   unsupported/bad input (no python3, unparsable definition, unknown
-#       manager, missing url)
-#   3   unsafe repository name (only [A-Za-z0-9._-] is allowed)
+#   1   failure (key fetch/dearmor/import, config write, manager call,
+#       own registration with a different url and no override)
+#   2   bad input (no python3, unparsable definition, unknown manager,
+#       missing url, unsafe repository name (only [A-Za-z0-9._-]),
+#       unsafe url, unsafe extra_args token)
 #
 # STDOUT stays EMPTY (the deployment agent captures it); every diagnostic
 # goes to stderr and, when writable, to the log file. set -u but
@@ -166,10 +170,11 @@ IFS=$'\x1f' read -r NAME MANAGER URL KEY_URL SUITE COMPONENTS EXTRA_ARGS OVERRID
   <<<"$DEF_RAW"
 
 # the name is used inside file paths: only [A-Za-z0-9._-] is accepted
+# (exit 2 = bad input, the same code repo-add.ps1 uses for an unsafe name)
 case "$NAME" in
   ''|*[!A-Za-z0-9._-]*)
     log "unsafe repository name '$NAME' (only [A-Za-z0-9._-] allowed)"
-    exit 3
+    exit 2
     ;;
 esac
 
@@ -180,18 +185,44 @@ esac
 
 [ -n "$URL" ] || fail 2 "repository url is missing"
 
+# apt sources lines are whitespace-separated: a url containing whitespace
+# would corrupt the line (the suite/version fields would shift). Rejected
+# here, at the input-validation point (like the name check above).
+if [ "$MANAGER" = "apt" ]; then
+  case "$URL" in
+    *[[:space:]]*) fail 2 "apt repository url contains whitespace: '$URL'" ;;
+  esac
+fi
+
+# extra_args is word-split into manager CLIs (flatpak remote-add /
+# remote-modify): every token must be a plain --flag or --key=value token.
+# Anything else is an injection channel and aborts with exit 2.
+if [ -n "$EXTRA_ARGS" ]; then
+  for tok in $EXTRA_ARGS; do
+    if ! printf '%s' "$tok" | grep -Eq '^--[A-Za-z0-9-]+(=[A-Za-z0-9_.:/+=-]*)?$'; then
+      fail 2 "unsafe extra_args token '$tok' (only --flag or --key=value tokens are allowed)"
+    fi
+  done
+fi
+
 log "=== pkgmgr repo-add start (pid $$) name=$NAME manager=$MANAGER ==="
 
 # ------------------------------------------------- already-registered check
-# Prints "own" when pkgmgr's config file for this repository exists,
-# "foreign" when any other configuration references the same URL (a
-# hand-set-up repository pkgmgr must never touch), nothing when the
-# repository is not registered. Reads only; writes nothing.
+# Prints "own" when pkgmgr's config file for this repository exists AND
+# carries the definition's url, "own-mismatch" when pkgmgr's own file
+# exists but holds a different url (server-side url edits must surface,
+# not silently pass), "foreign" when any other configuration references
+# the same URL (a hand-set-up repository pkgmgr must never touch),
+# nothing when the repository is not registered. Reads only; writes nothing.
 already_registered() {
   case "$MANAGER" in
     apt)
       if [ -f "$APT_SOURCES_DIR/pkgmgr-$NAME.list" ]; then
-        printf 'own\n'
+        if grep -qF -- "$URL" "$APT_SOURCES_DIR/pkgmgr-$NAME.list" 2>/dev/null; then
+          printf 'own\n'
+        else
+          printf 'own-mismatch\n'
+        fi
         return 0
       fi
       if grep -rlF -- "$URL" "$APT_SOURCES_DIR" 2>/dev/null \
@@ -202,7 +233,11 @@ already_registered() {
       ;;
     pacman)
       if [ -f "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf" ]; then
-        printf 'own\n'
+        if grep -qF -- "$URL" "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf" 2>/dev/null; then
+          printf 'own\n'
+        else
+          printf 'own-mismatch\n'
+        fi
         return 0
       fi
       if grep -rlF -- "$URL" "$PACMAN_CONF_DIR" 2>/dev/null \
@@ -213,7 +248,11 @@ already_registered() {
       ;;
     dnf)
       if [ -f "$YUM_REPOS_DIR/pkgmgr-$NAME.repo" ]; then
-        printf 'own\n'
+        if grep -qF -- "$URL" "$YUM_REPOS_DIR/pkgmgr-$NAME.repo" 2>/dev/null; then
+          printf 'own\n'
+        else
+          printf 'own-mismatch\n'
+        fi
         return 0
       fi
       if grep -rlF -- "$URL" "$YUM_REPOS_DIR" 2>/dev/null \
@@ -234,6 +273,10 @@ already_registered() {
 }
 
 REG_STATE="$(already_registered)"
+if [ "$REG_STATE" = "own-mismatch" ] && [ -z "$OVERRIDE" ]; then
+  log "repository '$NAME' registered with a different URL - re-register/override required"
+  exit 1
+fi
 if [ -n "$REG_STATE" ] && [ -z "$OVERRIDE" ]; then
   log "repository '$NAME' already registered ($REG_STATE configuration) - leaving the existing configuration untouched (override to replace)"
   exit 0

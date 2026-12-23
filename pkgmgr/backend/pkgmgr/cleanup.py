@@ -25,7 +25,26 @@ logger = logging.getLogger("extensions.pkgmgr")
 
 # winget-generated package names all start with this prefix (services.py)
 PACKAGE_NAME_PREFIX = "PkgMgr "
+# persistent bootstrap packages (pkgmgr_setup) must NEVER be deleted:
+# new machines receive the collector through them
+BOOTSTRAP_PACKAGE_NAMES = (
+    "PkgMgr collector bootstrap [WIN]",
+    "PkgMgr collector bootstrap [LIN]",
+    "PkgMgr collector bootstrap [MAC]",
+)
 TERMINAL_JOB_STATES = ("done", "failed", "partial")
+
+# script/definition file names exactly as _store_script/_store_content
+# store them (WITH the per-OS subfolder prefix); repository definition
+# files are "pkgmgr-repo-<name>.json"
+SCRIPT_FILE_NAMES = (
+    "win/winget-runner.ps1",
+    "linux/runner.sh",
+    "macos/brew-runner.sh",
+    "win/repo-add.ps1",
+    "linux/repo-add.sh",
+)
+REPO_DEF_PREFIX = "pkgmgr-repo-"
 
 
 def cleanup_packages(retention_days=None, dry_run=False):
@@ -67,27 +86,45 @@ def cleanup_packages(retention_days=None, dry_run=False):
             stats["packages_deleted"] += len(pkgs)
 
     # 2. pkgmgr-named packages without any job row (orphans from older
-    #    installations or manual deletion of jobs)
+    #    installations or manual deletion of jobs); the persistent
+    #    collector bootstrap packages are excluded - deleting them would
+    #    silently stop new machines from receiving the collector
     referenced = set(
         PkgJob.objects.values_list("deployment_packages__id", flat=True)
     )
-    jobless = Package.objects.filter(name__startswith=PACKAGE_NAME_PREFIX).exclude(
-        id__in=referenced
+    jobless = (
+        Package.objects.filter(name__startswith=PACKAGE_NAME_PREFIX)
+        .exclude(name__in=BOOTSTRAP_PACKAGE_NAMES)
+        .exclude(id__in=referenced)
     )
     for package in jobless:
-        # the core stores date_created on packages
+        # the core stores date_created on packages; a package with no
+        # usable date is NEVER deleted (skip + log) - deleting on a
+        # missing date would remove fresh packages
         created = getattr(package, "date_created", None)
-        if created and created >= cutoff:
+        if not created:
+            logger.warning(
+                "pkgmgr cleanup: package %s (%s) has no date_created, "
+                "skipping retention deletion",
+                package.id,
+                package.name,
+            )
+            continue
+        if created >= cutoff:
             continue
         if not dry_run:
             package.delete()
         stats["packages_deleted"] += 1
 
     # 3. orphaned script file entries (not referenced by any action, older
-    #    than 1h so in-flight transactions are never touched)
+    #    than 1h so in-flight transactions are never touched): match the
+    #    exact stored names (with subfolder prefix) plus every repo
+    #    definition file ("pkgmgr-repo-<name>.json")
+    from django.db.models import Q
+
     orphan_cutoff = timezone.now() - timedelta(hours=1)
     orphans = FileManager.objects.filter(
-        name__in=("winget-runner.ps1", "runner.sh", "brew-runner.sh"),
+        Q(name__in=SCRIPT_FILE_NAMES) | Q(name__startswith=REPO_DEF_PREFIX),
         created_at__lt=orphan_cutoff,
     ).exclude(id__in=DeploymentAction.objects.values_list("file_id", flat=True))
     if dry_run:

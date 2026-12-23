@@ -192,6 +192,17 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("day of month must be between 1 and 31")
         return value
 
+    def validate_auto_upgrade_scope_ids(self, value):
+        if value is None:
+            return []
+        if not isinstance(value, list) or not all(
+            isinstance(i, int) and not isinstance(i, bool) for i in value
+        ):
+            raise serializers.ValidationError(
+                "auto_upgrade_scope_ids must be a list of integers (empty allowed)"
+            )
+        return value
+
     def validate_disabled_managers(self, value):
         if value is None:
             return []

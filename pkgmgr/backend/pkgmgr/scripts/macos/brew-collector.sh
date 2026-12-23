@@ -164,8 +164,12 @@ run_timed() {
     pid=$!
     (
         sleep "$secs"
-        : >"$TIMEOUT_FLAG"
-        kill -TERM -- "-$pid" 2>/dev/null    # child AND descendants
+        # kill first, flag second - and only when the target group was
+        # actually still there to kill: a command finishing exactly at the
+        # deadline must not be misreported as a timeout (124)
+        if kill -TERM -- "-$pid" 2>/dev/null; then
+            : >"$TIMEOUT_FLAG"
+        fi
         sleep 1
         kill -KILL -- "-$pid" 2>/dev/null
     ) &
@@ -173,8 +177,11 @@ run_timed() {
     set +m
     wait "$pid"
     rc=$?
-    # stop the watchdog (and its sleep) before it can fire
+    # stop the watchdog (and its sleep) before it can fire: kill its whole
+    # process group AND pkill -P its children (belt and braces - the sleep
+    # child must never be left orphaned when the group kill does not apply)
     kill -KILL -- "-$wdpid" 2>/dev/null
+    pkill -KILL -P "$wdpid" 2>/dev/null
     wait "$wdpid" 2>/dev/null
     if [ -e "$TIMEOUT_FLAG" ]; then
         rm -f "$TIMEOUT_FLAG"

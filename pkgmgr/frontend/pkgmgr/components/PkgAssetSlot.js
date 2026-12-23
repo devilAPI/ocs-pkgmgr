@@ -3,7 +3,7 @@
 //
 // The platform has no extension slot for whole tabs on the asset detail page
 // (see docs/FINDINGS.md), so the tab is built without touching core:
-// plugin.js injects a synthetic "Package managers" category into the
+// lib/detailTab.js injects a synthetic "Package managers" category into the
 // categories/ response for the Detail page; core then renders a real b-tab
 // for it. This component is still mounted through the
 // inventory.asset.detail.afterAccountInfo slot (inside category 1), locates
@@ -19,6 +19,11 @@ export async function createComponent(api) {
 
 	const CATEGORY_NAME = "Package managers"
 
+	// safety cap for the pagination loop below; a machine reporting more
+	// than this is pathological, and unbounded DOM growth is worse than
+	// a truncated table
+	const MAX_INSTALLED_ROWS = 10000
+
 	return {
 		name: "PkgAssetSlot",
 
@@ -29,7 +34,18 @@ export async function createComponent(api) {
 		},
 
 		watch: {
-			assetId: { immediate: true, handler: "load" },
+			assetId: {
+				immediate: true,
+				// re-locate the pane on every navigation: the Detail page may
+				// rebuild its tab tree, and a stale (detached) pane element
+				// would make the teleport render into a dead DOM node
+				handler() {
+					this.paneEl = null
+					this.locateTries = 0
+					this.locateTab()
+					this.load()
+				},
+			},
 		},
 
 		data() {
@@ -49,11 +65,8 @@ export async function createComponent(api) {
 				paneEl: null,
 				locateTimer: null,
 				locateTries: 0,
+				fallbackWarned: false,
 			}
-		},
-
-		mounted() {
-			this.locateTab()
 		},
 
 		beforeUnmount() {
@@ -76,29 +89,71 @@ export async function createComponent(api) {
 			},
 
 			locateTab() {
-				if (this.paneEl || this.locateTries >= 20) return
+				if (this.paneEl && this.paneEl.isConnected) return
+				this.paneEl = null
+
+				if (this.locateTries >= 20) {
+					// stop polling; surface once so ops can see why the
+					// section renders at the bottom instead of in its tab
+					if (!this.fallbackWarned) {
+						this.fallbackWarned = true
+						console.warn(
+							"[pkgmgr] asset detail tab pane not found; rendering inline"
+						)
+					}
+					return
+				}
+
 				try {
 					const title = this.categoryTitle()
-					const links = document.querySelectorAll(".nav-pills .nav-link")
+					// our synthetic category always sorts last (id 9000),
+					// so scan from the end; if an admin ever creates a real
+					// category with the same name, theirs is found first
+					// and skipped below
+					const links = Array.from(
+						document.querySelectorAll(".nav-pills .nav-link")
+					).reverse()
 					for (const link of links) {
 						if ((link.textContent || "").trim() !== title) continue
 						const pane = document.getElementById(
 							link.getAttribute("aria-controls") || ""
 						)
-						if (pane) {
-							pane.classList.add("pkgmgr-ext-pane")
-							this.paneEl = pane
-						}
+						if (!pane) continue
+						// never claim a real category's pane: core renders
+						// actual inventory sections (.detail-section) there,
+						// our synthetic category only ever contains the
+						// "no inventory" fallback alert
+						if (pane.querySelector(".detail-section")) continue
+						pane.classList.add("pkgmgr-ext-pane")
+						this.paneEl = pane
 						break
 					}
 				} catch (e) {
 					/* keep inline fallback */
 				}
+
 				if (!this.paneEl) {
 					// the detail page may still be loading its categories
 					this.locateTries++
+					clearTimeout(this.locateTimer)
 					this.locateTimer = setTimeout(() => this.locateTab(), 500)
 				}
+			},
+
+			async fetchInstalled(assetId) {
+				let res = await this.$api.generic.get("/pkgmgr/installed/", {
+					asset: assetId,
+					limit: 500,
+				})
+				let rows = res?.results ?? res ?? []
+				// machines can report far more than one page (a pacman/apt
+				// host easily has 1000+ packages); a truncated list would
+				// silently hide pending upgrades from "Upgrade all"
+				while (res?.next && rows.length < MAX_INSTALLED_ROWS) {
+					res = await this.$api.generic.get(res.next)
+					rows = rows.concat(res?.results ?? [])
+				}
+				return rows
 			},
 
 			async load() {
@@ -106,14 +161,13 @@ export async function createComponent(api) {
 				this.loading = true
 				this.errored = false
 				try {
-					this.state = await this.$api.generic.get("/pkgmgr/machines/", {
-						asset: this.assetId,
-					}).then((r) => (r?.results ?? r ?? [])[0] ?? null)
-					const res = await this.$api.generic.get("/pkgmgr/installed/", {
-						asset: this.assetId,
-						limit: 500,
-					})
-					const rows = res?.results ?? res ?? []
+					const [state, rows] = await Promise.all([
+						this.$api.generic
+							.get("/pkgmgr/machines/", { asset: this.assetId })
+							.then((r) => (r?.results ?? r ?? [])[0] ?? null),
+						this.fetchInstalled(this.assetId),
+					])
+					this.state = state
 					this.installed = rows.filter((r) => !r.is_upgradable)
 					this.upgradable = rows.filter((r) => r.is_upgradable)
 				} catch (e) {

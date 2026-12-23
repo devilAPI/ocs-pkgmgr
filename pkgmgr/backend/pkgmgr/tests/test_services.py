@@ -636,3 +636,186 @@ class TestSecurityHardening:
         assert not PkgInstalled.objects.filter(
             asset=asset, package_identifier__contains="evil"
         ).exists()
+
+
+class TestReviewedFixes:
+    """Regression tests for the reviewed fix set."""
+
+    def test_retry_propagates_manager(self, db, user, assets, rf, monkeypatch):
+        """B1: a retried job keeps the original job's provider."""
+        from extensions.pkgmgr import views as pkg_views
+        from extensions.pkgmgr.models import PkgJob
+
+        old = PkgJob.objects.create(
+            type="install",
+            package_id="vim",
+            manager="apt",
+            target_type="machine",
+            target_ids=[assets[0].id],
+            asset_ids=[assets[0].id],
+            status="failed",
+        )
+        # package building (script file storage) and object lookup are not
+        # under test here: patch them away so the action runs bare
+        monkeypatch.setattr(pkg_views, "_build_and_assign", lambda job, request: None)
+
+        request = rf.post("/jobs/{}/retry/".format(old.id))
+        request.user = user
+        view = pkg_views.PkgJobViewSet()
+        monkeypatch.setattr(view, "get_object", lambda: old)
+        response = view.retry(request)
+        assert response.status_code == 201, response.data
+        new_job = PkgJob.objects.exclude(id=old.id).get()
+        assert new_job.manager == "apt"
+        assert new_job.type == "install"
+        assert new_job.package_id == "vim"
+
+    def test_settings_scope_ids_validator(self, db):
+        """S2: auto_upgrade_scope_ids must be a list of ints (empty ok)."""
+        from extensions.pkgmgr.serializers import PkgSettingsSerializer
+
+        ser = PkgSettingsSerializer(data={"auto_upgrade_scope_ids": "not-a-list"})
+        assert not ser.is_valid()
+        assert "auto_upgrade_scope_ids" in ser.errors
+
+        ser = PkgSettingsSerializer(data={"auto_upgrade_scope_ids": [1, "two"]})
+        assert not ser.is_valid()
+        assert "auto_upgrade_scope_ids" in ser.errors
+
+        ser = PkgSettingsSerializer(data={"auto_upgrade_scope_ids": [1, True]})
+        assert not ser.is_valid()
+
+        for valid in ([], [1, 2, 3]):
+            ser = PkgSettingsSerializer(
+                data={"auto_upgrade_scope_ids": valid}
+            )
+            assert ser.is_valid(), ser.errors
+            assert ser.validated_data["auto_upgrade_scope_ids"] == valid
+
+    def test_ingestion_long_manager_truncated_consistently(self, assets):
+        """S4: the prune exclusion must use the same truncated manager
+        value as the stored row, so a rescan never deletes it."""
+        long_manager = "a" * 30  # model column truncates at 16
+        rows = [
+            {
+                "id": "vim",
+                "name": "vim",
+                "version": "1.0",
+                "is_upgradable": False,
+                "source": "repo",
+                "manager": long_manager,
+                "scope": "machine",
+                "pm_available": "True",
+                "pm_version": "3.0",
+                "error": "",
+            }
+        ]
+        ingest_asset(assets[0], rows=rows)
+        assert (
+            PkgInstalled.objects.filter(
+                asset=assets[0], manager="a" * 16, package_identifier="vim"
+            ).count()
+            == 1
+        )
+        # second scan: the freshly-stored row must survive the prune
+        ingest_asset(assets[0], rows=rows)
+        assert (
+            PkgInstalled.objects.filter(
+                asset=assets[0], manager="a" * 16, package_identifier="vim"
+            ).count()
+            == 1
+        )
+
+    def test_ingestion_caps_last_payload(self, assets):
+        """S4: a huge agent payload is stored truncated, bounded in size."""
+        import json as json_mod
+
+        big_rows = [
+            {
+                "id": f"pkg-{i}",
+                "name": "x" * 500,
+                "version": "1.0",
+                "manager": "apt",
+                "pm_available": "True",
+                "pm_version": "3.0",
+            }
+            for i in range(500)
+        ]
+        state = ingest_asset(assets[0], rows=big_rows)
+        assert state.last_payload.get("truncated") is True
+        assert 0 < len(state.last_payload["rows"]) < len(big_rows)
+        assert (
+            len(json_mod.dumps(state.last_payload).encode("utf-8")) <= 64 * 1024
+        )
+
+    def test_upgrade_all_close_list_fits_command_limit(self, assets, db):
+        """S5: an over-long fleet-wide close list is truncated to the
+        200-char budget instead of failing the command build."""
+        from extensions.pkgmgr.models import PkgPackage
+
+        for i in range(15):
+            PkgPackage.objects.create(
+                package_id=f"pkg-{i}",
+                close_before_install=True,
+                process_list=f"some-service-name-{i}",
+            )
+        job = create_job("upgrade_all", "", "machine", [assets[0].id])
+        cmd = runner_command(job, "LIN")
+        assert len(cmd) <= 200
+        assert "-StopServices" in cmd
+        # names are kept greedily in order while they fit
+        assert "some-service-name-0" in cmd
+
+    def test_close_processes_respects_job_manager(self, assets, db):
+        """S5: the catalog lookup for the close list is filtered by the
+        job's provider - another provider's entry must not win."""
+        from extensions.pkgmgr.models import PkgPackage
+        from extensions.pkgmgr.services import _close_processes_for
+
+        PkgPackage.objects.create(
+            package_id="firefox",
+            manager="flatpak",
+            close_before_install=True,
+            process_list="firefox",
+        )
+        PkgPackage.objects.create(
+            package_id="firefox",
+            manager="apt",
+            close_before_install=False,
+            process_list="firefox-bin",
+        )
+        job = create_job("install", "firefox", "machine", [assets[0].id])
+        job.manager = "apt"
+        job.save()
+        # apt's catalog entry says no close -> empty list, even though the
+        # flatpak entry is flagged
+        assert _close_processes_for(job) == []
+        job.manager = "flatpak"
+        job.save()
+        assert _close_processes_for(job) == ["firefox"]
+
+    def test_cleanup_keeps_bootstrap_packages(self, db):
+        """S3: the persistent collector bootstrap packages are never
+        removed by the retention cleanup."""
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from deployment.package.models import Package
+        from extensions.pkgmgr.cleanup import cleanup_packages
+
+        for name, os_key in (
+            ("PkgMgr collector bootstrap [WIN]", "WIN"),
+            ("PkgMgr collector bootstrap [LIN]", "LIN"),
+            ("PkgMgr collector bootstrap [MAC]", "MAC"),
+        ):
+            package = Package.objects.create(name=name, target_os=os_key)
+            # old + jobless: exactly what the retention pass deletes
+            Package.objects.filter(id=package.id).update(
+                date_created=timezone.now() - timedelta(days=400)
+            )
+        cleanup_packages(retention_days=14)
+        assert Package.objects.filter(
+            name__startswith="PkgMgr collector bootstrap"
+        ).count() == 3
+

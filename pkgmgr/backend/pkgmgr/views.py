@@ -18,6 +18,7 @@ from filemanager.models import FileManager
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.filters import OrderingFilter, SearchFilter
+from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -46,6 +47,7 @@ from .services import (
     brew_index_path,
     build_deployment_packages,
     build_repository_rollout,
+    group_assets_by_os,
     upstream_search,
     create_job,
     refresh_job_status,
@@ -131,6 +133,21 @@ def _fail_job(job, message, status_code=400):
     return Response({"detail": str(message)}, status_code)
 
 
+def _runner_entries_for(asset_ids):
+    """Store only the runner scripts the job's target OSes need.
+
+    The OS grouping is the same one build_deployment_packages uses, so
+    exactly the runners whose OS group has at least one target asset are
+    stored (instead of all three on every job build).
+    """
+    groups = group_assets_by_os(asset_ids)
+    return {
+        os_key: _store_script(file_name)
+        for os_key, file_name in RUNNER_FILES.items()
+        if groups.get(os_key)
+    }
+
+
 def _build_and_assign(job, request):
     """Create the deployment package for a job; on failure mark it failed.
 
@@ -139,10 +156,7 @@ def _build_and_assign(job, request):
     if not job.asset_ids:
         return _fail_job(job, "no machines resolve for this target")
     try:
-        file_entries = {
-            os_key: _store_script(file_name)
-            for os_key, file_name in RUNNER_FILES.items()
-        }
+        file_entries = _runner_entries_for(job.asset_ids)
         build_deployment_packages(job, file_entries)
     except ValueError as exc:
         # unsafe tokens / command over-long: operator-fixable input
@@ -151,6 +165,17 @@ def _build_and_assign(job, request):
         logger.exception("winget job %s: package creation failed", job.id)
         return _fail_job(job, "package creation failed; see server logs", 500)
     return None
+
+
+class BoundedLimitOffsetPagination(LimitOffsetPagination):
+    """LimitOffsetPagination with an upper bound on the limit param.
+
+    The frontend always passes explicit limit/offset and follows res.next
+    (unchanged LimitOffsetPagination semantics); the bound keeps direct
+    API calls from pulling unbounded responses.
+    """
+
+    max_limit = 10000
 
 
 class PkgPackageViewSet(viewsets.ModelViewSet):
@@ -165,6 +190,7 @@ class PkgPackageViewSet(viewsets.ModelViewSet):
 class PkgMachineStateViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [DefaultModelPermissions]
     serializer_class = PkgMachineStateSerializer
+    pagination_class = BoundedLimitOffsetPagination
     filter_backends = [SearchFilter, OrderingFilter]
     search_fields = ["asset__name"]
     ordering_fields = ["last_scan", "pending_upgrade_count"]
@@ -181,6 +207,7 @@ class PkgMachineStateViewSet(viewsets.ReadOnlyModelViewSet):
 class PkgInstalledViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [DefaultModelPermissions]
     serializer_class = PkgInstalledSerializer
+    pagination_class = BoundedLimitOffsetPagination
     filter_backends = [SearchFilter, OrderingFilter]
     search_fields = ["package_identifier", "name", "asset__name"]
     ordering_fields = ["package_identifier", "name", "last_seen", "installed_version"]
@@ -290,6 +317,10 @@ class PkgJobViewSet(viewsets.ModelViewSet):
         job = PkgJob.objects.create(
             type=old.type,
             package_id=old.package_id,
+            # keep the original provider: without it a retried Linux job
+            # re-probes managers and could install a DIFFERENT provider's
+            # package with the same id
+            manager=old.manager,
             target_type="machine",
             target_ids=old.asset_ids,
             created_by=request.user if request.user.is_authenticated else None,
@@ -393,25 +424,53 @@ class PkgRepositoryViewSet(viewsets.ModelViewSet):
     queryset = PkgRepository.objects.all()
 
 
+class RolloutPermissions(DefaultModelPermissions):
+    """Model permissions mapping POST to the dedicated rollout perm.
+
+    PkgRepository defines the "rollout_pkgrepository" permission; rolling
+    out is not a repository-create action, so POST must not require
+    add_pkgrepository (which the default mapping would demand).
+    """
+
+    perms_map = {
+        "GET": ["%(app_label)s.view_%(model_name)s"],
+        "OPTIONS": ["%(app_label)s.view_%(model_name)s"],
+        "HEAD": ["%(app_label)s.view_%(model_name)s"],
+        "POST": ["%(app_label)s.rollout_%(model_name)s"],
+        "PUT": ["%(app_label)s.change_%(model_name)s"],
+        "PATCH": ["%(app_label)s.change_%(model_name)s"],
+        "DELETE": ["%(app_label)s.delete_%(model_name)s"],
+    }
+
+
 class PkgmgrRepoRolloutView(APIView):
     """Roll out (register) custom repositories on target machines.
 
     Body: {"repo_ids": [...], "target_type": "machine|tag|multi_tag|all",
-    "target_ids": [...], "override": false} - "all" ignores target_ids
-    and targets every machine of the repository's OS. This is also the
-    "re-register on all clients" action. override (default false) must
-    be set explicitly to replace a repository configuration that a
-    client already has; without it, clients that already have the repo
-    are left untouched.
+    "target_ids": [...], "override": false} - "all" ignores target_ids and
+    resolves every machine in the inventory; each repository is then only
+    delivered to machines of its own OS (per-repo OS grouping in
+    build_repository_rollout). This is also the "re-register on all
+    clients" action. override (default false) must be set explicitly to
+    replace a repository configuration that a client already has; without
+    it, clients that already have the repo are left untouched.
     """
 
-    permission_classes = [DefaultModelPermissions]
-    queryset = PkgRepository.objects.all()  # POST -> add_pkgrepository
+    permission_classes = [RolloutPermissions]
+    queryset = PkgRepository.objects.all()  # POST -> rollout_pkgrepository
 
     def post(self, request):
         repo_ids = request.data.get("repo_ids") or []
+        if not isinstance(repo_ids, list) or not all(
+            isinstance(t, int) and not isinstance(t, bool) for t in repo_ids
+        ):
+            # id__in below must never raise into a 500
+            return Response({"repo_ids": ["must be a list of integers"]}, 400)
         target_type = request.data.get("target_type") or "machine"
-        override = bool(request.data.get("override", False))
+        # explicit coercion: bool("false") is True, which would silently
+        # re-register every client that already has the repository
+        override_raw = request.data.get("override", False)
+        override = override_raw is True or override_raw == "true" or override_raw == 1
         if target_type not in ("machine", "tag", "multi_tag", "all"):
             return Response(
                 {"target_type": ["must be machine, tag, multi_tag or all"]}, 400
@@ -480,7 +539,7 @@ class PkgmgrDashboardView(APIView):
     queryset = PkgMachineState.objects.all()
 
     def get(self, request):
-        machines = PkgMachineState.objects.all()
+        machines = PkgMachineState.objects.select_related("asset").all()
 
         # machines by pending-update bucket; "unavailable" (no package
         # manager) is NOT a bucket here - those machines are counted in
@@ -515,8 +574,10 @@ class PkgmgrDashboardView(APIView):
         # that actually reported something
         winget_settings = PkgSettings.load()
         disabled = set(winget_settings.disabled_managers or [])
-        present = set(PkgInstalled.objects.values_list("manager", flat=True))
-        present.update(machines.values_list("manager", flat=True))
+        present = set(
+            PkgInstalled.objects.values_list("manager", flat=True).distinct()
+        )
+        present.update(machines.values_list("manager", flat=True).distinct())
         present.discard("")
         managers = [m for m in MANAGER_ORDER if m not in disabled]
         managers_with_data = [m for m in managers if m in present]
@@ -738,6 +799,9 @@ class PkgmgrIngestView(APIView):
 
     def post(self, request):
         asset_id = request.data.get("asset")
+        if not isinstance(asset_id, int) or isinstance(asset_id, bool):
+            # filter(id=...) below must never raise into a 500
+            return Response({"asset": ["must be an integer (asset id)"]}, 400)
         asset = InventoryBase.objects.filter(id=asset_id).first()
         if not asset:
             return Response({"asset": ["not found"]}, 404)

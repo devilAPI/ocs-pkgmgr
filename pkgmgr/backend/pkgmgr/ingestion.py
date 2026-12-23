@@ -10,11 +10,13 @@ every row by the collectors (scripts/win, scripts/linux, scripts/macos).
 This module turns those rows into PkgMachineState + PkgInstalled entries.
 """
 
+import json
 import logging
 import re
 
 from asset.inventory_base.models import InventoryBase
 from asset.inventory_section.models import InventorySection
+from django.db import transaction
 from django.utils import timezone
 from inventory.section.models import Section
 
@@ -27,6 +29,10 @@ logger = logging.getLogger("extensions.pkgmgr")
 # builder validates again before anything executes, but the catalog must
 # not be pollutable in the first place.
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._+:~-]{1,255}$")
+
+# serialized last_payload larger than this is stored truncated so a
+# hostile agent cannot bloat the DB on every scan
+MAX_LAST_PAYLOAD_BYTES = 64 * 1024
 
 SECTION_NAMES = ("PkgMgr WIN", "PkgMgr LIN", "PkgMgr MAC")
 SECTION_NAME = SECTION_NAMES[0]  # compat alias
@@ -95,6 +101,34 @@ def upsert_catalog_entry(entry):
     return pkg
 
 
+def _capped_last_payload(rows):
+    """Serialize the scan rows for state.last_payload, capped in size.
+
+    A hostile agent can report arbitrarily many/large rows; a payload
+    beyond MAX_LAST_PAYLOAD_BYTES is stored as the leading rows that fit
+    plus a "truncated" marker, so the DB row stays bounded per scan.
+    """
+    payload = {"rows": rows}
+    try:
+        if len(json.dumps(payload).encode("utf-8")) <= MAX_LAST_PAYLOAD_BYTES:
+            return payload
+    except (TypeError, ValueError):
+        return {"rows": [], "truncated": True}
+    kept, used = [], 0
+    # headroom for the wrapper keys ("rows": [...], "truncated": true)
+    row_budget = MAX_LAST_PAYLOAD_BYTES - 512
+    for row in rows:
+        try:
+            size = len(json.dumps(row).encode("utf-8")) + 1  # comma/bracket
+        except (TypeError, ValueError):
+            break
+        if used + size > row_budget:
+            break
+        kept.append(row)
+        used += size
+    return {"rows": kept, "truncated": True}
+
+
 def ingest_asset(asset, rows=None):
     """Update PkgMachineState and PkgInstalled for one asset.
 
@@ -123,7 +157,7 @@ def ingest_asset(asset, rows=None):
     state.manager = manager
     state.pm_version = pm_version
     state.last_error = error
-    state.last_payload = {"rows": rows}
+    state.last_payload = _capped_last_payload(rows)
     state.last_scan = timezone.now()
 
     seen_ids = set()
@@ -138,27 +172,32 @@ def ingest_asset(asset, rows=None):
             catalog[row.get("id")] = pkg
     package_rows = [r for r in package_rows if r.get("id") in catalog]
 
-    for row in package_rows:
-        pid = row.get("id")
-        if not pid:
-            continue
-        seen_ids.add((row.get("manager", ""), pid))
-        scope = str(row.get("scope", ""))[:16]
-        PkgInstalled.objects.update_or_create(
-            asset=asset,
-            manager=str(row.get("manager", ""))[:16],
-            package_identifier=pid,
-            defaults={
-                "source": str(row.get("source", ""))[:64],
-                "package": catalog.get(pid),
-                "name": (row.get("name") or "")[:255],
-                "installed_version": (row.get("version") or "")[:128],
-                "available_version": (row.get("available_version") or "")[:128],
-                "is_upgradable": _as_bool(row.get("is_upgradable", False)),
-                "scope": scope,
-                "user_scope_only": scope == "user",
-            },
-        )
+    with transaction.atomic():
+        for row in package_rows:
+            pid = row.get("id")
+            if not pid:
+                continue
+            # truncate once and use the same value for the prune exclusion and
+            # the stored row: an untruncated seen_ids value would let the
+            # exclusion miss the freshly-stored row and delete it
+            row_manager = str(row.get("manager", ""))[:16]
+            seen_ids.add((row_manager, pid))
+            scope = str(row.get("scope", ""))[:16]
+            PkgInstalled.objects.update_or_create(
+                asset=asset,
+                manager=row_manager,
+                package_identifier=pid,
+                defaults={
+                    "source": str(row.get("source", ""))[:64],
+                    "package": catalog.get(pid),
+                    "name": (row.get("name") or "")[:255],
+                    "installed_version": (row.get("version") or "")[:128],
+                    "available_version": (row.get("available_version") or "")[:128],
+                    "is_upgradable": _as_bool(row.get("is_upgradable", False)),
+                    "scope": scope,
+                    "user_scope_only": scope == "user",
+                },
+            )
 
     # prune rows not present in this scan: keep only the exact
     # (manager, package id) pairs reported by this scan

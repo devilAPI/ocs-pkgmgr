@@ -21,25 +21,49 @@ TASK_NAME = "pkgmgrAutoUpgrade"
 # large fleets (one package + one Result row per target)
 CHUNK_SIZE = 500
 
+# re-entrancy lock: overlapping scheduler runs (stale row + manual "Run
+# now", or two schedulers) must not double-create upgrade jobs. The TTL
+# is a failsafe for a run dying without reaching the finally release.
+AUTO_UPGRADE_LOCK_KEY = "pkgmgr_auto_upgrade_running"
+AUTO_UPGRADE_LOCK_TTL = 6 * 3600
+
 
 def run_auto_upgrade():
     """Find machines with pending upgrades in the configured scope, create
     upgrade_all jobs and their deployment packages.
 
+    Re-entrancy: a cache lock guards the run; a second invocation while
+    one is running logs and returns immediately.
+
     Failsafe: every chunk is built independently and an error marks only
     that chunk's job failed; the task never raises to the scheduler.
     """
-    from asset.asset_group.models import AssetGroup
-
-    from .ingestion import ingest_all_stale, prune_stale
-    from .models import PkgJob, PkgMachineState, PkgSettings
-    from .services import build_deployment_packages
-    from .views import RUNNER_FILES, _store_script
+    from .models import PkgSettings
 
     settings = PkgSettings.load()
     if not settings.auto_upgrade_enabled:
         logger.info("pkgmgr auto-upgrade disabled, skipping")
         return {"created": 0, "skipped": "disabled"}
+
+    from django.core.cache import cache
+
+    if not cache.add(AUTO_UPGRADE_LOCK_KEY, 1, AUTO_UPGRADE_LOCK_TTL):
+        logger.info("pkgmgr auto-upgrade: another run holds the lock, skipping")
+        return {"created": 0, "skipped": "already running"}
+    try:
+        return _run_auto_upgrade_locked(settings)
+    finally:
+        cache.delete(AUTO_UPGRADE_LOCK_KEY)
+
+
+def _run_auto_upgrade_locked(settings):
+    """Body of run_auto_upgrade, executed under the re-entrancy lock."""
+    from asset.asset_group.models import AssetGroup
+
+    from .ingestion import ingest_all_stale, prune_stale
+    from .models import PkgJob, PkgMachineState
+    from .services import build_deployment_packages
+    from .views import _runner_entries_for
 
     # refresh inventory-derived pending state first; drop stale rows
     ingest_all_stale()
@@ -54,10 +78,20 @@ def run_auto_upgrade():
     ).select_related("asset")
     if settings.auto_upgrade_scope_type in ("tag", "multi_tag"):
         group_ids = settings.auto_upgrade_scope_ids or []
-        allowed = set(
-            AssetGroup.objects.filter(id__in=group_ids)
-            .values_list("assets__id", flat=True)
-        )
+        try:
+            allowed = set(
+                AssetGroup.objects.filter(id__in=group_ids)
+                .values_list("assets__id", flat=True)
+            )
+        except Exception:
+            # a corrupt settings row must not crash every scheduled run:
+            # fail closed (skip the run) rather than upgrade nothing
+            logger.exception(
+                "pkgmgr auto-upgrade: could not resolve the asset-group "
+                "scope %r; skipping this run",
+                group_ids,
+            )
+            return {"created": 0, "skipped": "scope resolution failed"}
         states = [s for s in states if s.asset_id in allowed]
 
     targets = [s.asset_id for s in states]
@@ -76,10 +110,7 @@ def run_auto_upgrade():
             status="pending",
         )
         try:
-            file_entries = {
-                os_key: _store_script(file_name)
-                for os_key, file_name in RUNNER_FILES.items()
-            }
+            file_entries = _runner_entries_for(job.asset_ids)
             build_deployment_packages(job, file_entries)
             created += 1
             created_jobs.append(job)

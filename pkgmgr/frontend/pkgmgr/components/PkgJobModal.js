@@ -1,6 +1,7 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
+	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
 
 	return {
 		name: "PkgJobModal",
@@ -36,7 +37,6 @@ export async function createComponent(api) {
 
 		computed: {
 			closeProcessesToConfirm() {
-				if (this.type === "upgrade_all") return this.knownCloseProcesses
 				return this.knownCloseProcesses
 			},
 			title() {
@@ -66,25 +66,34 @@ export async function createComponent(api) {
 			async loadTargets() {
 				this.loading = true
 				try {
+					const route =
+						this.targetType === "machine" ? "/asset/bases/" : "/asset/groups/"
+					// follow the API's pagination (res.next) so machines
+					// beyond the first 500 stay targetable; the cap keeps
+					// huge fleets from hammering the browser
+					let offset = 0
+					let rows = []
+					for (;;) {
+						const res = await this.$api.generic.get(route, {
+							limit: 500,
+							offset,
+						})
+						const results = res?.results ?? res ?? []
+						rows = rows.concat(results)
+						if (!res?.next || !results.length || rows.length >= 2000) break
+						offset += results.length
+					}
+					const mapped = rows.slice(0, 2000).map((t) => ({
+						id: t.id,
+						label: t.name,
+					}))
 					if (this.targetType === "machine") {
-						const res = await this.$api.generic.get("/asset/bases/", {
-							limit: 500,
-						})
-						this.assets = (res?.results ?? res ?? []).map((a) => ({
-							id: a.id,
-							label: a.name,
-						}))
+						this.assets = mapped
 					} else {
-						const res = await this.$api.generic.get("/asset/groups/", {
-							limit: 500,
-						})
-						this.groups = (res?.results ?? res ?? []).map((g) => ({
-							id: g.id,
-							label: g.name,
-						}))
+						this.groups = mapped
 					}
 				} catch (e) {
-					this.errormsg = e.message
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
 					this.loading = false
@@ -111,9 +120,7 @@ export async function createComponent(api) {
 					this.visible = false
 					this.$router.push({ path: "/pkgmgr", query: { tab: "jobs" } })
 				} catch (e) {
-					this.errormsg = e.response?.data
-						? JSON.stringify(e.response.data)
-						: e.message
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
 					this.loading = false

@@ -24,8 +24,8 @@
 #
 # Manager resolution for Install/Upgrade: -Manager if given, else probe in the
 # order apt, dnf, pacman, flatpak, snap, pkg, brew (apt-cache policy -> apt;
-# dnf info; pacman -Si; flatpak info; snap info; pkg info; brew info). For
-# UpgradeAll the first installed manager in the same order wins.
+# dnf info; pacman -Si; flatpak remote-info flathub; snap info; pkg info;
+# brew info). For UpgradeAll the first installed manager in the same order wins.
 #
 # Uninstall/Reinstall: -Manager if given, else the first manager (same probe
 # order apt, dnf, pacman, flatpak, snap, pkg, brew) that has the package
@@ -121,8 +121,9 @@ exec 2>>"$LOG_FILE"
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE"; }
 
-# purge action logs older than the retention window
-if [ "$LOG_FILE" != "/dev/null" ]; then
+# purge action logs older than the retention window (only when the log
+# directory is actually writable - the purge needs write access to delete)
+if [ -w "$LOG_DIR" ]; then
   find "$LOG_DIR" -maxdepth 1 -type f -name 'pkgmgr-action-*.log' \
     -mtime +"$((RETENTION_DAYS - 1))" -delete 2>/dev/null
 fi
@@ -287,6 +288,16 @@ probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
     apt)
       command -v apt-cache >/dev/null 2>&1 || return 1
       out=$(tmo "$PROBE_TIMEOUT" apt-cache policy "$pid"); rc=$?
+      # apt-cache policy exits 0 even for unknown ids - judge the OUTPUT,
+      # not the exit code: the package is known only when a candidate is
+      # listed (unknown ids print no "Candidate:" line at all)
+      if [ $rc -eq 0 ]; then
+        if printf '%s\n' "$out" | grep -q 'Candidate:'; then
+          rc=0
+        else
+          rc=1
+        fi
+      fi
       ;;
     dnf)
       out=$(tmo "$PROBE_TIMEOUT" dnf info "$pid"); rc=$?
@@ -300,7 +311,10 @@ probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
       fi
       ;;
     flatpak)
-      out=$(tmo "$PROBE_TIMEOUT" flatpak info "$pid"); rc=$?
+      # `flatpak info` only knows INSTALLED apps, so Install could never
+      # resolve; remote-info checks availability in the remote (same probe
+      # as available_version below)
+      out=$(tmo "$PROBE_TIMEOUT" flatpak remote-info flathub "$pid"); rc=$?
       ;;
     snap)
       out=$(tmo "$PROBE_TIMEOUT" snap info "$pid"); rc=$?
@@ -565,7 +579,9 @@ is_pending() { # is_pending <manager> <id>: 0 pending, 1 not pending, 2 unknown
       return 1
       ;;
     flatpak)
-      out=$(tmo 120 flatpak update --app --dry-run); rc=$?
+      # check-only invocation (like the collector); --dry-run was removed
+      # in flatpak 1.16+
+      out=$(tmo 120 flatpak update --app --no-deploy --no-pull); rc=$?
       [ $rc -eq 0 ] || return 2
       if printf '%s\n' "$out" | awk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+\.\)$/) { print $(i+1); exit } }' | grep -qx "$pid"; then
         return 0
@@ -643,7 +659,9 @@ has_pending_updates() { # <manager>: 0 pending, 1 none, 2 unknown
       return 1
       ;;
     flatpak)
-      out=$(tmo 120 flatpak update --app --dry-run); rc=$?
+      # check-only invocation (like the collector); --dry-run was removed
+      # in flatpak 1.16+
+      out=$(tmo 120 flatpak update --app --no-deploy --no-pull); rc=$?
       [ $rc -eq 0 ] || return 2
       if printf '%s\n' "$out" | awk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+\.\)$/) { found = 1; exit } } END { exit found ? 0 : 1 }'; then
         return 0
@@ -968,11 +986,16 @@ reboot_needed() {
     REBOOT_MSG="/var/run/reboot-required present"
     return 0
   fi
-  if [ "$RESOLVED" = "pacman" ] && printf '%s\n' "$OP_OUT" | grep -q 'upgrading linux'; then
+  # a kernel package upgrade requires a reboot; match the kernel package
+  # ("linux <version>") specifically, not every "linux*" package
+  # (linux-firmware etc. do not require a reboot)
+  if [ "$RESOLVED" = "pacman" ] && printf '%s\n' "$OP_OUT" | grep -Eq 'upgrading linux [0-9]'; then
     REBOOT_MSG="linux kernel package was in the upgraded set"
     return 0
   fi
-  if [ "$RESOLVED" = "brew" ] && printf '%s\n' "$OP_OUT" | grep -qi 'reboot'; then
+  # brew output must STATE that a reboot is required - not merely mention
+  # the word (e.g. release notes chatter)
+  if [ "$RESOLVED" = "brew" ] && printf '%s\n' "$OP_OUT" | grep -Eiq '(reboot|restart) required|please reboot'; then
     REBOOT_MSG="brew output mentions a reboot"
     return 0
   fi

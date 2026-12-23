@@ -412,17 +412,17 @@ fi
 
 # ------------------------------------------------------------- error paths
 
-echo '== 11. unsafe name exits 3 =='
+echo '== 11. unsafe name exits 2 (aligned with repo-add.ps1) =='
 new_sandbox s11
 mk_curl; mk_gpg; mk_apt_get
 run_repo_add '{"name":"bad repo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}'
-assert_exit 3 'unsafe name (space) exits 3'
+assert_exit 2 'unsafe name (space) exits 2'
 assert_no_stdout 'unsafe name: stdout stays empty'
 if grep -q 'unsafe repository name' "$ERRF"; then ok 'unsafe name is logged'; else bad 'unsafe name not logged'; fi
 new_sandbox s11b
 mk_curl; mk_gpg; mk_apt_get
 run_repo_add '{"name":"../etc-passwd","manager":"apt","url":"https://example.com/deb"}'
-assert_exit 3 'unsafe name (path traversal) exits 3'
+assert_exit 2 'unsafe name (path traversal) exits 2'
 if [ -z "$(find "$SB" -name 'pkgmgr-*' -not -path "$SB/bin/*" 2>/dev/null)" ]; then
   ok 'unsafe name writes no files'
 else
@@ -468,6 +468,59 @@ new_sandbox s16
 mk_apt_get
 run_repo_add '{"name":"myrepo","manager":"apt","suite":"trixie"}'
 assert_exit 2 'missing url exits 2'
+
+echo '== 16b. own registration with a different url: exit 1 unless override =='
+new_sandbox s16b
+mk_apt_get
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}'
+assert_exit 0 'initial apt registration exits 0'
+# server-side url edit: the same repo name now carries a different url -
+# the silent idempotent skip must NOT swallow the change
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://new.example.com/deb","suite":"trixie","components":"main"}'
+assert_exit 1 'own registration with a different url exits 1'
+if grep -q 'registered with a different URL - re-register/override required' "$ERRF"; then
+  ok 'url mismatch is logged as requiring re-register/override'
+else
+  bad 'url mismatch log line missing'
+fi
+if ! grep -q 'https://new.example.com' "$APTD/pkgmgr-myrepo.list" 2>/dev/null; then
+  ok 'the existing .list is left untouched on the mismatch'
+else
+  bad 'the .list was rewritten despite no override'
+fi
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://new.example.com/deb","suite":"trixie","components":"main","override":true}'
+assert_exit 0 'override re-registers the changed url'
+if grep -q 'https://new.example.com/deb' "$APTD/pkgmgr-myrepo.list"; then
+  ok 'override writes the new url into the .list'
+else
+  bad 'override did not write the new url'
+fi
+
+echo '== 16c. unsafe extra_args token exits 2 =='
+new_sandbox s16c
+mk_flatpak
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo","extra_args":"--from=myrepo.flatpakrepo --if-exists"}'
+assert_exit 0 'well-formed extra_args (--flag --key=value) pass'
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo","extra_args":"--ok http://evil.example/x; rm -rf /"}'
+assert_exit 2 'non-flag extra_args token exits 2'
+if grep -q 'unsafe extra_args token' "$ERRF"; then ok 'unsafe extra_args token is logged'; else bad 'unsafe extra_args token log line missing'; fi
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo","extra_args":"rm -rf /"}'
+assert_exit 2 'positional extra_args token exits 2'
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo","extra_args":"--ok; rm"}'
+assert_exit 2 'flag with unsafe characters exits 2'
+if [ "$(grep -c '^flatpak remote-add' "$CALLS" 2>/dev/null)" -eq 1 ]; then
+  ok 'flatpak remote-add ran only for the well-formed run'
+else
+  bad 'flatpak remote-add ran with unsafe extra_args'
+fi
+
+echo '== 16d. apt url containing whitespace exits 2 =='
+new_sandbox s16d
+mk_apt_get
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/with space","suite":"trixie","components":"main"}'
+assert_exit 2 'apt url with whitespace exits 2'
+if grep -q 'whitespace' "$ERRF"; then ok 'apt whitespace url is logged'; else bad 'apt whitespace url log line missing'; fi
+if [ ! -e "$APTD/pkgmgr-myrepo.list" ]; then ok 'no .list written for a whitespace url'; else bad '.list written for a whitespace url'; fi
 
 # ------------------------------------------------------------ repo-add.ps1
 
@@ -590,14 +643,31 @@ EOF
   printf '%s' '{"name":"myrepo","manager":"winget","url":"https://example.com/source","extra_args":"--trust-level existing","override":true}' > "$WDEF"
   run_ps1 "$(cat "$WDEF")"
   if [ "$PSRC" -eq 0 ]; then ok 'ps1 existing source with override exits 0'; else bad "ps1 existing source exit $PSRC"; fi
-  if grep -qF 'winget source update --name myrepo --arg https://example.com/source --trust-level existing' "$CALLS"; then
-    ok 'ps1 runs winget source update and appends extra_args to the arg'
+  if grep -qF 'winget source update --name myrepo --arg https://example.com/source' "$CALLS"; then
+    ok 'ps1 runs winget source update with the url alone as the arg'
   else
     bad 'ps1 source update call wrong: '"$(grep '^winget ' "$CALLS")"
+  fi
+  if grep -qF 'winget source update --name myrepo --arg https://example.com/source --trust-level existing' "$CALLS"; then
+    bad 'ps1 must NOT append extra_args to the winget arg (injection channel)'
+  else
+    ok 'ps1 does not append extra_args to the winget arg'
+  fi
+  if grep -q 'extra_args ignored for winget' "$ERRF" || grep -rq 'extra_args ignored for winget' "$LOGS"; then
+    ok 'ps1 logs that extra_args is ignored for winget'
+  else
+    bad 'ps1 missing the extra_args-ignored log line'
   fi
 
   run_ps1 '{"name":"bad repo","manager":"winget","url":"https://example.com/source"}'
   if [ "$PSRC" -eq 2 ]; then ok 'ps1 unsafe name exits 2'; else bad "ps1 unsafe name exit $PSRC (expected 2)"; fi
+
+  run_ps1 '{"name":"myrepo","manager":"winget","url":"https://example.com/with space","override":true}'
+  if [ "$PSRC" -eq 2 ]; then ok 'ps1 unsafe url (whitespace) exits 2'; else bad "ps1 unsafe url whitespace exit $PSRC (expected 2)"; fi
+  run_ps1 '{"name":"myrepo","manager":"winget","url":"--evil-flag","override":true}'
+  if [ "$PSRC" -eq 2 ]; then ok 'ps1 unsafe url (leading dash) exits 2'; else bad "ps1 unsafe url leading dash exit $PSRC (expected 2)"; fi
+  run_ps1 "{\"name\":\"myrepo\",\"manager\":\"winget\",\"url\":\"https://example.com/\\\"inj\",\"override\":true}"
+  if [ "$PSRC" -eq 2 ]; then ok 'ps1 unsafe url (quote) exits 2'; else bad "ps1 unsafe url quote exit $PSRC (expected 2)"; fi
 
   run_ps1 '{"name":"myrepo","manager":"apt","url":"https://example.com/deb"}'
   if [ "$PSRC" -eq 2 ]; then ok 'ps1 non-winget manager exits 2'; else bad "ps1 non-winget manager exit $PSRC (expected 2)"; fi

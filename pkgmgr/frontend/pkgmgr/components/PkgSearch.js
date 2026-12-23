@@ -10,6 +10,12 @@ export async function createComponent(api) {
 
 		components: { Alert, Loader, PkgJobModal },
 
+		props: {
+			// managers detected on the fleet, passed down by PkgPage; the
+			// fallback list below applies when the prop is absent/empty
+			managers: { type: Array, default: null },
+		},
+
 		data() {
 			return {
 				loading: false,
@@ -37,6 +43,14 @@ export async function createComponent(api) {
 				deployPublisher: "",
 				deployManager: "",
 			}
+		},
+
+		computed: {
+			managerList() {
+				return this.managers && this.managers.length
+					? this.managers
+					: this.allManagers
+			},
 		},
 
 		methods: {
@@ -87,7 +101,7 @@ export async function createComponent(api) {
 								style="max-width: 180px"
 								:aria-label="$t('pkgmgr.search_manager')"
 							>
-								<option v-for="m in allManagers" :key="m" :value="m">
+								<option v-for="m in managerList" :key="m" :value="m">
 									{{ $t('pkgmgr.manager_' + m) }}
 								</option>
 							</select>
@@ -150,7 +164,7 @@ export async function createComponent(api) {
 								style="max-width: 180px"
 								:aria-label="$t('pkgmgr.search_manager')"
 							>
-								<option v-for="m in allManagers" :key="m" :value="m">
+								<option v-for="m in managerList" :key="m" :value="m">
 									{{ $t('pkgmgr.manager_' + m) }}
 								</option>
 							</select>

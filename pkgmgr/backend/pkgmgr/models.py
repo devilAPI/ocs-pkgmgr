@@ -95,13 +95,14 @@ class PkgInstalled(models.Model):
     # winget PackageIdentifier (string); named package_identifier because the
     # 'package' FK already owns the implicit package_id attribute
     package_identifier = models.CharField(max_length=255)
-    manager = models.CharField(max_length=16, blank=True, default="")
+    # hot filter columns (dashboard / upgradable / manager filters)
+    manager = models.CharField(max_length=16, blank=True, default="", db_index=True)
     source = models.CharField(max_length=64, blank=True, default="")
     name = models.CharField(max_length=255, blank=True, default="")
     installed_version = models.CharField(max_length=128, blank=True, default="")
     available_version = models.CharField(max_length=128, blank=True, default="")
     scope = models.CharField(max_length=16, blank=True, default="")
-    is_upgradable = models.BooleanField(default=False)
+    is_upgradable = models.BooleanField(default=False, db_index=True)
     user_scope_only = models.BooleanField(default=False)
     last_seen = models.DateTimeField(auto_now=True)
     first_seen = models.DateTimeField(auto_now_add=True)

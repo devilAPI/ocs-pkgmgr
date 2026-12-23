@@ -125,6 +125,9 @@ Assert-That ($collectorSource -match '"source"') 'collector source contains "sou
 Assert-That ($collectorSource -notmatch 'winget_available') 'collector no longer emits winget_available keys'
 Assert-That ($collectorSource -notmatch 'winget_version') 'collector no longer emits winget_version keys'
 Assert-That ($collectorSource -match [regex]::Escape('OCSInventory\pkgmgr')) 'collector references the pkgmgr cache dir'
+Assert-That ($collectorSource -match 'ConvertTo-Json -InputObject') 'collector serializes with -InputObject (a 1-row array stays an array)'
+Assert-That ($collectorSource -match [regex]::Escape('winget table header not recognized')) 'collector sets a visible error when the table header is not recognized'
+Assert-That ($collectorSource -match '65535') 'collector treats winget upgrade exit 65535 as no-upgrades (not an error)'
 
 Write-Host "== collector without winget: inventory never breaks =="
 # run the collector with the same interpreter running this test
@@ -134,9 +137,13 @@ $out = & $pwshExe -NoProfile -File $collector -NoCache 2>$null
 $exit = $LASTEXITCODE
 Assert-That ($exit -eq 0) "collector exits 0 without winget (was $exit)"
 Assert-That ($null -ne $out) 'collector produced output'
-$payload = $out | Where-Object { $_ -match '^\s*\{' } | Select-Object -First 1
+$payload = $out | Where-Object { $_ -match '^\s*[\[{]' } | Select-Object -First 1
 if ($payload) {
-    $json = $payload | ConvertFrom-Json
+    # a 1-row scan must still be a JSON ARRAY (ConvertTo-Json -InputObject
+    # @($rows): the pipeline operator would unroll it into a bare object)
+    Assert-That ($payload -match '^\s*\[') 'single-row scan still emits a JSON array'
+    $parsed = $payload | ConvertFrom-Json
+    $json = if ($parsed -is [array]) { $parsed[0] } else { $parsed }
     Assert-That ($json.pm_available -eq $false) 'payload reports pm_available=false'
     Assert-That ($json.id -eq '') 'payload is the state-only row'
     Assert-That ($json.manager -eq 'winget') 'payload reports manager=winget'
@@ -157,6 +164,9 @@ Assert-That (($runnerSource -match [regex]::Escape("'--scope'")) -and ($runnerSo
 Assert-That ($runnerSource -match '--accept-package-agreements') 'runner accepts agreements'
 Assert-That ($runnerSource -match '\[ValidateRange\(1, 3650\)\]') 'runner validates LogRetentionDays (1..3650)'
 Assert-That ($runnerSource -match '\[ValidateRange\(0, 3600\)\]') 'runner validates CloseGracePeriodSeconds (0..3600)'
+Assert-That ($runnerSource -match '\[ValidateRange\(30, 86400\)\]') 'runner validates the server-controlled TimeoutSeconds (30..86400)'
+Assert-That ($runnerSource -match [regex]::Escape('^[A-Za-z0-9_. -]+$')) 'runner rejects wildcard/unsafe process names in Stop-ListedProcesses'
+Assert-That ($runnerSource -match 'Test-WingetIdInstalled') 'runner parses the winget list table for the installed pre-check (no line counting)'
 Assert-That ($runnerSource -match [regex]::Escape('OCSInventory\pkgmgr\logs')) 'runner logs to the pkgmgr log dir'
 Assert-That ($runnerSource -match [regex]::Escape('winget-action-')) 'runner keeps the winget-action-*.log prefix'
 
@@ -214,11 +224,17 @@ case "$1" in
         exit 0
         ;;
     list)
-        # 7zip.7zip is installed (header + dashes + 1 row), anything else absent
+        # 7zip.7zip is installed (header + dashes + 1 row); anything else is
+        # ABSENT, but winget still exits 0 and prints WARNING PROSE (>= 3
+        # lines) - a line-counting installed-check would call this installed
         if [ "$3" = "7zip.7zip" ]; then
             printf 'Name   Id          Version  Source\n'
             printf -- '-----  ----------  -------  ------\n'
             printf '7-Zip  7zip.7zip   24.08    winget\n'
+        else
+            printf 'winget: A source could not be found.\n'
+            printf 'No installed package found for input criteria.\n'
+            printf 'Try winget list with the correct id.\n'
         fi
         exit 0
         ;;
@@ -269,11 +285,13 @@ exit 1
     Assert-That ($r.Calls -contains 'winget uninstall --id 7zip.7zip --silent --accept-source-agreements --disable-interactivity') 'Uninstall calls winget uninstall with the right arguments'
     Assert-That (@($r.Calls | Where-Object { $_ -match 'uninstall' -and $_ -match '--scope' }).Count -eq 0) 'Uninstall never passes --scope'
 
-    # Uninstall of an absent package: idempotent ALREADY-ABSENT, exit 0
+    # Uninstall of an absent package: winget answers with warning PROSE
+    # (>= 3 lines, exit 0) - only the table-header parse (not a line count)
+    # can keep the idempotent ALREADY-ABSENT, exit 0
     $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Uninstall', '-PackageId', 'Absent.App') -CallsFile $fwCalls
-    Assert-That ($r.Code -eq 0) "Uninstall of an absent package exits 0 (was $($r.Code))"
-    Assert-That (($r.Output -join ' ') -match 'ALREADY-ABSENT: Absent\.App') 'Uninstall of an absent package prints ALREADY-ABSENT'
-    Assert-That (@($r.Calls | Where-Object { $_ -match 'uninstall' }).Count -eq 0) 'Uninstall of an absent package never invokes winget uninstall'
+    Assert-That ($r.Code -eq 0) "Uninstall of an absent package (prose output) exits 0 (was $($r.Code))"
+    Assert-That (($r.Output -join ' ') -match 'ALREADY-ABSENT: Absent\.App') 'Uninstall of an absent package (prose output) prints ALREADY-ABSENT'
+    Assert-That (@($r.Calls | Where-Object { $_ -match 'uninstall' }).Count -eq 0) 'Uninstall of an absent package (prose output) never invokes winget uninstall'
 
     # Reinstall happy path: uninstall first, then the Install-path install flags
     $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Reinstall', '-PackageId', '7zip.7zip') -CallsFile $fwCalls

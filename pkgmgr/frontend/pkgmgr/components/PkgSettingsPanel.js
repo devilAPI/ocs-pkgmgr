@@ -1,6 +1,7 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
+	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
 
 	const ALL_MANAGERS = [
 		"winget",
@@ -17,6 +18,12 @@ export async function createComponent(api) {
 		name: "PkgSettingsPanel",
 
 		components: { Alert, Loader },
+
+		props: {
+			// managers detected on the fleet, passed down by PkgPage; the
+			// fallback list below applies when the prop is absent/empty
+			managers: { type: Array, default: null },
+		},
 
 		data() {
 			return {
@@ -44,6 +51,14 @@ export async function createComponent(api) {
 					disabled_managers: [],
 				},
 			}
+		},
+
+		computed: {
+			managerList() {
+				return this.managers && this.managers.length
+					? this.managers
+					: this.allManagers
+			},
 		},
 
 		methods: {
@@ -92,9 +107,7 @@ export async function createComponent(api) {
 					await this.$api.generic.patch("/pkgmgr/settings/", payload)
 					this.saved = true
 				} catch (e) {
-					this.errormsg = e.response?.data
-						? JSON.stringify(e.response.data)
-						: e.message
+					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
 					this.saving = false
@@ -145,7 +158,7 @@ export async function createComponent(api) {
 						<div class="card-body">
 							<p class="text-muted small">{{ $t('pkgmgr.settings_providers_hint') }}</p>
 							<div class="row">
-								<div v-for="m in allManagers" :key="m" class="col-md-3">
+								<div v-for="m in managerList" :key="m" class="col-md-3">
 									<div class="form-check mb-2">
 										<input
 											:id="'mgr-' + m"

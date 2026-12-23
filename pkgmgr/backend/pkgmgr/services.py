@@ -142,6 +142,10 @@ def _close_processes_for(job):
     if job.type in ("install", "upgrade", "reinstall"):
         # uninstall lets the runner kill what it must stop anyway
         pkgs = PkgPackage.objects.filter(package_id=job.package_id)
+        if job.manager:
+            # the job's provider is authoritative: without the filter an
+            # arbitrary other provider's catalog entry could win
+            pkgs = pkgs.filter(manager=job.manager)
         if pkgs and pkgs[0].close_before_install:
             return pkgs[0].process_names()
         return []
@@ -200,21 +204,49 @@ def runner_command(job, os_key):
         parts.append("-Manager")
         parts.append(job.manager)
     close = _close_processes_for(job)
-    if close:
-        for name in close:
-            validate_command_token(name, "process/service name")
-        parts.append(stop_flag)
-        parts.append(",".join(close))
+    # the log-retention params are part of the command budget too: resolve
+    # them before fitting the close list
+    retention_parts = []
     try:
         from .models import PkgSettings
 
         retention = PkgSettings.load().log_retention_days
         if retention and retention != DEFAULT_LOG_RETENTION_DAYS:
             validate_command_token(str(retention), "log retention days")
-            parts.append("-LogRetentionDays")
-            parts.append(str(retention))
+            retention_parts = ["-LogRetentionDays", str(retention)]
     except Exception:
         logger.debug("pkgmgr: could not read log retention setting", exc_info=True)
+    if close and job.type == "upgrade_all":
+        # the fleet-wide flagged list can exceed the 200-char core limit,
+        # which would fail EVERY automated upgrade. The runners have no
+        # per-machine close logic, so keep as many names as fit instead
+        # of dropping the list entirely.
+        prefix = " ".join(parts)
+        budget = 200 - len(prefix) - 1 - len(stop_flag) - 1
+        if retention_parts:
+            budget -= len(" ".join(retention_parts)) + 1
+        kept, dropped, used = [], [], 0
+        for name in close:
+            cost = len(name) + (1 if kept else 0)
+            if used + cost > budget:
+                dropped.append(name)
+                continue
+            kept.append(name)
+            used += cost
+        if dropped:
+            logger.warning(
+                "pkgmgr: close-process list for job %s exceeds the 200-char "
+                "command limit; dropping: %s",
+                job.id,
+                ", ".join(dropped),
+            )
+        close = kept
+    if close:
+        for name in close:
+            validate_command_token(name, "process/service name")
+        parts.append(stop_flag)
+        parts.append(",".join(close))
+    parts.extend(retention_parts)
     command = " ".join(parts)
     if len(command) > 200:
         raise ValueError(
@@ -368,6 +400,22 @@ DEFAULT_INDEX_URL = (
 )
 
 
+def _download_file(url, dest):
+    """Download `url` into the `dest` path (no urlretrieve: it has no timeout).
+
+    Reads the response fully (bounded by UPSTREAM_TIMEOUT) and writes via
+    a .tmp + rename so a partial download never replaces the target file.
+    """
+    import urllib.request
+
+    req = urllib.request.Request(url)  # nosec - extension setting / fixed URL
+    with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+        data = resp.read()
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+
+
 def refresh_package_index(force=False, url=None):
     """Refresh the local package source index used by Search & deploy.
 
@@ -376,7 +424,6 @@ def refresh_package_index(force=False, url=None):
     """
     import json
     import tempfile
-    import urllib.request
     from datetime import timedelta
     from pathlib import Path
 
@@ -393,7 +440,7 @@ def refresh_package_index(force=False, url=None):
     try:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "index.json"
-            urllib.request.urlretrieve(url, dest)  # nosec - extension setting
+            _download_file(url, dest)
             entries = json.loads(dest.read_text(encoding="utf-8"))
     except Exception as exc:
         logger.exception("package index refresh failed")
@@ -441,7 +488,6 @@ def refresh_brew_index():
     message).
     """
     import tempfile
-    import urllib.request
 
     from django.conf import settings as django_settings
 
@@ -451,7 +497,7 @@ def refresh_brew_index():
             for url, kind in ((BREW_FORMULA_URL, "Homebrew core"),
                               (BREW_CASK_URL, "Homebrew Cask")):
                 dest = Path(tmp) / ("brew-" + kind.replace(" ", "") + ".json")
-                urllib.request.urlretrieve(url, dest)  # nosec - fixed URL
+                _download_file(url, dest)
                 data = json.loads(dest.read_text(encoding="utf-8"))
                 for item in data:
                     # formulae: name is the identifier string; casks: the
@@ -502,6 +548,7 @@ REPO_SCRIPTS = {
 }
 
 
+@transaction.atomic
 def build_repository_rollout(repos, asset_ids, override=False):
     """Register the given custom repositories on the target machines.
 
@@ -509,7 +556,9 @@ def build_repository_rollout(repos, asset_ids, override=False):
     repository on a client untouched; override=True re-registers it.
     Returns the created deployment packages; a repo whose OS has no
     target in the snapshot is skipped (listed in the skipped return
-    value).
+    value). The whole rollout is one transaction: a per-repo validation
+    error (e.g. an over-long register command) must not leave the
+    earlier repos already assigned to machines.
     """
     from deployment.action.models import DeploymentAction
     from deployment.result.models import Result

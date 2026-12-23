@@ -24,9 +24,16 @@ from inventory.template.models import Template
 
 logger = logging.getLogger("extensions.pkgmgr")
 
-CONFIG = json.loads(
-    (Path(__file__).resolve().parents[2] / "config.json").read_text(encoding="utf-8")
-)
+def load_config():
+    """Read config.json lazily (never at module import time).
+
+    Django imports every command module at startup; a corrupt or missing
+    config.json must not brick every manage.py invocation - only this
+    command's execution may fail on it.
+    """
+    return json.loads(
+        (Path(__file__).resolve().parents[2] / "config.json").read_text(encoding="utf-8")
+    )
 
 WIN_SECTION_NAME = "PkgMgr WIN"
 LIN_SECTION_NAME = "PkgMgr LIN"
@@ -63,24 +70,25 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        config = load_config()
         self._heal_orphan_templates()
         self._ensure_section(
             WIN_SECTION_NAME,
             os_keys=["WIN"],
             command=(
                 "powershell -NoProfile -ExecutionPolicy Bypass -File "
-                f"{CONFIG['win_collector_local_path']}"
+                f"{config['win_collector_local_path']}"
             ),
         )
         self._ensure_section(
             LIN_SECTION_NAME,
             os_keys=["DEB", "RHEL"],
-            command=f"/bin/bash {CONFIG['linux_collector_local_path']}",
+            command=f"/bin/bash {config['linux_collector_local_path']}",
         )
         self._ensure_section(
             MAC_SECTION_NAME,
             os_keys=["MAC"],
-            command=f"/bin/bash {CONFIG['mac_collector_local_path']}",
+            command=f"/bin/bash {config['mac_collector_local_path']}",
         )
         self._ensure_scheduler_row()
         if options.get("assign_to_group"):
@@ -194,6 +202,7 @@ class Command(BaseCommand):
         from deployment.result.models import Result
         from extensions.pkgmgr.views import _store_script
 
+        config = load_config()
         group = AssetGroup.objects.filter(id=group_id).first()
         if not group:
             self.stdout.write(self.style.ERROR(f"asset group {group_id} not found"))
@@ -223,11 +232,11 @@ class Command(BaseCommand):
 
         bootstrap_specs = [
             ("PkgMgr collector bootstrap [WIN]", "WIN", "win/winget-collector.ps1",
-             CONFIG["win_stage_dir"]),
+             config["win_stage_dir"]),
             ("PkgMgr collector bootstrap [LIN]", "LIN", "linux/collector.sh",
-             CONFIG["linux_stage_dir"]),
+             config["linux_stage_dir"]),
             ("PkgMgr collector bootstrap [MAC]", "MAC", "macos/brew-collector.sh",
-             CONFIG["mac_stage_dir"]),
+             config["mac_stage_dir"]),
         ]
         for name, os_key, script, dest_dir in bootstrap_specs:
             # two STORE actions: collector + runner for this OS

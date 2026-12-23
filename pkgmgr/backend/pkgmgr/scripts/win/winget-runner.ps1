@@ -54,6 +54,9 @@ param(
     [ValidateRange(0, 3600)]
     [int]$CloseGracePeriodSeconds = 30,
 
+    # server-controlled: reject absurd values (0/negative would make
+    # WaitForExit throw and fall back to an untimed invocation)
+    [ValidateRange(30, 86400)]
     [int]$TimeoutSeconds = 1800,
 
     [ValidateRange(1, 3650)]
@@ -139,6 +142,13 @@ function Stop-ListedProcesses {
     foreach ($name in $ProcessNames) {
         $name = $name.Trim()
         if (-not $name) { continue }
+        # Get-Process/Stop-Process -Name accept wildcards: a DB-supplied value
+        # like "*" would kill every process as SYSTEM. Only plain names are
+        # safe - reject anything with wildcard or other non-safe characters.
+        if ($name -notmatch '^[A-Za-z0-9_. -]+$') {
+            Write-Log "skipping process '$name': name contains unsafe characters (only [A-Za-z0-9_. -] allowed)" 'Warning'
+            continue
+        }
         $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
         if ($procs.Count -eq 0) { Write-Log "process '$name' not running"; continue }
         Write-Log "closing process '$name' ($($procs.Count) instance(s))" 'Info'
@@ -159,6 +169,49 @@ function Stop-ListedProcesses {
             Stop-Process -Name $name -Force -ErrorAction SilentlyContinue
         }
     }
+}
+
+function Find-TableHeader {
+    # winget may print warnings/prose before (or instead of) the table; the
+    # header is the first line naming all expected columns. Same approach as
+    # the collector's Find-TableHeader.
+    param([string[]]$Lines, [string[]]$Columns)
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $misses = 0
+        foreach ($col in $Columns) {
+            if ($Lines[$i].IndexOf($col) -lt 0) { $misses++ }
+        }
+        if ($misses -eq 0) { return $i }
+    }
+    return -1
+}
+
+function Test-WingetIdInstalled {
+    # Parses `winget list` output: the package is installed only when a DATA
+    # row (after the table header) shows the exact package id in the Id
+    # column. Line counting is wrong here: winget prints warnings/prose, so
+    # an absent package can easily produce >= 3 lines.
+    param([string[]]$Lines, [string]$Id)
+    $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
+    if ($start -lt 0) { return $false }
+    $header = $Lines[$start]
+    $idxId = $header.IndexOf('Id')
+    $idxVersion = $header.IndexOf('Version')
+    if ($idxId -lt 0 -or $idxVersion -lt 0 -or $idxVersion -le $idxId) { return $false }
+    for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
+        $line = $Lines[$i]
+        if (-not $line -or $line.Trim().Length -eq 0) { continue }
+        # skip the dashed separator row right after the header
+        if ($line -match '^-+\s*$') { continue }
+        if ($line.Length -le $idxId) { continue }
+        $id = if ($line.Length -gt $idxVersion) {
+            $line.Substring($idxId, $idxVersion - $idxId).Trim()
+        } else {
+            $line.Substring($idxId).Trim()
+        }
+        if ($id -eq $Id) { return $true }
+    }
+    return $false
 }
 
 function Test-Winget {
@@ -231,7 +284,9 @@ if ($CloseProcesses) {
 $packageInstalled = $false
 if ($PackageId -and ($Mode -eq 'Install' -or $Mode -eq 'Uninstall' -or $Mode -eq 'Reinstall')) {
     $installed = & $script:WingetExe list --id $PackageId --exact --source winget --disable-interactivity 2>$null
-    if ($LASTEXITCODE -eq 0 -and @($installed).Count -gt 2) { $packageInstalled = $true }
+    # judge the table, not the line count: winget prints warnings/prose, so
+    # an absent package can look installed when only lines are counted
+    if ($LASTEXITCODE -eq 0 -and (Test-WingetIdInstalled -Lines @($installed | ForEach-Object { "$_" }) -Id $PackageId)) { $packageInstalled = $true }
     if ($Mode -eq 'Install' -and $packageInstalled) {
         Write-Log "package '$PackageId' already installed - nothing to do"
         Write-Output "ALREADY-INSTALLED: $PackageId"

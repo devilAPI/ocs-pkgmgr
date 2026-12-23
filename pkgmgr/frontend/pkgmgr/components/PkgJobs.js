@@ -14,12 +14,16 @@ export async function createComponent(api) {
 				errored: false,
 				errormsg: null,
 				rowdata: [],
+				// set when the 2000-row cap was hit while paging
+				truncated: false,
+				// id of the job whose Refresh/Retry is in flight
+				busyId: null,
 				rowheader: [
 					"id",
 					"type",
 					"package_id",
 					"target_type",
-					"targets",
+					"targets_col",
 					"status",
 					"created_by_name",
 					"created_at",
@@ -45,12 +49,35 @@ export async function createComponent(api) {
 				this.loading = true
 				this.errored = false
 				try {
-					const res = await this.$api.generic.get("/pkgmgr/jobs/", { limit: 200 })
-					const results = res?.results ?? res ?? []
-					this.rowdata = results.map((job) => ({
+					// follow the API's pagination (res.next) instead of
+					// silently capping at the first 200 jobs; the cap plus
+					// the notice below guard the browser on huge fleets
+					let offset = 0
+					let rows = []
+					for (;;) {
+						const res = await this.$api.generic.get("/pkgmgr/jobs/", {
+							limit: 200,
+							offset,
+						})
+						const results = res?.results ?? res ?? []
+						rows = rows.concat(results)
+						if (!res?.next || !results.length) {
+							this.truncated = false
+							break
+						}
+						if (rows.length >= 2000) {
+							this.truncated = true
+							break
+						}
+						offset += results.length
+					}
+					if (this.truncated) rows = rows.slice(0, 2000)
+					this.rowdata = rows.map((job) => ({
 						...job,
 						type: this.$t(`pkgmgr.job_type_${job.type}`),
 						target_type: this.$t(`pkgmgr.target_${job.target_type}`),
+						// the column key is targets_col (see rowheader)
+						targets_col: job.targets,
 						__status_variant: this.statusVariants[job.status] || "secondary",
 						__raw_status: job.status,
 						status: this.$t(`pkgmgr.job_status_${job.status}`),
@@ -66,22 +93,33 @@ export async function createComponent(api) {
 			},
 
 			async refreshJob(row) {
+				// per-row busy guard: a double-click used to enqueue the
+				// refresh twice
+				if (this.busyId !== null) return
+				this.busyId = row.id
 				try {
 					await this.$api.generic.post(`/pkgmgr/jobs/${row.id}/refresh/`)
 					await this.load()
 				} catch (e) {
 					this.errormsg = e.message
 					this.errored = true
+				} finally {
+					this.busyId = null
 				}
 			},
 
 			async retryJob(row) {
+				// per-row busy guard: a double-click used to enqueue two retries
+				if (this.busyId !== null) return
+				this.busyId = row.id
 				try {
 					await this.$api.generic.post(`/pkgmgr/jobs/${row.id}/retry/`)
 					await this.load()
 				} catch (e) {
 					this.errormsg = e.response?.data?.detail || e.message
 					this.errored = true
+				} finally {
+					this.busyId = null
 				}
 			},
 
@@ -128,6 +166,7 @@ export async function createComponent(api) {
 						<button
 							class="btn btn-sm btn-ghost-dark"
 							:title="$t('pkgmgr.refresh_status')"
+							:disabled="busyId === slotProps.row.item.id"
 							@click="refreshJob(slotProps.row.item)"
 						>
 							{{ $t('pkgmgr.refresh') }}
@@ -142,12 +181,20 @@ export async function createComponent(api) {
 						<button
 							v-if="['failed', 'partial'].includes(slotProps.row.item.__raw_status)"
 							class="btn btn-sm btn-primary"
+							:disabled="busyId === slotProps.row.item.id"
 							@click="retryJob(slotProps.row.item)"
 						>
 							{{ $t('pkgmgr.retry') }}
 						</button>
 					</template>
 				</Datatable>
+
+				<Alert
+					v-if="truncated"
+					variant="warning"
+					:message="$t('pkgmgr.jobs_truncated')"
+					class="mb-0"
+				/>
 
 				<div v-if="showResults" class="card mt-3">
 					<div class="card-header d-flex justify-content-between">

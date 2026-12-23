@@ -1,11 +1,21 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
+	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
+
+	// fallback when the managers prop is absent/empty (kept in sync with
+	// the other manager pickers; snap must not be missing again)
+	const FALLBACK_MANAGERS = ["apt", "pacman", "dnf", "flatpak", "snap", "winget"]
 
 	return {
 		name: "PkgRepositories",
 
 		components: { Alert, Loader },
+
+		props: {
+			// managers detected on the fleet, passed down by PkgPage
+			managers: { type: Array, default: null },
+		},
 
 		data() {
 			return {
@@ -14,6 +24,8 @@ export async function createComponent(api) {
 				errormsg: null,
 				saved: false,
 				repos: [],
+				saving: false,
+				deletingId: null,
 				rolloutBusy: false,
 				rolloutMsg: null,
 				rolloutOk: false,
@@ -37,8 +49,15 @@ export async function createComponent(api) {
 					enabled: true,
 					notes: "",
 				},
-				managers: ["apt", "pacman", "dnf", "flatpak", "winget"],
 			}
+		},
+
+		computed: {
+			managerList() {
+				return this.managers && this.managers.length
+					? this.managers
+					: FALLBACK_MANAGERS
+			},
 		},
 
 		methods: {
@@ -57,8 +76,11 @@ export async function createComponent(api) {
 			},
 
 			async saveRepo() {
+				// in-flight guard: a double-click used to create the repo twice
+				if (this.saving) return
 				this.errored = false
 				this.errormsg = null
+				this.saving = true
 				try {
 					await this.$api.generic.post("/pkgmgr/repositories/", this.form)
 					this.saved = true
@@ -69,28 +91,48 @@ export async function createComponent(api) {
 					}
 					await this.load()
 				} catch (e) {
-					this.errormsg = e.response?.data
-						? JSON.stringify(e.response.data)
-						: e.message
+					this.errormsg = formatApiError(e)
 					this.errored = true
+				} finally {
+					this.saving = false
 				}
 			},
 
 			async removeRepo(repo) {
+				// in-flight guard: a second click while the DELETE is
+				// running used to 404 (repo already gone server-side)
+				if (this.deletingId !== null) return
 				this.errored = false
 				if (!window.confirm(this.$t("pkgmgr.repo_delete_confirm", { name: repo.name }))) return
+				this.deletingId = repo.id
 				try {
 					await this.$api.generic.delete(`/pkgmgr/repositories/${repo.id}/`)
 					await this.load()
 				} catch (e) {
-					this.errormsg = e.response?.data
-						? JSON.stringify(e.response.data)
-						: e.message
+					this.errormsg = formatApiError(e)
 					this.errored = true
+				} finally {
+					this.deletingId = null
 				}
 			},
 
 			// ---- rollout (register on clients) -----------------------
+			// follow the API's pagination (res.next) so machines beyond
+			// the first 500 stay targetable; the cap keeps huge fleets
+			// from hammering the browser
+			async fetchAllTargets(route) {
+				let offset = 0
+				let rows = []
+				for (;;) {
+					const res = await this.$api.generic.get(route, { limit: 500, offset })
+					const results = res?.results ?? res ?? []
+					rows = rows.concat(results)
+					if (!res?.next || !results.length || rows.length >= 2000) break
+					offset += results.length
+				}
+				return rows.slice(0, 2000)
+			},
+
 			async openRollout(repo) {
 				this.rolloutRepo = repo
 				this.rolloutAll = false
@@ -98,17 +140,24 @@ export async function createComponent(api) {
 				this.targetType = "machine"
 				this.targetIds = []
 				this.rolloutMsg = null
+				this.rolloutOk = false
 				if (!this.assets.length) {
 					try {
-						const res = await this.$api.generic.get("/asset/bases/", { limit: 500 })
-						this.assets = res?.results ?? res ?? []
-					} catch (e) { /* picker stays empty */ }
+						this.assets = await this.fetchAllTargets("/asset/bases/")
+					} catch (e) {
+						this.rolloutMsg = this.$t("pkgmgr.error_load_targets", {
+							error: formatApiError(e),
+						})
+					}
 				}
 				if (!this.groups.length) {
 					try {
-						const res = await this.$api.generic.get("/asset/groups/", { limit: 500 })
-						this.groups = res?.results ?? res ?? []
-					} catch (e) { /* picker stays empty */ }
+						this.groups = await this.fetchAllTargets("/asset/groups/")
+					} catch (e) {
+						this.rolloutMsg = this.$t("pkgmgr.error_load_targets", {
+							error: formatApiError(e),
+						})
+					}
 				}
 			},
 
@@ -143,8 +192,7 @@ export async function createComponent(api) {
 					await this.load()
 				} catch (e) {
 					this.rolloutOk = false
-					this.rolloutMsg = e.response?.data?.detail
-						|| (e.response?.data ? JSON.stringify(e.response.data) : e.message)
+					this.rolloutMsg = formatApiError(e)
 				} finally {
 					this.rolloutBusy = false
 				}
@@ -195,7 +243,11 @@ export async function createComponent(api) {
 										<button class="btn btn-sm btn-primary" @click="openRollout(r)">
 											{{ $t('pkgmgr.repo_rollout') }}
 										</button>
-										<button class="btn btn-sm btn-outline-danger ms-1" @click="removeRepo(r)">
+										<button
+											class="btn btn-sm btn-outline-danger ms-1"
+											:disabled="deletingId === r.id"
+											@click="removeRepo(r)"
+										>
 											{{ $t('generic.delete') }}
 										</button>
 									</td>
@@ -215,7 +267,7 @@ export async function createComponent(api) {
 							</div>
 							<div class="col-md-2">
 								<select v-model="form.manager" class="form-select">
-									<option v-for="m in managers" :key="m" :value="m">{{ $t('pkgmgr.manager_' + m) }}</option>
+									<option v-for="m in managerList" :key="m" :value="m">{{ $t('pkgmgr.manager_' + m) }}</option>
 								</select>
 							</div>
 							<div class="col-md-7">
@@ -238,7 +290,7 @@ export async function createComponent(api) {
 								<input v-model="form.extra_args" class="form-control" :placeholder="$t('pkgmgr.repo_extra_args')" />
 							</div>
 						</div>
-						<button class="btn btn-primary" @click="saveRepo">{{ $t('generic.save') }}</button>
+						<button class="btn btn-primary" :disabled="saving" @click="saveRepo">{{ $t('generic.save') }}</button>
 					</div>
 				</div>
 

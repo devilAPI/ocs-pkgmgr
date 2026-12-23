@@ -28,7 +28,7 @@ WORK="$(mktemp -d)" || exit 1
 trap 'rm -rf "$WORK"' EXIT
 
 # tools the scripts need inside the sandbox PATH (deliberately NO managers)
-COREUTILS="bash date find mkdir cat tr awk grep sed sort head tail sleep rm id runuser timeout python3"
+COREUTILS="bash date find mkdir cat tr awk grep sed sort head tail sleep rm mv id runuser timeout python3"
 
 new_sandbox() { # $1 sandbox name -> sets SB BIN CACHE LOGS STATE ERRF
   SB="$WORK/$1"
@@ -197,7 +197,9 @@ if [ "$1" = "policy" ]; then
     firefox) echo "firefox:"; echo "  Candidate: 126.0.1" ;;
     heldpkg) echo "heldpkg:"; echo "  Candidate: 2.0" ;;
     newpkg)  echo "newpkg:"; echo "  Candidate: 1.0" ;;
-    *) echo "N: Unable to locate package $2" >&2; exit 100 ;;
+    # REAL apt-cache policy exits 0 even for unknown ids and prints NO
+    # Candidate line - the probe must judge the output, not the exit code
+    *) exit 0 ;;
   esac
   exit 0
 fi
@@ -235,7 +237,9 @@ if [ "$1" = "policy" ]; then
         printf 'firefox:\n  Installed: 125.0.1\n  Candidate: 126.0.1\n  Version table:\n *** 125.0.1 500\n        100 /var/lib/dpkg/status\n     126.0.1 500\n        500 http://security.debian.org/debian-security trixie-security/updates main amd64 Packages\n' ;;
       heldpkg)
         printf 'heldpkg:\n  Installed: 1.0\n  Candidate: 2.0\n  Version table:\n *** 1.0 500\n        100 /var/lib/dpkg/status\n     2.0 500\n        500 http://example.org/apt custom/main amd64 Packages\n' ;;
-      *) echo "N: Unable to locate package $p" >&2; exit 100 ;;
+      # REAL apt-cache policy exits 0 even for unknown ids (no Candidate
+      # line) - judging must happen on the output, not the exit code
+      *) exit 0 ;;
     esac
   done
   exit 0
@@ -328,6 +332,13 @@ mk_flatpak() {
 echo "flatpak $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
   --version) echo "Flatpak 1.14.7"; exit 0 ;;
+  # remote-info: the AVAILABILITY probe (flatpak info only knows installed apps)
+  remote-info)
+    case "$3" in
+      org.mozilla.firefox|org.gnome.Calculator) echo "Version: 125.0.1"; exit 0 ;;
+    esac
+    echo "error: app not found in flathub" >&2
+    exit 1 ;;
   list)
     case " $* " in
       *' --user '*)
@@ -364,6 +375,32 @@ case "$1" in
   update) exit 0 ;;
 esac
 exit 0
+EOF
+}
+
+mk_flatpak_probe() { # AVAILABILITY probe fixture: org.example.NewApp is known
+  # to the flathub remote (remote-info) but NOT installed (list is empty) -
+  # the flatpak-info probe of the old code could never resolve this install
+  fake flatpak <<'EOF'
+#!/bin/bash
+echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Flatpak 1.14.7"; exit 0 ;;
+  list) exit 0 ;;
+  remote-info)
+    case "$3" in
+      org.example.NewApp)
+        echo "ID: org.example.NewApp"
+        echo "Version: 1.2.3"
+        echo "Ref: app/org.example.NewApp/x86_64/stable"
+        exit 0 ;;
+    esac
+    echo "error: Remote \"flathub\" doesn't have ref app/$3" >&2
+    exit 1 ;;
+  install) echo "installing ${!#}"; exit 0 ;;
+  update) printf '\tID\tArch\tBranch\tRemote\tDownload\n'; exit 0 ;;
+esac
+exit 1
 EOF
 }
 
@@ -548,6 +585,11 @@ echo "flatpak $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
   --version) echo "Flatpak 1.14.7"; exit 0 ;;
   list) printf 'firefox\tFirefox (Flatpak)\t125.0.1\tflathub\n'; exit 0 ;;
+  # remote-info: the AVAILABILITY probe (flatpak info only knows installed apps)
+  remote-info)
+    case "$3" in firefox) echo "Version: 125.0.1"; exit 0 ;; esac
+    echo "error: app not found in flathub" >&2
+    exit 1 ;;
   info) exit 0 ;;
   uninstall) echo "uninstalled ${!#}"; exit 0 ;;
 esac
@@ -562,6 +604,11 @@ echo "flatpak $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
   --version) echo "Flatpak 1.14.7"; exit 0 ;;
   list) printf 'org.gnome.Calculator\tCalculator\t46.0\tflathub\n'; exit 0 ;;
+  # remote-info: the AVAILABILITY probe (flatpak info only knows installed apps)
+  remote-info)
+    case "$3" in org.gnome.Calculator) echo "Version: 46.0"; exit 0 ;; esac
+    echo "error: app not found in flathub" >&2
+    exit 1 ;;
   info) exit 0 ;;
   uninstall)
     case " $* " in
@@ -1203,6 +1250,38 @@ run_runner -Mode Uninstall
 if [ $RC -eq 1 ]; then ok 'Uninstall without -PackageId exits 1'; else bad "Uninstall without PackageId exit $RC"; fi
 run_runner -Mode Reinstall
 if [ $RC -eq 1 ]; then ok 'Reinstall without -PackageId exits 1'; else bad "Reinstall without PackageId exit $RC"; fi
+
+echo '== 34. apt probe judges Candidate output (real apt-cache exits 0 for unknown ids) =='
+new_sandbox c34
+apt_set
+run_runner -Mode Install -PackageId org.example.NewApp
+if [ $RC -eq 1 ]; then ok 'unknown-to-apt package (policy exit 0, no Candidate) exits 1'; else bad "unknown-to-apt Install exit $RC"; fi
+if contains 'FAILURE exit=1'; then ok 'unknown-to-apt Install prints FAILURE exit=1'; else bad "unknown-to-apt Install output: $OUT"; fi
+if ! called 'apt-get -y install org.example.NewApp'; then ok 'apt-get install NOT called for a package with no Candidate'; else bad 'apt probe wrongly resolved a no-Candidate package to apt'; fi
+if called 'apt-cache policy org.example.NewApp'; then ok 'apt probe ran apt-cache policy (and judged the output)'; else bad 'apt probe did not run apt-cache policy'; fi
+# multi-manager machine: apt does not know the package (no Candidate, exit 0),
+# flatpak does - the install must resolve to flatpak, not silently to apt
+new_sandbox c34b
+apt_set
+mk_flatpak_probe
+run_runner -Mode Install -PackageId org.example.NewApp
+if [ $RC -eq 0 ]; then ok 'multi-manager Install resolves to flatpak (apt has no Candidate)'; else bad "multi-manager Install exit $RC"; fi
+if contains 'SUCCESS'; then ok 'multi-manager Install prints SUCCESS'; else bad "multi-manager Install output: $OUT"; fi
+if called 'flatpak install -y --noninteractive org.example.NewApp'; then ok 'install went to flatpak'; else bad 'install did not go to flatpak'; fi
+if ! called 'apt-get -y install org.example.NewApp'; then ok 'apt-get install NOT called (probe judged Candidate, not exit code)'; else bad 'apt probe grabbed a package apt does not know'; fi
+
+echo '== 35. flatpak availability probe uses remote-info (not installed-only flatpak info) =='
+new_sandbox c35
+mk_flatpak_probe
+run_runner -Mode Install -PackageId org.example.NewApp
+if [ $RC -eq 0 ]; then ok 'flatpak Install of a remote-only app exits 0'; else bad "flatpak remote-only Install exit $RC"; fi
+if contains 'SUCCESS'; then ok 'flatpak remote-only Install prints SUCCESS'; else bad "flatpak remote-only Install output: $OUT"; fi
+if called 'flatpak remote-info flathub org.example.NewApp'; then ok 'availability probe is flatpak remote-info flathub <id>'; else bad 'availability probe did not use flatpak remote-info'; fi
+if called 'flatpak install -y --noninteractive org.example.NewApp'; then ok 'flatpak install performed'; else bad 'flatpak install not performed'; fi
+run_runner -Mode Install -PackageId org.example.Missing
+if [ $RC -eq 1 ]; then ok 'flatpak Install of an unknown app exits 1'; else bad "flatpak unknown Install exit $RC"; fi
+if contains 'FAILURE exit=1'; then ok 'flatpak unknown Install prints FAILURE exit=1'; else bad "flatpak unknown Install output: $OUT"; fi
+if ! called 'flatpak install -y --noninteractive org.example.Missing'; then ok 'no flatpak install for an unknown app'; else bad 'flatpak install performed for an unknown app'; fi
 
 # -------------------------------------------------------------------- summary
 echo

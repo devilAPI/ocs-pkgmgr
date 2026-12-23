@@ -119,7 +119,7 @@ if [ -z "$BACKEND" ]; then
     cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
     if [ -n "$cwd" ] && probe_backend "$cwd"; then BACKEND="$cwd"; break; fi
   done
-  [ -n "$BACKEND" ] && ok "found via running process: $BACKEND"
+  if [ -n "$BACKEND" ]; then ok "found via running process: $BACKEND"; fi
 fi
 if [ -z "$BACKEND" ]; then
   # b) OCS_BACKEND env var
@@ -130,18 +130,24 @@ if [ -z "$BACKEND" ]; then
   for d in /opt/ocs-backend /opt/ocsbackend /opt/ocsinventory* /srv/ocs* /usr/local/ocs* "$HOME"/ocs* "$HOME"/OCS*; do
     if probe_backend "$d" 2>/dev/null; then BACKEND="$d"; break; fi
   done
-  [ -n "$BACKEND" ] && ok "found in a common location: $BACKEND"
+  if [ -n "$BACKEND" ]; then ok "found in a common location: $BACKEND"; fi
 fi
 if [ -z "$BACKEND" ]; then
   # d) bounded search for manage.py files that are OCS backends
   for root in /opt /srv /var/www /usr/local /home; do
     [ -d "$root" ] || continue
+    # note: the loop body must not end on a failing probe_backend - a
+    # non-zero while status would trip the ERR trap on a perfectly normal
+    # "nothing found under this root" (and if/then returns 0 when the
+    # condition is false). Never install into vendored source checkouts.
     found="$(find "$root" -maxdepth 4 -name manage.py -print 2>/dev/null | while read -r m; do
-      d="$(dirname "$m")"; probe_backend "$d" && echo "$d" && break
-    done)"
-    [ -n "$found" ] && { BACKEND="$found"; break; }
+      d="$(dirname "$m")"
+      case "$d" in */vendor/*) continue ;; esac
+      if probe_backend "$d"; then echo "$d"; break; fi
+    done || true)"
+    if [ -n "$found" ]; then BACKEND="$found"; break; fi
   done
-  [ -n "$BACKEND" ] && ok "found by search: $BACKEND"
+  if [ -n "$BACKEND" ]; then ok "found by search: $BACKEND"; fi
 fi
 [ -n "$BACKEND" ] || die "OCS backend not found. Pass --backend <dir containing manage.py> (or set \$OCS_BACKEND)."
 probe_backend "$BACKEND" || die "$BACKEND does not look like the OCS v3 backend (need manage.py + extension/ + deployment/)"
@@ -157,7 +163,7 @@ if [ -z "$PYTHON" ]; then
     exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
     if [ -n "$exe" ] && [ -x "$exe" ] && "$exe" -c 'import django' >/dev/null 2>&1; then PYTHON="$exe"; break; fi
   done
-  [ -n "$PYTHON" ] && ok "found via running process: $PYTHON"
+  if [ -n "$PYTHON" ]; then ok "found via running process: $PYTHON"; fi
 fi
 if [ -z "$PYTHON" ]; then
   for cand in "$BACKEND/../venv/bin/python" "$BACKEND/venv/bin/python" /opt/venv/bin/python /opt/*/venv/bin/python; do
@@ -214,16 +220,19 @@ else
     # a) from nginx/caddy/apache configs: document roots containing public/extensions
     conf_hit="$({ grep -rhoE '(root|alias)[[:space:]]+[^;]*public' /etc/nginx /etc/caddy /etc/apache2 2>/dev/null || true; } \
       | awk '{print $2}' | sort -u | while read -r d; do
-        d="${d%/}"; [ -d "$d/extensions" ] && echo "$d" && break
-      done)"
-    [ -n "$conf_hit" ] && { CONSOLE_EXT_DIR="$conf_hit"; ok "console: $CONSOLE_EXT_DIR (from web server config)"; }
+        d="${d%/}"
+        if [ -d "$d/extensions" ]; then echo "$d"; break; fi
+      done || true)"
+    if [ -n "$conf_hit" ]; then
+      CONSOLE_EXT_DIR="$conf_hit"; ok "console: $CONSOLE_EXT_DIR (from web server config)"
+    fi
   fi
   if [ -z "$CONSOLE_EXT_DIR" ]; then
     # b) common console locations
     for d in /var/www/*/public /var/www/ocs*/public /opt/*/public /srv/*/public; do
       if [ -d "$d/extensions" ]; then CONSOLE_EXT_DIR="$d/extensions"; break; fi
     done
-    [ -n "$CONSOLE_EXT_DIR" ] && ok "console: $(dirname "$CONSOLE_EXT_DIR") (common location)"
+    if [ -n "$CONSOLE_EXT_DIR" ]; then ok "console: $(dirname "$CONSOLE_EXT_DIR") (common location)"; fi
   fi
   if [ -z "$CONSOLE_EXT_DIR" ]; then
     warn "console extensions folder not found - backend will be installed,"
@@ -242,7 +251,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 else
   echo "  source         : $APP_SRC"
   echo "  backend target : $EXTENSIONS_DIR/pkgmgr"
-  [ -n "$CONSOLE_EXT_DIR" ] && echo "  console target : $CONSOLE_EXT_DIR/pkgmgr"
+  if [ -n "$CONSOLE_EXT_DIR" ]; then echo "  console target : $CONSOLE_EXT_DIR/pkgmgr"; fi
   echo "  enrollment     : extensions $([ "$ALREADY" -eq 1 ] && echo 'apply-migrations (upgrade)' || echo 'install') + enable + pkgmgr_setup"
 fi
 echo "  server restart : $([ "$DO_RESTART" -eq 1 ] && echo 'yes (detected OCS services)' || echo 'no - restart manually afterwards')"
@@ -265,7 +274,7 @@ need tar
 if [ "$UNINSTALL" -eq 1 ]; then
   "$PYTHON" "$MANAGEPY" extensions uninstall pkgmgr $([ "$ERASE" -eq 1 ] && echo --erase-data) --noinput
   rm -rf "$EXTENSIONS_DIR/pkgmgr"
-  [ -n "$CONSOLE_EXT_DIR" ] && rm -rf "$CONSOLE_EXT_DIR/pkgmgr"
+  if [ -n "$CONSOLE_EXT_DIR" ]; then rm -rf "$CONSOLE_EXT_DIR/pkgmgr"; fi
   ok "uninstalled"
   echo
   echo "Done. (Old settings/tables kept unless --erase-data was given.)"
@@ -275,8 +284,9 @@ fi
 BACKUP_DIR="$(mktemp -d /tmp/ocs-pkgmgr-backup-XXXXXX)"
 if [ "$ALREADY" -eq 1 ]; then
   cp -a "$EXTENSIONS_DIR/pkgmgr" "$BACKUP_DIR/backend-pkgmgr"
-  [ -n "$CONSOLE_EXT_DIR" ] && [ -d "$CONSOLE_EXT_DIR/pkgmgr" ] \
-    && cp -a "$CONSOLE_EXT_DIR/pkgmgr" "$BACKUP_DIR/frontend-pkgmgr"
+  if [ -n "$CONSOLE_EXT_DIR" ] && [ -d "$CONSOLE_EXT_DIR/pkgmgr" ]; then
+    cp -a "$CONSOLE_EXT_DIR/pkgmgr" "$BACKUP_DIR/frontend-pkgmgr"
+  fi
   ok "backed up existing installation to $BACKUP_DIR"
   STATE_CHANGED=1
 fi
@@ -335,7 +345,12 @@ echo "Next steps:"
 if [ "$DO_RESTART" -eq 1 ]; then
   units="$(systemctl list-units --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -i ocs || true)"
   if [ -n "$units" ]; then
-    for u in $units; do systemctl restart "$u" && ok "restarted $u"; done
+    # a restart failure must NOT trip the ERR trap: the install itself is
+    # complete and the trap would roll it back
+    for u in $units; do
+      if systemctl restart "$u"; then ok "restarted $u"
+      else warn "failed to restart $u - restart it manually"; fi
+    done
   else
     warn "no OCS systemd services detected - restart your application server manually"
   fi
@@ -345,6 +360,6 @@ fi
 echo "  - reload the console; the PkgMgr menu entry appears"
 echo "  - grant the pkgmgr_* model permissions to the roles that need them"
 echo "    (scope note: pkgmgr/README.md §Permissions)"
-[ -z "$CONSOLE_EXT_DIR" ] && echo "  - console part still missing: rerun with --console <dir with public/extensions/>"
+if [ -z "$CONSOLE_EXT_DIR" ]; then echo "  - console part still missing: rerun with --console <dir with public/extensions/>"; fi
 echo "  - verify: $PYTHON $MANAGEPY shell -c 'import extensions.pkgmgr; print(\"import ok\")'"
 rm -rf "$BACKUP_DIR"
