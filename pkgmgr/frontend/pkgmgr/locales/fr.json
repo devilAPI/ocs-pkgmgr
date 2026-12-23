@@ -185,6 +185,8 @@
     "repo_reregister_all_hint": "Pousse chaque dépôt activé vers toutes les machines de son OS. Les machines ayant déjà le dépôt conservent leur configuration existante - rien n'est écrasé sauf si vous activez le remplacement ci-dessous.",
     "repo_override": "Remplacer la configuration de dépôt existante",
     "repo_override_hint": "Désactivé (par défaut) : les machines ayant déjà le dépôt - peu importe comment il a été configuré, p. ex. un dépôt de supervision installé à la main - ne sont pas modifiées. Activé : pkgmgr réenregistre sa propre configuration ; les configurations tierces ne sont jamais modifiées.",
-    "repo_delete_confirm": "Supprimer le dépôt {name} ?"
-  }
+    "repo_delete_confirm": "Supprimer le dépôt {name} ?",
+    "no_data_for_machine": "Cette machine n'a pas encore signalé de données de gestionnaire de paquets."
+  },
+  "category.Package managers": "Gestionnaires de paquets"
 }

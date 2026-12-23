@@ -71,3 +71,42 @@ Confirmed, and fully documented in `sample-extension/README.md`:
 3. Automation: `sys.modules` task registration + `Scheduler` row `wingetAutoUpgrade`, toggled from Settings; visible in automation History.
 4. Frontend: single `Winget` menu entry with tabs (Dashboard, Installed, Search & deploy, Jobs, Settings) + asset-detail slot; apexcharts for pies.
 5. No core file modified anywhere.
+
+---
+
+## Asset detail page: own top-level tab (added later)
+
+The core Detail page (`src/pages/Detail/Detail.vue`) builds its vertical
+b-tabs from the `categories/` API — one `b-tab` per inventory category — and
+offers extensions exactly **one** slot, `inventory.asset.detail.afterAccountInfo`,
+which renders *inside* category 1's pane (i.e. at the bottom of the
+"Administrative data" tab). There is no slot, hook, or component mechanism for
+adding a whole tab; the generic per-section renderer (`Inventory.vue`) only
+knows how to draw core datagrid sections, and `unplugin-vue-components`
+resolves it at build time, so runtime wrapping is not possible either.
+
+**Chosen mechanism (no core patch, extension-contained):**
+
+- `plugin.js` wraps `api.http.get` once and appends a synthetic, client-side
+  category `{ id: 9000, name: "Package managers", is_protected: true,
+  inventory_sections: [] }` to the `categories/` response — only when the
+  request comes from the Detail route (`/inventory/<type>/<id>`, param
+  `expand=inventory_sections`). Every other consumer (category config page,
+  Section/Category modals, template editor) keeps seeing the real list.
+- `is_protected: true` makes the Detail page's category filter keep the tab
+  visible for every asset; empty `inventory_sections` make core render its
+  "no inventory" fallback inside the pane, which a tiny injected CSS rule
+  hides (`.pkgmgr-ext-pane > *:not(.pkgmgr-ext-mount)`).
+- `PkgAssetSlot` (still mounted through the afterAccountInfo slot) locates the
+  generated tab's pane via the nav pill's `aria-controls` and `Teleport`s its
+  UI into it. If the pane can't be found (older core, renamed title, race),
+  the teleport stays disabled and the UI renders inline as before — the old
+  behavior is the fallback.
+- Tab title is localizable through the same key core uses,
+  `category.Package managers` (en/fr/de merged by the extension).
+
+Verified in-browser: tab renders as its own pill on every asset, content
+teleports and survives tab switches and machine-to-machine navigation, the
+job modal opens from inside the tab, machines without pkgmgr data show an
+info message, and the synthetic category does not leak to the category
+configuration page or any other consumer.

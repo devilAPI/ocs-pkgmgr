@@ -185,6 +185,8 @@
     "repo_reregister_all_hint": "Pushes every enabled repository to all machines of its OS. Clients that already have a repository keep their existing configuration - nothing is overwritten unless you enable override below.",
     "repo_override": "Override existing repository configuration",
     "repo_override_hint": "Off (default): machines that already have the repository - however it was configured, e.g. a hand-set-up monitoring repo - are left completely untouched. On: pkgmgr re-registers its own configuration on those machines; foreign configurations are never modified.",
-    "repo_delete_confirm": "Delete repository {name}?"
-  }
+    "repo_delete_confirm": "Delete repository {name}?",
+    "no_data_for_machine": "This machine has not reported any package manager data yet."
+  },
+  "category.Package managers": "Package managers"
 }
