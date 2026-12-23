@@ -1,4 +1,4 @@
-<h1 align="center">PkgMgr</h1>
+<h1 align="center">ocs-pkgmgr</h1>
 
 <h3 align="center">Unified package management for OCS Inventory v3</h3>
 
