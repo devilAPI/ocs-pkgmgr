@@ -14,12 +14,16 @@ export async function createComponent(api) {
 	const PkgSchedule = await ScheduleMod.createComponent(api)
 	const SettingsMod = await api.importModule("/extensions/pkgmgr/components/PkgSettingsPanel.js")
 	const PkgSettingsPanel = await SettingsMod.createComponent(api)
+	const ReposMod = await api.importModule("/extensions/pkgmgr/components/PkgRepositories.js")
+	const PkgRepositories = await ReposMod.createComponent(api)
 
 	const BASE_TABS = [
 		{ key: "dashboard", label: "pkgmgr.tab_dashboard" },
+		{ key: "installed", label: "pkgmgr.tab_installed" },
 		{ key: "deploy", label: "pkgmgr.tab_deploy" },
 		{ key: "jobs", label: "pkgmgr.tab_jobs" },
 		{ key: "schedule", label: "pkgmgr.tab_schedule" },
+		{ key: "repositories", label: "pkgmgr.tab_repositories" },
 		{ key: "settings", label: "pkgmgr.tab_settings" },
 	]
 
@@ -35,11 +39,13 @@ export async function createComponent(api) {
 			PkgJobs,
 			PkgSchedule,
 			PkgSettingsPanel,
+			PkgRepositories,
 		},
 
 		data() {
 			return {
 				activeTab: "dashboard",
+				installedProvider: "all",
 				managers: [],
 				errored: false,
 				errormsg: null,
@@ -47,16 +53,18 @@ export async function createComponent(api) {
 		},
 
 		computed: {
-			// one tab per provider that actually reported data
-			managerTabs() {
-				return this.managers.map((m) => ({
-					key: `mgr-${m}`,
-					label: `pkgmgr.manager_${m}`,
-					manager: m,
-				}))
+			// provider sub-tabs inside the "installed" tab
+			installedSubTabs() {
+				return [
+					{ key: "all", label: "pkgmgr.subtab_all" },
+					...this.managers.map((m) => ({
+						key: m,
+						label: `pkgmgr.manager_${m}`,
+					})),
+				]
 			},
 			tabs() {
-				return [BASE_TABS[0], ...this.managerTabs, ...BASE_TABS.slice(1)]
+				return BASE_TABS
 			},
 			tabKeys() {
 				return this.tabs.map((t) => t.key)
@@ -116,6 +124,9 @@ export async function createComponent(api) {
 				this.activeTab = tab
 				this.$router.replace({ query: { ...this.$route.query, tab } })
 			},
+			setInstalledProvider(provider) {
+				this.installedProvider = provider
+			},
 		},
 
 		template: `
@@ -137,15 +148,28 @@ export async function createComponent(api) {
 							</li>
 						</ul>
 						<PkgDashboard v-show="activeTab === 'dashboard'" />
-						<PkgInstalledTable
-							v-for="mtab in managerTabs"
-							:key="mtab.key"
-							v-show="activeTab === mtab.key"
-							:manager="mtab.manager"
-						/>
+						<div v-show="activeTab === 'installed'">
+							<ul class="nav nav-pills mb-3">
+								<li v-for="sub in installedSubTabs" :key="sub.key" class="nav-item">
+									<a
+										class="nav-link"
+										:class="{ active: installedProvider === sub.key }"
+										href="#"
+										@click.prevent="setInstalledProvider(sub.key)"
+									>
+										{{ $t(sub.label) }}
+									</a>
+								</li>
+							</ul>
+							<PkgInstalledTable
+								:key="installedProvider"
+								:manager="installedProvider === 'all' ? '' : installedProvider"
+							/>
+						</div>
 						<PkgSearch v-show="activeTab === 'deploy'" />
 						<PkgJobs v-show="activeTab === 'jobs'" />
 						<PkgSchedule v-show="activeTab === 'schedule'" />
+						<PkgRepositories v-show="activeTab === 'repositories'" />
 						<PkgSettingsPanel v-show="activeTab === 'settings'" />
 					</template>
 				</div>

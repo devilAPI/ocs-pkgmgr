@@ -30,20 +30,25 @@ from .models import (
     PkgJob,
     PkgMachineState,
     PkgPackage,
+    PkgRepository,
     PkgSettings,
 )
 from .serializers import (
     DeploymentResultSerializer,
     PkgInstalledSerializer,
     PkgJobSerializer,
+    PkgRepositorySerializer,
     PkgMachineStateSerializer,
     PkgPackageSerializer,
     PkgSettingsSerializer,
 )
 from .services import (
     build_deployment_packages,
+    build_repository_rollout,
+    upstream_search,
     create_job,
     refresh_job_status,
+    resolve_target_assets,
 )
 
 logger = logging.getLogger("extensions.pkgmgr")
@@ -91,6 +96,28 @@ def _store_script(file_name, linked_model="DeploymentAction"):
         linked_model=linked_model,
     )
     fm.file.save(file_name, ContentFile(content), save=True)
+    return fm
+
+
+def _store_content(file_name, content, linked_model="DeploymentAction"):
+    """Create a FileManager entry from string content (repo definitions)."""
+    from deployment.action.models import DeploymentAction
+
+    cutoff = timezone.now() - timedelta(hours=1)
+    orphans = FileManager.objects.filter(
+        name=file_name, linked_model=linked_model, created_at__lt=cutoff
+    ).exclude(id__in=DeploymentAction.objects.values_list("file_id", flat=True))
+    deleted, _ = orphans.delete()
+    if deleted:
+        logger.info("pkgmgr: collected %d orphaned %s file entries", deleted, file_name)
+
+    fm = FileManager.objects.create(
+        name=file_name,
+        filesize=len(content),
+        mimetype="application/json",
+        linked_model=linked_model,
+    )
+    fm.file.save(file_name, ContentFile(content.encode("utf-8")), save=True)
     return fm
 
 
@@ -188,8 +215,11 @@ class PkgJobViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         """Create a job, snapshot its targets and build+assign the package."""
         type_ = request.data.get("type")
-        if type_ not in ("upgrade_all", "install", "upgrade"):
-            return Response({"type": ["must be upgrade_all, install or upgrade"]}, 400)
+        if type_ not in ("upgrade_all", "install", "upgrade", "uninstall", "reinstall"):
+            return Response(
+                {"type": ["must be upgrade_all, install, upgrade, uninstall or reinstall"]},
+                400,
+            )
         target_type = request.data.get("target_type")
         if target_type not in ("machine", "tag", "multi_tag"):
             return Response(
@@ -199,8 +229,10 @@ class PkgJobViewSet(viewsets.ModelViewSet):
         if not target_ids:
             return Response({"target_ids": ["required"]}, 400)
         package_id = request.data.get("package_id") or ""
-        if type_ in ("install", "upgrade") and not package_id:
-            return Response({"package_id": ["required for install/upgrade"]}, 400)
+        if type_ in ("install", "upgrade", "uninstall", "reinstall") and not package_id:
+            return Response(
+                {"package_id": ["required for install/upgrade/uninstall/reinstall"]}, 400
+            )
         manager = request.data.get("manager") or ""
         if manager and manager not in MANAGER_ORDER:
             return Response({"manager": [f"must be one of {', '.join(MANAGER_ORDER)}"]}, 400)
@@ -325,6 +357,83 @@ class PkgmgrRefreshIndexView(APIView):
                 "detail": message,
                 "last_index_refresh": PkgSettings.load().last_index_refresh,
             }
+        )
+
+
+class PkgRepositoryViewSet(viewsets.ModelViewSet):
+    """CRUD for custom repositories rolled out to clients."""
+
+    permission_classes = [DefaultModelPermissions]
+    serializer_class = PkgRepositorySerializer
+    filter_backends = [SearchFilter, OrderingFilter]
+    search_fields = ["name", "url", "notes"]
+    ordering_fields = ["name", "manager", "updated_at"]
+    queryset = PkgRepository.objects.all()
+
+
+class PkgmgrRepoRolloutView(APIView):
+    """Roll out (register) custom repositories on target machines.
+
+    Body: {"repo_ids": [...], "target_type": "machine|tag|multi_tag|all",
+    "target_ids": [...]} - "all" ignores target_ids and targets every
+    machine of the repository's OS. This is also the "re-register on all
+    clients" action.
+    """
+
+    permission_classes = [DefaultModelPermissions]
+    queryset = PkgRepository.objects.all()  # POST -> add_pkgrepository
+
+    def post(self, request):
+        repo_ids = request.data.get("repo_ids") or []
+        target_type = request.data.get("target_type") or "machine"
+        if target_type not in ("machine", "tag", "multi_tag", "all"):
+            return Response(
+                {"target_type": ["must be machine, tag, multi_tag or all"]}, 400
+            )
+        if target_type == "all":
+            repo_ids = list(
+                PkgRepository.objects.filter(enabled=True).values_list(
+                    "id", flat=True
+                )
+            ) if not repo_ids else repo_ids
+        repos = list(PkgRepository.objects.filter(id__in=repo_ids))
+        if not repos:
+            return Response({"repo_ids": ["no repository given"]}, 400)
+        disabled = [r.name for r in repos if not r.enabled]
+        if disabled:
+            return Response(
+                {"repo_ids": [f"disabled: {', '.join(disabled)}"]}, 400
+            )
+
+        if target_type == "all":
+            asset_ids = list(
+                InventoryBase.objects.values_list("id", flat=True)
+            )
+        else:
+            target_ids = request.data.get("target_ids") or []
+            if not target_ids:
+                return Response({"target_ids": ["required"]}, 400)
+            job = PkgJob(
+                target_type=target_type, target_ids=[int(t) for t in target_ids]
+            )
+            asset_ids = resolve_target_assets(job)
+        if not asset_ids:
+            return Response({"target_ids": ["no machines resolve"]}, 400)
+
+        try:
+            packages, skipped = build_repository_rollout(repos, asset_ids)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, 400)
+        except Exception:
+            logger.exception("pkgmgr: repository rollout failed")
+            return Response({"detail": "rollout failed; see server logs"}, 500)
+        return Response(
+            {
+                "packages": [p.id for p in packages],
+                "targets": len(asset_ids),
+                "skipped": skipped,
+            },
+            201,
         )
 
 
@@ -505,7 +614,35 @@ class PkgmgrSearchView(APIView):
             }
             for p in catalog.order_by("package_id")[:50]
         ]
-        return Response({"results": results, "index_available": True})
+        # upstream distro/AUR search: packages nobody has installed yet
+        # (apt: Debian sources API, pacman: AUR RPC; merged after catalog)
+        upstream = upstream_search(manager, query)
+        seen = {r["PackageIdentifier"] for r in results}
+        for entry in upstream:
+            if entry["PackageIdentifier"] in seen:
+                continue
+            results.append(entry)
+            seen.add(entry["PackageIdentifier"])
+        # custom repositories always match the search as well
+        repos = PkgRepository.objects.filter(manager=manager, enabled=True)
+        if query:
+            repos = repos.filter(
+                Q(name__icontains=query) | Q(url__icontains=query)
+            )
+        repo_results = [
+            {
+                "PackageIdentifier": r.name,
+                "Name": r.name,
+                "Version": r.manager,
+                "Publisher": "pkgmgr-repository",
+                "URL": r.url,
+                "Repository": r.id,
+            }
+            for r in repos.order_by("name")[:10]
+        ]
+        return Response(
+            {"results": (repo_results + results)[:60], "index_available": True}
+        )
 
 
 class PkgmgrIngestView(APIView):

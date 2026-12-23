@@ -42,6 +42,8 @@ export async function createComponent(api) {
 			title() {
 				if (this.type === "upgrade_all") return this.$t("pkgmgr.upgrade_all")
 				if (this.type === "install") return this.$t("pkgmgr.install_package")
+				if (this.type === "uninstall") return this.$t("pkgmgr.uninstall_package")
+				if (this.type === "reinstall") return this.$t("pkgmgr.reinstall_package")
 				return this.$t("pkgmgr.upgrade_package")
 			},
 		},

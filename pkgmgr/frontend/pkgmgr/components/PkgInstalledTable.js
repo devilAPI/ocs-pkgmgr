@@ -22,25 +22,32 @@ export async function createComponent(api) {
 				errored: false,
 				errormsg: null,
 				rowdata: [],
-				rowheader: [
-					"package_id",
-					"name",
-					"installed_version",
-					"available_version",
-					"is_upgradable",
-					"source",
-					"asset_name",
-					"scope",
-					"actions",
-				],
 				upgradableOnly: false,
 				assetFilter: "",
 				jobModalKey: 0,
 				upgradePackageId: null,
 				upgradeManager: "",
+				jobType: "upgrade",
 				closeProcesses: [],
 				fixedTarget: null,
 			}
+		},
+
+		computed: {
+			// on the "All" sub-tab the rows mix providers: show the provider
+			// column right before the repository column
+			rowheader() {
+				const cols = [
+					"package_id",
+					"name",
+					"installed_version",
+					"available_version",
+					"is_upgradable",
+				]
+				if (!this.manager) cols.push("manager")
+				cols.push("source", "asset_name", "scope", "actions")
+				return cols
+			},
 		},
 
 		methods: {
@@ -52,13 +59,29 @@ export async function createComponent(api) {
 					if (this.upgradableOnly) query.upgradable = "true"
 					if (this.assetFilter) query.asset = this.assetFilter
 					if (this.manager) query.manager = this.manager
-					const res = await this.$api.generic.get("/pkgmgr/installed/", query)
-					const results = res?.results ?? res ?? []
-					this.rowdata = results.map((row) => ({
+					// the API paginates: follow every page so the table is
+					// not silently capped at the first 500 rows (hard
+					// ceiling below guards the browser against fleets with
+					// several 10k packages)
+					let offset = 0
+					let rows = []
+					for (let page = 0; page < 40; page++) {
+						const res = await this.$api.generic.get("/pkgmgr/installed/", {
+							...query,
+							offset,
+						})
+						const results = res?.results ?? res ?? []
+						rows = rows.concat(results)
+						if (!res?.next || !results.length) break
+						offset += results.length
+					}
+					this.rowdata = rows.map((row) => ({
 						...row,
 						is_upgradable: row.is_upgradable
 							? this.$t("generic.yes")
 							: this.$t("generic.no"),
+						// raw flag survives the display mapping above
+						upgradable: !!row.is_upgradable,
 						asset_name: row.asset_name || `#${row.asset}`,
 						actions: "",
 					}))
@@ -70,8 +93,19 @@ export async function createComponent(api) {
 				}
 			},
 
-			async upgrade(row) {
-				// per-row upgrade of one upgradable package on one machine
+			upgrade(row) {
+				this.openActionModal(row, "upgrade")
+			},
+			reinstall(row) {
+				this.openActionModal(row, "reinstall")
+			},
+			uninstall(row) {
+				this.openActionModal(row, "uninstall")
+			},
+			// per-row action on one package; the target defaults to this
+			// machine when the table is machine-filtered, else a picker
+			openActionModal(row, type) {
+				this.jobType = type
 				this.upgradePackageId = row.package_id
 				this.upgradeManager = row.manager || this.manager || ""
 				this.closeProcesses = []
@@ -147,13 +181,27 @@ export async function createComponent(api) {
 						{{ $t('pkgmgr.user_scope_only') }}
 					</span>
 				</template>
-				<template v-slot:cell(actions)="slotProps">
+				<template v-slot:cell(firstActions)="slotProps">
 						<button
-							v-if="slotProps.row.item.available_version"
+							v-if="slotProps.row.item.upgradable"
 							class="btn btn-sm btn-primary"
 							@click="upgrade(slotProps.row.item)"
 						>
 							{{ $t('pkgmgr.upgrade') }}
+						</button>
+						<button
+							class="btn btn-sm btn-outline-secondary ms-1"
+							:title="$t('pkgmgr.reinstall_hint')"
+							@click="reinstall(slotProps.row.item)"
+						>
+							{{ $t('pkgmgr.reinstall') }}
+						</button>
+						<button
+							class="btn btn-sm btn-outline-danger ms-1"
+							:title="$t('pkgmgr.uninstall_hint')"
+							@click="uninstall(slotProps.row.item)"
+						>
+							{{ $t('pkgmgr.uninstall') }}
 						</button>
 					</template>
 				</Datatable>
@@ -161,7 +209,7 @@ export async function createComponent(api) {
 				<PkgJobModal
 					ref="jobModal"
 					:key="jobModalKey"
-					:type="'upgrade'"
+					:type="jobType"
 					:package-id="upgradePackageId || ''"
 					:manager="upgradeManager"
 					:fixed-target="fixedTarget"

@@ -196,6 +196,7 @@ if [ "$1" = "policy" ]; then
     bash)    echo "bash:"; echo "  Installed: 5.2.15"; echo "  Candidate: 5.2.15" ;;
     firefox) echo "firefox:"; echo "  Candidate: 126.0.1" ;;
     heldpkg) echo "heldpkg:"; echo "  Candidate: 2.0" ;;
+    newpkg)  echo "newpkg:"; echo "  Candidate: 1.0" ;;
     *) echo "N: Unable to locate package $2" >&2; exit 100 ;;
   esac
   exit 0
@@ -394,12 +395,18 @@ SNAPLIST
       printf 'Name     Version  Rev   Publisher  Notes\nfirefox  126.0    4032  mozilla+   -\n'
       exit 0
     fi
+    if [ "$#" -gt 1 ]; then
+      # refreshing a single snap (Reinstall mode): never hangs
+      echo "snap refresh: refreshing $2"
+      exit 0
+    fi
     echo "snap refresh: downloading firefox 126.0"
     exec sleep 300 ;;
   info)
     case "$2" in firefox) echo "name: firefox"; exit 0 ;; esac
     exit 1 ;;
   install) echo "snap install: done"; exit 0 ;;
+  remove)  echo "snap remove: removed ${!#}"; exit 0 ;;
 esac
 exit 0
 EOF
@@ -522,7 +529,88 @@ case "$1" in
   upgrade)
     case " $* " in *' --greedy '*) echo "upgrading outdated packages"; exit 0 ;; esac
     echo "upgrading ${!#}"; exit 0 ;;
+  uninstall)
+    case " $* " in *' --cask '*) echo "uninstalled cask ${!#}"; exit 0 ;; esac
+    echo "uninstalled ${!#}"; exit 0 ;;
+  reinstall)
+    case " $* " in *' --cask '*) echo "reinstalled cask ${!#}"; exit 0 ;; esac
+    echo "reinstalled ${!#}"; exit 0 ;;
   update) echo "Updated Homebrew"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_flatpak_hint() { # flatpak variant that also has 'firefox' (id shared with apt)
+  fake flatpak <<'EOF'
+#!/bin/bash
+echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Flatpak 1.14.7"; exit 0 ;;
+  list) printf 'firefox\tFirefox (Flatpak)\t125.0.1\tflathub\n'; exit 0 ;;
+  info) exit 0 ;;
+  uninstall) echo "uninstalled ${!#}"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_flatpak_user() { # org.gnome.Calculator is a USER install: --system ops fail
+  fake flatpak <<'EOF'
+#!/bin/bash
+echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Flatpak 1.14.7"; exit 0 ;;
+  list) printf 'org.gnome.Calculator\tCalculator\t46.0\tflathub\n'; exit 0 ;;
+  info) exit 0 ;;
+  uninstall)
+    case " $* " in
+      *' --user '*) echo "uninstalled ${!#}"; exit 0 ;;
+    esac
+    echo "error: ${!#} is not installed system-wide" >&2
+    exit 1 ;;
+  install)
+    case " $* " in
+      *' --user '*) echo "installed ${!#}"; exit 0 ;;
+    esac
+    echo "error: ${!#} is a user installation" >&2
+    exit 1 ;;
+esac
+exit 0
+EOF
+}
+
+mk_brew_uninstall_caskretry() { # uninstall/reinstall fail with 'No available formula'
+  fake brew <<'EOF'
+#!/bin/bash
+echo "brew $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Homebrew 4.2.21"; exit 0 ;;
+  info) exit 0 ;;
+  list)
+    cask=0; name=""
+    for a in "${@:2}"; do
+      [ "$a" = "--cask" ] && cask=1
+      case "$a" in --*) ;; *) name=$a ;; esac
+    done
+    if [ $cask -eq 1 ]; then exit 1; fi
+    case "$name" in
+      slack) echo "slack 1.0"; exit 0 ;;
+    esac
+    exit 1 ;;
+  outdated) exit 0 ;;
+  uninstall)
+    case " $* " in
+      *' --cask '*) echo "uninstalled cask ${!#}"; exit 0 ;;
+    esac
+    echo "Error: No available formula with the name 'slack'." >&2
+    exit 1 ;;
+  reinstall)
+    case " $* " in
+      *' --cask '*) echo "reinstalled cask ${!#}"; exit 0 ;;
+    esac
+    echo "Error: No available formula with the name 'slack'." >&2
+    exit 1 ;;
 esac
 exit 0
 EOF
@@ -946,6 +1034,175 @@ if [ "$(calls brew)" -eq 5 ]; then ok 'cache hit: brew NOT invoked again'; else 
 run_collector --no-cache
 if [ "$(calls brew)" -eq 10 ]; then ok '--no-cache forces a fresh scan'; else bad "--no-cache: brew called $(calls brew) times"; fi
 if [ "$OUT" = "$OUT1" ]; then ok 'fresh scan output matches'; else bad 'fresh scan output differs'; fi
+
+echo '== 26. runner Uninstall with fake apt =='
+new_sandbox c26
+apt_set
+run_runner -Mode Uninstall -PackageId 7zip
+if [ $RC -eq 0 ]; then ok 'Uninstall exits 0'; else bad "Uninstall exit $RC"; fi
+if contains 'SUCCESS'; then ok 'Uninstall prints SUCCESS'; else bad "Uninstall output: $OUT"; fi
+if called 'apt-get remove -y 7zip'; then ok 'apt-get called with remove -y <id>'; else bad 'apt-get called with remove -y <id>'; fi
+if ! called 'apt-get purge'; then ok 'apt-get remove does NOT purge'; else bad 'apt-get purge performed'; fi
+if [ ! -s "$ERRF" ]; then ok 'runner writes nothing to stdout but the summary'; else bad 'unexpected runner output'; fi
+
+echo '== 27. runner Uninstall of an absent package =='
+new_sandbox c27
+apt_set
+run_runner -Mode Uninstall -PackageId no-such-package
+if [ $RC -eq 0 ]; then ok 'Uninstall of absent package exits 0'; else bad "absent Uninstall exit $RC"; fi
+if [ "$OUT" = "ALREADY-ABSENT: no-such-package" ]; then ok 'prints ALREADY-ABSENT: no-such-package'; else bad "absent Uninstall output: $OUT"; fi
+if ! called 'apt-get remove'; then ok 'no apt-get remove performed'; else bad 'apt-get remove performed on absent package'; fi
+if grep -q 'not installed - nothing to remove' "$LOGS"/pkgmgr-action-*.log 2>/dev/null; then
+  ok 'log notes the idempotent uninstall skip'
+else
+  bad 'log notes the idempotent uninstall skip'
+fi
+
+echo '== 28. runner Reinstall with fake apt =='
+new_sandbox c28
+apt_set
+run_runner -Mode Reinstall -PackageId 7zip
+if [ $RC -eq 0 ]; then ok 'Reinstall exits 0'; else bad "Reinstall exit $RC"; fi
+if contains 'SUCCESS'; then ok 'Reinstall prints SUCCESS'; else bad "Reinstall output: $OUT"; fi
+if called 'apt-get install -y --reinstall 7zip'; then ok 'apt-get called with install -y --reinstall <id>'; else bad 'apt-get called with install -y --reinstall <id>'; fi
+run_runner -Mode Reinstall -PackageId newpkg
+if [ $RC -eq 0 ]; then ok 'Reinstall of absent package exits 0'; else bad "absent Reinstall exit $RC"; fi
+if contains 'SUCCESS'; then ok 'absent Reinstall prints SUCCESS'; else bad "absent Reinstall output: $OUT"; fi
+if called 'apt-get -y install newpkg'; then ok 'Reinstall of absent package runs a plain install'; else bad 'Reinstall of absent package runs a plain install'; fi
+if ! called 'apt-get install -y --reinstall newpkg'; then ok 'no --reinstall flag on the fresh install'; else bad '--reinstall used on a fresh install'; fi
+
+echo '== 29. runner Uninstall/Reinstall: pacman, dnf, snap, pkg =='
+new_sandbox c29a
+mk_pacman_basic
+run_runner -Mode Uninstall -PackageId firefox
+if [ $RC -eq 0 ]; then ok 'pacman Uninstall exits 0'; else bad "pacman Uninstall exit $RC"; fi
+if called 'pacman -R --noconfirm firefox'; then ok 'pacman called with -R --noconfirm <id>'; else bad 'pacman called with -R --noconfirm <id>'; fi
+if ! called 'pacman -Rns'; then ok 'pacman uninstall keeps dependencies (no -Rns)'; else bad 'pacman -Rns used'; fi
+new_sandbox c29b
+mk_pacman_aur; mk_checkupdates; mk_yay
+BUILD_USER=builder
+run_runner -Mode Reinstall -PackageId yay-thing
+BUILD_USER=""
+if [ $RC -eq 0 ]; then ok 'AUR Reinstall exits 0'; else bad "AUR Reinstall exit $RC"; fi
+if called 'yay -S --noconfirm --needed yay-thing'; then ok 'AUR Reinstall retried via yay'; else bad 'AUR Reinstall retried via yay'; fi
+new_sandbox c29c
+mk_rpm; mk_dnf
+run_runner -Mode Uninstall -PackageId firefox
+if [ $RC -eq 0 ]; then ok 'dnf Uninstall exits 0'; else bad "dnf Uninstall exit $RC"; fi
+if called 'dnf -y remove firefox'; then ok 'dnf called with -y remove <id>'; else bad 'dnf called with -y remove <id>'; fi
+run_runner -Mode Reinstall -PackageId firefox
+if [ $RC -eq 0 ]; then ok 'dnf Reinstall exits 0'; else bad "dnf Reinstall exit $RC"; fi
+if called 'dnf -y reinstall firefox'; then ok 'dnf called with -y reinstall <id>'; else bad 'dnf called with -y reinstall <id>'; fi
+new_sandbox c29d
+mk_snap
+run_runner -Mode Uninstall -PackageId firefox
+if [ $RC -eq 0 ]; then ok 'snap Uninstall exits 0'; else bad "snap Uninstall exit $RC"; fi
+if called 'snap remove firefox'; then ok 'snap called with remove <id>'; else bad 'snap called with remove <id>'; fi
+run_runner -Mode Reinstall -PackageId firefox
+if [ $RC -eq 0 ]; then ok 'snap Reinstall exits 0'; else bad "snap Reinstall exit $RC"; fi
+if called 'snap refresh firefox'; then ok 'snap Reinstall re-deploys via refresh <id>'; else bad 'snap Reinstall re-deploys via refresh <id>'; fi
+new_sandbox c29e
+mk_pkg
+run_runner -Mode Uninstall -PackageId pkgapp
+if [ $RC -eq 0 ]; then ok 'pkg Uninstall exits 0'; else bad "pkg Uninstall exit $RC"; fi
+if called 'pkg delete -y pkgapp'; then ok 'pkg called with delete -y <id>'; else bad 'pkg called with delete -y <id>'; fi
+run_runner -Mode Reinstall -PackageId pkgapp
+if [ $RC -eq 0 ]; then ok 'pkg Reinstall exits 0'; else bad "pkg Reinstall exit $RC"; fi
+if called 'pkg install -fy pkgapp'; then ok 'pkg called with install -fy <id>'; else bad 'pkg called with install -fy <id>'; fi
+
+echo '== 30. runner flatpak Uninstall/Reinstall (manager hint + user retry) =='
+new_sandbox c30
+apt_set
+mk_flatpak_hint
+run_runner -Mode Uninstall -PackageId firefox -Manager flatpak
+if [ $RC -eq 0 ]; then ok 'flatpak-hint Uninstall exits 0'; else bad "flatpak-hint Uninstall exit $RC"; fi
+if contains 'SUCCESS'; then ok 'flatpak-hint Uninstall prints SUCCESS'; else bad "flatpak-hint Uninstall output: $OUT"; fi
+if called 'flatpak uninstall -y --system firefox'; then ok 'flatpak uninstall -y --system <id> called'; else bad 'flatpak uninstall -y --system <id> called'; fi
+if ! called 'apt-get remove'; then ok 'manager hint: apt-get remove NOT called'; else bad 'manager hint ignored: apt uninstall attempted'; fi
+run_runner -Mode Uninstall -PackageId firefox
+if called 'apt-get remove -y firefox'; then ok 'auto-probe (no hint) resolves apt first'; else bad 'auto-probe should resolve apt for firefox'; fi
+new_sandbox c30b
+mk_flatpak_user
+run_runner -Mode Uninstall -PackageId org.gnome.Calculator -Manager flatpak
+if [ $RC -eq 0 ]; then ok 'flatpak user-install Uninstall exits 0'; else bad "flatpak user Uninstall exit $RC"; fi
+if called 'flatpak uninstall -y --system org.gnome.Calculator' && called 'flatpak uninstall -y --user org.gnome.Calculator'; then
+  ok 'system uninstall retried with --user'
+else
+  bad 'system uninstall not retried with --user'
+fi
+run_runner -Mode Reinstall -PackageId org.gnome.Calculator -Manager flatpak
+if [ $RC -eq 0 ]; then ok 'flatpak user-install Reinstall exits 0'; else bad "flatpak user Reinstall exit $RC"; fi
+if called 'flatpak install -y --user --reinstall org.gnome.Calculator'; then ok 'system reinstall retried with --user'; else bad 'system reinstall not retried with --user'; fi
+new_sandbox c30c
+mk_flatpak
+run_runner -Mode Uninstall -PackageId org.mozilla.firefox
+if [ $RC -eq 0 ]; then ok 'flatpak Uninstall exits 0'; else bad "flatpak Uninstall exit $RC"; fi
+if contains 'SUCCESS'; then ok 'flatpak Uninstall prints SUCCESS'; else bad "flatpak Uninstall output: $OUT"; fi
+
+echo '== 31. runner brew Uninstall/Reinstall =='
+new_sandbox c31
+mk_brew
+run_runner -Mode Uninstall -PackageId wget -Manager brew
+if [ $RC -eq 0 ]; then ok 'brew Uninstall exits 0'; else bad "brew Uninstall exit $RC"; fi
+if contains 'SUCCESS'; then ok 'brew Uninstall prints SUCCESS'; else bad "brew Uninstall output: $OUT"; fi
+if called 'brew uninstall wget'; then ok 'brew uninstall <id> performed'; else bad 'brew uninstall <id> performed'; fi
+run_runner -Mode Uninstall -PackageId firefox -Manager brew
+if [ $RC -eq 0 ]; then ok 'brew cask Uninstall exits 0'; else bad "brew cask Uninstall exit $RC"; fi
+if called 'brew uninstall --cask firefox'; then ok 'installed cask uninstalled with --cask'; else bad 'installed cask uninstalled with --cask'; fi
+run_runner -Mode Uninstall -PackageId visual-studio-code -Manager brew
+if [ $RC -eq 0 ]; then ok 'brew Uninstall of absent package exits 0'; else bad "brew absent Uninstall exit $RC"; fi
+if [ "$OUT" = 'ALREADY-ABSENT: visual-studio-code' ]; then ok 'brew absent Uninstall prints ALREADY-ABSENT'; else bad "brew absent Uninstall output: $OUT"; fi
+if ! called 'brew uninstall visual-studio-code'; then ok 'no brew uninstall performed'; else bad 'brew uninstall performed on absent package'; fi
+run_runner -Mode Reinstall -PackageId wget -Manager brew
+if [ $RC -eq 0 ]; then ok 'brew Reinstall exits 0'; else bad "brew Reinstall exit $RC"; fi
+if called 'brew reinstall wget'; then ok 'brew reinstall <id> performed'; else bad 'brew reinstall <id> performed'; fi
+run_runner -Mode Reinstall -PackageId firefox -Manager brew
+if [ $RC -eq 0 ]; then ok 'brew cask Reinstall exits 0'; else bad "brew cask Reinstall exit $RC"; fi
+if called 'brew reinstall --cask firefox'; then ok 'installed cask reinstalled with --cask'; else bad 'installed cask reinstalled with --cask'; fi
+run_runner -Mode Reinstall -PackageId visual-studio-code -Manager brew
+if [ $RC -eq 0 ]; then ok 'brew Reinstall of absent package exits 0'; else bad "brew absent Reinstall exit $RC"; fi
+if called 'brew install visual-studio-code'; then ok 'brew Reinstall of absent package falls back to install'; else bad 'brew Reinstall of absent package falls back to install'; fi
+if ! called 'brew reinstall visual-studio-code'; then ok 'no brew reinstall on absent package'; else bad 'brew reinstall performed on absent package'; fi
+new_sandbox c31b
+mk_brew_uninstall_caskretry
+run_runner -Mode Uninstall -PackageId slack -Manager brew
+if [ $RC -eq 0 ]; then ok 'brew uninstall cask retry exits 0'; else bad "brew uninstall cask retry exit $RC"; fi
+if called 'brew uninstall slack' && called 'brew uninstall --cask slack'; then
+  ok 'brew uninstall retried with --cask on No available formula'
+else
+  bad 'brew uninstall --cask retry missing'
+fi
+run_runner -Mode Reinstall -PackageId slack -Manager brew
+if [ $RC -eq 0 ]; then ok 'brew reinstall cask retry exits 0'; else bad "brew reinstall cask retry exit $RC"; fi
+if called 'brew reinstall slack' && called 'brew reinstall --cask slack'; then
+  ok 'brew reinstall retried with --cask on No available formula'
+else
+  bad 'brew reinstall --cask retry missing'
+fi
+
+echo '== 32. runner brew Uninstall as root: delegation via runuser =='
+new_sandbox c32
+mk_brew; mk_runuser; mk_root_id
+BREW_USER=brewuser
+run_runner -Mode Uninstall -PackageId wget -Manager brew
+BREW_USER=""
+if [ $RC -eq 0 ]; then ok 'brew Uninstall as root exits 0 (delegated)'; else bad "delegated Uninstall exit $RC"; fi
+if called 'runuser -u brewuser --'; then ok 'brew uninstall delegated via runuser -u brewuser --'; else bad 'brew uninstall delegated via runuser'; fi
+if called 'brew uninstall wget'; then ok 'uninstall ran through the delegated user'; else bad 'uninstall ran through the delegated user'; fi
+
+echo '== 33. runner invalid mode / manager rejection =='
+new_sandbox c33
+apt_set
+run_runner -Mode Destroy -PackageId 7zip
+if [ $RC -eq 1 ]; then ok 'invalid mode exits 1'; else bad "invalid mode exit $RC"; fi
+if contains 'FAILURE exit=1'; then ok 'invalid mode prints FAILURE exit=1'; else bad "invalid mode output: $OUT"; fi
+run_runner -Mode Install -PackageId 7zip -Manager rpm
+if [ $RC -eq 1 ]; then ok 'invalid manager exits 1'; else bad "invalid manager exit $RC"; fi
+if contains 'FAILURE exit=1'; then ok 'invalid manager prints FAILURE exit=1'; else bad "invalid manager output: $OUT"; fi
+run_runner -Mode Uninstall
+if [ $RC -eq 1 ]; then ok 'Uninstall without -PackageId exits 1'; else bad "Uninstall without PackageId exit $RC"; fi
+run_runner -Mode Reinstall
+if [ $RC -eq 1 ]; then ok 'Reinstall without -PackageId exits 1'; else bad "Reinstall without PackageId exit $RC"; fi
 
 # -------------------------------------------------------------------- summary
 echo

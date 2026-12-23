@@ -21,8 +21,10 @@ Package layout (verified live against the v3 agent):
   working directory is the agent install dir, so absolute paths are required.
 """
 
+import json
 import logging
 import re
+from pathlib import Path
 
 from asset.asset_group.models import AssetGroup
 from asset.inventory_base.models import InventoryBase
@@ -137,7 +139,8 @@ def group_assets_by_os(asset_ids):
 
 def _close_processes_for(job):
     """List of process/service names that will be stopped for this job."""
-    if job.type in ("install", "upgrade"):
+    if job.type in ("install", "upgrade", "reinstall"):
+        # uninstall lets the runner kill what it must stop anyway
         pkgs = PkgPackage.objects.filter(package_id=job.package_id)
         if pkgs and pkgs[0].close_before_install:
             return pkgs[0].process_names()
@@ -158,11 +161,15 @@ def runner_command(job, os_key):
     Raises ValueError for unsafe tokens or an over-long command; callers
     must catch it and mark the job failed instead of leaving it pending.
     """
-    if job.type in ("install", "upgrade"):
+    if job.type in ("install", "upgrade", "uninstall", "reinstall"):
         validate_command_token(job.package_id, "package id")
-    mode = {"install": "Install", "upgrade": "Upgrade", "upgrade_all": "UpgradeAll"}[
-        job.type
-    ]
+    mode = {
+        "install": "Install",
+        "upgrade": "Upgrade",
+        "upgrade_all": "UpgradeAll",
+        "uninstall": "Uninstall",
+        "reinstall": "Reinstall",
+    }[job.type]
     if os_key == OS_WIN:
         parts = [
             "powershell",
@@ -178,13 +185,17 @@ def runner_command(job, os_key):
         runner = MAC_RUNNER_PATH if os_key == OS_MAC else LIN_RUNNER_PATH
         parts = ["/bin/bash", runner, "-Mode", mode]
         stop_flag = "-StopServices"
-    if job.type in ("install", "upgrade"):
+    if job.type in ("install", "upgrade", "uninstall", "reinstall"):
         parts.append("-PackageId")
         parts.append(job.package_id)
     # explicit provider hint: the Linux runner probes managers in a fixed
     # order otherwise, which could resolve a different manager's package
     # of the same name (e.g. a flatpak deployed through apt)
-    if os_key == OS_LIN and job.type in ("install", "upgrade") and job.manager:
+    if (
+        os_key == OS_LIN
+        and job.type in ("install", "upgrade", "uninstall", "reinstall")
+        and job.manager
+    ):
         validate_command_token(job.manager, "manager")
         parts.append("-Manager")
         parts.append(job.manager)
@@ -408,3 +419,214 @@ def refresh_package_index(force=False, url=None):
     settings.save(update_fields=["last_index_refresh"])
     logger.info("pkgmgr: %s", f"package index refreshed: {len(normalized)} entries")
     return True, f"index refreshed: {len(normalized)} entries"
+
+
+# ---------------------------------------------------------------- repositories
+# custom repository rollout: one deployment package per repository, carrying
+# the definition JSON + the per-OS register script, one Result per target
+REPO_OS = {
+    "winget": "WIN",
+    "apt": "LIN",
+    "pacman": "LIN",
+    "dnf": "LIN",
+    "flatpak": "LIN",
+}
+REPO_SCRIPTS = {
+    "WIN": "win/repo-add.ps1",
+    "LIN": "linux/repo-add.sh",
+}
+
+
+def build_repository_rollout(repos, asset_ids):
+    """Register the given custom repositories on the target machines.
+
+    Returns the created deployment packages; a repo whose OS has no target
+    in the snapshot is skipped (listed in the skipped return value).
+    """
+    from deployment.action.models import DeploymentAction
+    from deployment.result.models import Result
+
+    from .models import PkgRepository  # noqa: F401  (type hint clarity)
+    from .views import _store_content, _store_script
+
+    groups = group_assets_by_os(asset_ids)
+    packages, skipped = [], []
+    for repo in repos:
+        os_key = REPO_OS.get(repo.manager)
+        if not os_key:
+            skipped.append(f"{repo.name} (unsupported manager)")
+            continue
+        targets = groups.get(os_key, [])
+        if not targets:
+            skipped.append(f"{repo.name} (no {os_key} target)")
+            continue
+        stage = WIN_STAGE_DIR if os_key == OS_WIN else LIN_STAGE_DIR
+        def_name = f"pkgmgr-repo-{repo.name}.json"
+        def_content = json.dumps(
+            {
+                "name": repo.name,
+                "manager": repo.manager,
+                "url": repo.url,
+                "key_url": repo.key_url,
+                "suite": repo.suite,
+                "components": repo.components,
+                "extra_args": repo.extra_args,
+            }
+        )
+        if os_key == OS_WIN:
+            command = (
+                "powershell -ExecutionPolicy Bypass "
+                f"-File {stage}\\repo-add.ps1 -DefFile {stage}\\{def_name}"
+            )
+        else:
+            # absolute def path: the agent runs EXEC with its own install
+            # dir as CWD, a relative name would miss the staged file
+            command = f"/bin/bash {stage}/repo-add.sh {stage}/{def_name}"
+        if len(command) > 200:
+            raise ValueError(
+                f"register command for repo '{repo.name}' exceeds the 200-char "
+                "core limit; shorten the repository name"
+            )
+
+        package = Package.objects.create(
+            name=f"PkgMgr repo {repo.name} [{os_key}]",
+            description=(
+                f"Registers the custom repository '{repo.name}' "
+                f"({repo.manager}). Generated by the pkgmgr extension."
+            ),
+            target_os=os_key,
+        )
+        fm_def = _store_content(def_name, def_content)
+        DeploymentAction.objects.create(
+            package=package,
+            name="Store repo definition",
+            priority=1,
+            action_type="STORE",
+            command=stage,
+            file=fm_def,
+            original_file_name=def_name,
+        )
+        fm_script = _store_script(REPO_SCRIPTS[os_key])
+        DeploymentAction.objects.create(
+            package=package,
+            name="Store register script",
+            priority=2,
+            action_type="STORE",
+            command=stage,
+            file=fm_script,
+            original_file_name=Path(REPO_SCRIPTS[os_key]).name,
+        )
+        DeploymentAction.objects.create(
+            package=package,
+            name="Register repository",
+            priority=3,
+            action_type="EXEC",
+            command=command,
+            file=None,
+            original_file_name=None,
+        )
+        for asset in InventoryBase.objects.filter(id__in=targets):
+            Result.objects.create(
+                package=package,
+                asset=asset,
+                name=f"PkgMgr repo {repo.name}",
+                status=1,  # waiting notification
+                comment="",
+            )
+        repo.last_rollout = timezone.now()
+        repo.save(update_fields=["last_rollout", "updated_at"])
+        packages.append(package)
+        logger.info(
+            "pkgmgr: repository rollout %s -> package %s (%d targets)",
+            repo.name,
+            package.id,
+            len(targets),
+        )
+    if not packages:
+        raise ValueError("no repository could be rolled out: " + "; ".join(skipped))
+    return packages, skipped
+
+
+# ------------------------------------------------------- upstream search
+# server-side search against the distro / AUR package APIs so Search &
+# deploy finds packages nobody has installed yet
+UPSTREAM_TIMEOUT = 10  # seconds
+
+
+def _http_get_json(url):
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=UPSTREAM_TIMEOUT) as resp:  # nosec
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        logger.warning("pkgmgr: upstream search failed: %s", url)
+        return None
+
+
+def upstream_search(manager, query):
+    """Search the distro (Debian sources API) / AUR RPC for packages.
+
+    Returns entries in the same shape as the local winget index:
+    {PackageIdentifier, Name, Version, Publisher}.
+    """
+    import urllib.parse
+
+    query = (query or "").strip()
+    if len(query) < 2:
+        return []
+    if manager == "apt":
+        data = _http_get_json(
+            "https://sources.debian.org/api/search/"
+            + urllib.parse.quote(query)
+            + "/"
+        )
+        if not data:
+            return []
+        results = []
+        res = data.get("results") or {}
+        exact = res.get("exact") or {}
+        if exact.get("name"):
+            results.append(
+                {
+                    "PackageIdentifier": exact["name"],
+                    "Name": exact["name"],
+                    "Version": "",
+                    "Publisher": "Debian",
+                }
+            )
+        for other in res.get("other") or []:
+            name = other.get("name") or ""
+            if not name or len(results) >= 50:
+                continue
+            if name == exact.get("name"):
+                continue
+            results.append(
+                {
+                    "PackageIdentifier": name,
+                    "Name": name,
+                    "Version": "",
+                    "Publisher": "Debian",
+                }
+            )
+        return results
+    if manager == "pacman":
+        data = _http_get_json(
+            "https://aur.archlinux.org/rpc/?v=5&type=search&arg="
+            + urllib.parse.quote(query)
+        )
+        results = []
+        for entry in (data or {}).get("results") or []:
+            name = entry.get("Name") or ""
+            if not name or len(results) >= 50:
+                continue
+            results.append(
+                {
+                    "PackageIdentifier": name,
+                    "Name": name,
+                    "Version": entry.get("Version") or "",
+                    "Publisher": "AUR",
+                }
+            )
+        return results
+    return []

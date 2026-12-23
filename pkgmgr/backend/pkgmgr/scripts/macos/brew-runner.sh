@@ -4,9 +4,9 @@
 #                  extension (macOS), executed by OCS deployment packages.
 #
 # Usage:
-#   brew-runner.sh -Mode Install|Upgrade|UpgradeAll [-PackageId <id>]
-#                  [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]
-#                  [-LogRetentionDays 30]
+#   brew-runner.sh -Mode Install|Upgrade|UpgradeAll|Uninstall|Reinstall
+#                  [-PackageId <id>] [-StopServices <svc1,svc2>]
+#                  [-TimeoutSeconds 1800] [-LogRetentionDays 30]
 #
 # This provider only handles brew (no -Manager parameter).
 #
@@ -16,11 +16,20 @@
 #   Upgrade      brew upgrade <id> (casks: brew upgrade --cask <id>)
 #   UpgradeAll   brew update (guarded - a failure is NOT fatal, log only)
 #                then brew upgrade --greedy
+#   Uninstall    brew uninstall <id> (installed casks: brew uninstall --cask
+#                <id>; also retried as a cask when the formula removal fails
+#                with "No available formula", like the install path)
+#   Reinstall    brew reinstall <id> (brew has a native reinstall; installed
+#                casks: brew reinstall --cask <id>, plus the same "No
+#                available formula" retry). A package that is not installed
+#                is simply installed (same as Install).
 #
 # Idempotency pre-checks:
 #   Install/Upgrade  already installed at >= available version ->
 #                     prints "ALREADY-SATISFIED: <id>", exit 0
 #   UpgradeAll       nothing outdated -> prints "ALREADY-UP-TO-DATE", exit 0
+#   Uninstall        not installed -> prints "ALREADY-ABSENT: <id>", exit 0
+#   Reinstall        not installed -> falls through to a plain brew install
 #
 # Exit codes (hard contract):
 #   0     success / already satisfied
@@ -42,9 +51,9 @@
 # /var/tmp/ocs-pkgmgr/logs), one log line per brew output line; logs older
 # than -LogRetentionDays are purged at start. The final single-line summary
 # goes to stdout: "SUCCESS: brew <Mode> <id> completed" /
-# "ALREADY-SATISFIED: <id>" / "ALREADY-UP-TO-DATE" / "REBOOT-REQUIRED: ..." /
-# "FAILURE exit=N: <log tail>" - the same summary vocabulary as the Linux
-# and Windows runners.
+# "ALREADY-SATISFIED: <id>" / "ALREADY-UP-TO-DATE" / "ALREADY-ABSENT: <id>"
+# / "REBOOT-REQUIRED: ..." / "FAILURE exit=N: <log tail>" - the same summary
+# vocabulary as the Linux and Windows runners.
 #
 # Bash 3.2 compatible (no mapfile, no associative arrays, no ${var,,}).
 
@@ -60,7 +69,7 @@ LOG_DIR="${PKG_LOG_DIR:-/var/tmp/ocs-pkgmgr/logs}"
 
 usage() {
     printf '%s\n' \
-        'usage: brew-runner.sh -Mode Install|Upgrade|UpgradeAll [-PackageId <id>]' \
+        'usage: brew-runner.sh -Mode Install|Upgrade|UpgradeAll|Uninstall|Reinstall [-PackageId <id>]' \
         '                      [-StopServices <svc1,svc2>]' \
         '                      [-TimeoutSeconds 1800] [-LogRetentionDays 30]' \
         >&2
@@ -129,9 +138,9 @@ log "=== brew action start: mode=$MODE package=$PACKAGE_ID pid $$ ==="
 # ------------------------------------------------------------- validation ----
 MODE_L=$(printf '%s' "$MODE" | tr '[:upper:]' '[:lower:]')
 case "$MODE_L" in
-    install|upgrade|upgradeall) ;;
+    install|upgrade|upgradeall|uninstall|reinstall) ;;
     *)
-        log "invalid or missing -Mode '$MODE' (Install|Upgrade|UpgradeAll)"
+        log "invalid or missing -Mode '$MODE' (Install|Upgrade|UpgradeAll|Uninstall|Reinstall)"
         finish_failure 1 1
         ;;
 esac
@@ -397,7 +406,8 @@ if [ "$MODE_L" = "upgradeall" ]; then
         log "nothing outdated - machine already up to date"
         finish 0 "ALREADY-UP-TO-DATE"
     fi
-elif [ "$MODE_L" = "install" ] || [ "$MODE_L" = "upgrade" ]; then
+elif [ "$MODE_L" = "install" ] || [ "$MODE_L" = "upgrade" ] \
+  || [ "$MODE_L" = "uninstall" ] || [ "$MODE_L" = "reinstall" ]; then
     # installed formula? "brew list --versions <id>"
     run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" list --versions "$PACKAGE_ID"
     rc=$?
@@ -421,6 +431,15 @@ elif [ "$MODE_L" = "install" ] || [ "$MODE_L" = "upgrade" ]; then
         if [ -n "$INSTALLED_VER" ]; then
             log "package '$PACKAGE_ID' already installed ($INSTALLED_VER) - nothing to do"
             finish 0 "ALREADY-SATISFIED: $PACKAGE_ID"
+        fi
+    elif [ "$MODE_L" = "uninstall" ]; then
+        if [ -z "$INSTALLED_VER" ]; then
+            log "package '$PACKAGE_ID' is not installed - nothing to remove"
+            finish 0 "ALREADY-ABSENT: $PACKAGE_ID"
+        fi
+    elif [ "$MODE_L" = "reinstall" ]; then
+        if [ -z "$INSTALLED_VER" ]; then
+            log "package '$PACKAGE_ID' is not installed - reinstall runs as a plain install"
         fi
     else
         # Upgrade: already at >= available version -> nothing to do
@@ -491,6 +510,60 @@ case "$MODE_L" in
         rc=$?
         log_brew_output "$BREW_OUT"
         log_brew_output "$BREW_ERR"
+        ;;
+    uninstall)
+        if [ "$IS_CASK" -eq 1 ]; then
+            run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" uninstall --cask "$PACKAGE_ID"
+            rc=$?
+            log_brew_output "$BREW_OUT"
+            log_brew_output "$BREW_ERR"
+        else
+            run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" uninstall "$PACKAGE_ID"
+            rc=$?
+            log_brew_output "$BREW_OUT"
+            log_brew_output "$BREW_ERR"
+            if [ "$rc" -ne 0 ] && brew_output_matches "no available formula"; then
+                log "formula uninstall failed with 'No available formula', retrying as cask"
+                run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" uninstall --cask "$PACKAGE_ID"
+                rc=$?
+                log_brew_output "$BREW_OUT"
+                log_brew_output "$BREW_ERR"
+            fi
+        fi
+        ;;
+    reinstall)
+        if [ -z "$INSTALLED_VER" ]; then
+            # not installed: reinstall is a plain install (same as Install)
+            run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" install "$PACKAGE_ID"
+            rc=$?
+            log_brew_output "$BREW_OUT"
+            log_brew_output "$BREW_ERR"
+            if [ "$rc" -ne 0 ] && brew_output_matches "no available formula"; then
+                log "formula install failed with 'No available formula', retrying as cask"
+                run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" install --cask "$PACKAGE_ID"
+                rc=$?
+                log_brew_output "$BREW_OUT"
+                log_brew_output "$BREW_ERR"
+            fi
+        elif [ "$IS_CASK" -eq 1 ]; then
+            # brew has a native reinstall; casks need the --cask variant
+            run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" reinstall --cask "$PACKAGE_ID"
+            rc=$?
+            log_brew_output "$BREW_OUT"
+            log_brew_output "$BREW_ERR"
+        else
+            run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" reinstall "$PACKAGE_ID"
+            rc=$?
+            log_brew_output "$BREW_OUT"
+            log_brew_output "$BREW_ERR"
+            if [ "$rc" -ne 0 ] && brew_output_matches "no available formula"; then
+                log "formula reinstall failed with 'No available formula', retrying as cask"
+                run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" reinstall --cask "$PACKAGE_ID"
+                rc=$?
+                log_brew_output "$BREW_OUT"
+                log_brew_output "$BREW_ERR"
+            fi
+        fi
         ;;
 esac
 

@@ -8,6 +8,20 @@
     -Mode Install      -PackageId <id>          winget install
     -Mode Upgrade      -PackageId <id>          winget upgrade <id>
     -Mode UpgradeAll                            winget upgrade --all
+    -Mode Uninstall    -PackageId <id>          winget uninstall --id <id>
+    -Mode Reinstall    -PackageId <id>          winget uninstall followed by
+                                               winget install
+
+  Uninstall/Reinstall semantics:
+    - Uninstall issues `winget uninstall --id <id> --silent
+      --accept-source-agreements --disable-interactivity` WITHOUT --scope:
+      winget matches the recorded installation, so per-user packages are
+      uninstalled per-user and machine packages machine-wide.
+    - Reinstall uninstalls first, then installs with the same flags as the
+      Install path (incl. --scope machine with the no-scope retry).
+    - Idempotency: Uninstall of a package that is not installed prints
+      "ALREADY-ABSENT: <id>" and exits 0; Reinstall of a not-installed
+      package skips the uninstall step and runs a plain install.
 
   Optional pre-step (-CloseProcesses "PDF24,Teams,..."): graceful close of
   each process (CloseMainWindow), wait for the grace period, then Stop-Process.
@@ -30,7 +44,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Install', 'Upgrade', 'UpgradeAll')]
+    [ValidateSet('Install', 'Upgrade', 'UpgradeAll', 'Uninstall', 'Reinstall')]
     [string]$Mode,
 
     [string]$PackageId = '',
@@ -214,14 +228,36 @@ if ($CloseProcesses) {
 }
 
 # Idempotency pre-check: is the target state already present?
-if ($Mode -eq 'Install' -and $PackageId) {
+$packageInstalled = $false
+if ($PackageId -and ($Mode -eq 'Install' -or $Mode -eq 'Uninstall' -or $Mode -eq 'Reinstall')) {
     $installed = & $script:WingetExe list --id $PackageId --exact --source winget --disable-interactivity 2>$null
-    if ($LASTEXITCODE -eq 0 -and @($installed).Count -gt 2) {
+    if ($LASTEXITCODE -eq 0 -and @($installed).Count -gt 2) { $packageInstalled = $true }
+    if ($Mode -eq 'Install' -and $packageInstalled) {
         Write-Log "package '$PackageId' already installed - nothing to do"
         Write-Output "ALREADY-INSTALLED: $PackageId"
         exit 0
     }
+    if ($Mode -eq 'Uninstall' -and -not $packageInstalled) {
+        Write-Log "package '$PackageId' not installed - nothing to remove"
+        Write-Output "ALREADY-ABSENT: $PackageId"
+        exit 0
+    }
+    if ($Mode -eq 'Reinstall' -and -not $packageInstalled) {
+        Write-Log "package '$PackageId' not installed - reinstall runs as a plain install"
+    }
 }
+
+# winget uninstall invocation (shared by Uninstall and the Reinstall pre-step):
+# no --scope - winget matches the recorded installation, so per-user packages
+# are uninstalled per-user and machine packages machine-wide.
+$uninstallArgs = @(
+    'uninstall',
+    '--id',
+    $PackageId,
+    '--silent',
+    '--accept-source-agreements',
+    '--disable-interactivity'
+)
 
 switch ($Mode) {
     'Install' {
@@ -241,6 +277,30 @@ switch ($Mode) {
     }
     'UpgradeAll' {
         $result = Invoke-WingetCommand -WingetArgs (@('upgrade', '--all', '--include-unknown') + $commonArgs)
+    }
+    'Uninstall' {
+        $result = Invoke-WingetCommand -WingetArgs $uninstallArgs
+    }
+    'Reinstall' {
+        # uninstall first (skipped when the pre-check found nothing installed -
+        # reinstall of an absent package is a plain install)
+        if ($packageInstalled) {
+            $uninstallResult = Invoke-WingetCommand -WingetArgs $uninstallArgs
+            if ($uninstallResult.Code -ne 0 -and $uninstallResult.Code -ne 3010) {
+                Write-Log "uninstall step of reinstall failed (exit $($uninstallResult.Code))" 'Error'
+                Write-Output "FAILURE exit=$($uninstallResult.Code) : $(Get-LogTail)"
+                exit 1
+            }
+            if ($uninstallResult.Code -eq 3010) {
+                Write-Log 'uninstall step signalled a reboot - continuing with the install step' 'Warning'
+            }
+        }
+        # install step: same flags as the Install path
+        $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact', '--scope', 'machine') + $commonArgs)
+        if ($result.Code -ne 0 -and $result.Code -ne 3010) {
+            Write-Log "machine scope failed (exit $($result.Code)), retrying without --scope" 'Warning'
+            $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact') + $commonArgs)
+        }
     }
 }
 

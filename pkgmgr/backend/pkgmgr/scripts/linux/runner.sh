@@ -4,14 +4,16 @@
 # Invoked by the OCS Inventory v3 agent (as root) via EXEC with an absolute
 # path. Usage:
 #
-#   runner.sh -Mode Install|Upgrade|UpgradeAll [-PackageId <id>]
+#   runner.sh -Mode Install|Upgrade|UpgradeAll|Uninstall|Reinstall
+#             [-PackageId <id>]
 #             [-Manager <apt|pacman|flatpak|snap|dnf|pkg|brew>]
 #             [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]
 #             [-LogRetentionDays 30]
 #
 # A final single-line summary is printed on stdout (the only stdout write):
 #   "SUCCESS: ..." / "ALREADY-SATISFIED: <id>" / "ALREADY-UP-TO-DATE" /
-#   "REBOOT-REQUIRED: ..." / "FAILURE exit=N: <log tail>"
+#   "ALREADY-ABSENT: <id>" / "REBOOT-REQUIRED: ..." /
+#   "FAILURE exit=N: <log tail>"
 #
 # Exit codes (hard contract):
 #   0     success / already-satisfied
@@ -24,6 +26,32 @@
 # order apt, dnf, pacman, flatpak, snap, pkg, brew (apt-cache policy -> apt;
 # dnf info; pacman -Si; flatpak info; snap info; pkg info; brew info). For
 # UpgradeAll the first installed manager in the same order wins.
+#
+# Uninstall/Reinstall: -Manager if given, else the first manager (same probe
+# order apt, dnf, pacman, flatpak, snap, pkg, brew) that has the package
+# INSTALLED (dpkg-query / pacman -Qi / rpm -q / flatpak list / snap list /
+# pkg query / brew list --versions). Uninstall of a package that is not
+# installed under the resolved manager prints "ALREADY-ABSENT: <id>" and
+# exits 0; Reinstall of a not-installed package degrades to a plain Install.
+# Per-manager operations:
+#   apt      Uninstall: apt-get remove -y <id> (config files are kept, no
+#            purge); Reinstall: apt-get install -y --reinstall <id>
+#   pacman   Uninstall: pacman -R --noconfirm <id> (no -Rns: dependencies are
+#            kept); Reinstall: pacman -S --noconfirm <id> (AUR via yay like
+#            Install)
+#   dnf      Uninstall: dnf -y remove <id>; Reinstall: dnf -y reinstall <id>
+#   flatpak  Uninstall: flatpak uninstall -y --system <id>, retried with
+#            --user when the system removal fails (user installs);
+#            Reinstall: flatpak install -y --system --reinstall <id> with the
+#            same --user retry
+#   snap     Uninstall: snap remove <id>; Reinstall: snap refresh <id> (snap
+#            has no reinstall operation - refresh re-deploys the snap from
+#            its channel, the closest equivalent)
+#   pkg      Uninstall: pkg delete -y <id>; Reinstall: pkg install -fy <id>
+#   brew     Uninstall: brew uninstall <id> (cask variant brew uninstall
+#            --cask <id>, incl. the 'No available formula' retry like the
+#            install path); Reinstall: brew reinstall <id> (cask variant
+#            brew reinstall --cask <id>)
 #
 # Homebrew (brew, incl. Homebrew-on-Linux/Linuxbrew) REFUSES to run as root:
 # every brew invocation is delegated to a non-root user
@@ -49,7 +77,7 @@ REBOOT_FILE="${PKG_REBOOT_REQUIRED_FILE:-/var/run/reboot-required}"
 
 usage() {
   printf '%s\n' \
-    'usage: runner.sh -Mode Install|Upgrade|UpgradeAll [-PackageId <id>]' \
+    'usage: runner.sh -Mode Install|Upgrade|UpgradeAll|Uninstall|Reinstall [-PackageId <id>]' \
     '                [-Manager <apt|pacman|flatpak|snap|dnf|pkg|brew>]' \
     '                [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]' \
     '                [-LogRetentionDays 30]' >&2
@@ -143,7 +171,7 @@ op() {
 # ---------------------------------------------------------------- validation
 MODE_LC=$(printf '%s' "$MODE" | tr '[:upper:]' '[:lower:]')
 case "$MODE_LC" in
-  install|upgrade|upgradeall) ;;
+  install|upgrade|upgradeall|uninstall|reinstall) ;;
   *)
     log "invalid or missing -Mode '$MODE'"
     finish_failure 1 1
@@ -297,6 +325,9 @@ probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
 RESOLVED=""
 # Homebrew state (resolved lazily, before the first brew invocation)
 BREW_BIN="" BREW_USER="" BREW_DELEGATE=0 BREW_READY=0 BREW_IS_CASK=0
+# Reinstall: 1 when the package was NOT installed when the action started
+# (reinstall of an absent package degrades to a plain install)
+REINSTALL_FRESH=0
 resolve_install_manager() { # <id> -> 0 resolved, 1 unknown package, 2 no manager
   local pid=$1 m any=0
   for m in apt dnf pacman flatpak snap pkg brew; do
@@ -322,9 +353,57 @@ resolve_upgrade_all_manager() { # -> 0 resolved, 2 no manager
   return 2
 }
 
+resolve_uninstall_manager() { # <id> -> 0 installed (RESOLVED), 1 absent, 2 no manager
+  # -Manager wins; else the first manager in the fixed probe order
+  # (apt, dnf, pacman, flatpak, snap, pkg, brew) that has <id> INSTALLED
+  local pid=$1 m any=0
+  if [ -n "$MANAGER_ARG" ]; then
+    if ! manager_available "$MANAGER_ARG"; then
+      log "manager '$MANAGER_ARG' requested but not installed"
+      return 2
+    fi
+    RESOLVED="$MANAGER_ARG"
+    if is_installed "$RESOLVED" "$pid"; then return 0; fi
+    return 1
+  fi
+  for m in apt dnf pacman flatpak snap pkg brew; do
+    manager_available "$m" || continue
+    any=1
+    if is_installed "$m" "$pid"; then RESOLVED=$m; return 0; fi
+  done
+  if [ $any -eq 1 ]; then return 1; fi
+  return 2
+}
+
 # ------------------------------------------------------------ version helpers
 ver_of() { # extract "Version" field from info output
   printf '%s\n' "$1" | awk -F':' '/Version[ \t]*:/ { v = $2; gsub(/^[ \t]+/, "", v); gsub(/[ \t]+$/, "", v); print v; exit }'
+}
+
+is_installed() { # is_installed <manager> <id>: 0 installed, 1 not installed
+  # pre-check for Uninstall/Reinstall - same probes as installed_version,
+  # except flatpak where the spec'd check is `flatpak list` (covers system
+  # AND user installations)
+  local m=$1 pid=$2 out
+  case "$m" in
+    flatpak)
+      out=$(tmo 60 flatpak list)
+      if [ -n "$out" ]; then
+        # match the id in any whitespace/tab-separated column
+        if printf '%s\n' "$out" | awk -v id="$pid" '{ for (i = 1; i <= NF; i++) if ($i == id) { found = 1; exit } } END { exit found ? 0 : 1 }'; then
+          return 0
+        fi
+        return 1
+      fi
+      # unreadable list output: fall back to flatpak info
+      tmo 60 flatpak info "$pid" >/dev/null 2>&1
+      return $?
+      ;;
+    *)
+      installed_version "$m" "$pid" >/dev/null 2>&1
+      return $?
+      ;;
+  esac
 }
 
 installed_version() { # installed_version <manager> <id>: prints version, rc 1 if absent
@@ -766,6 +845,123 @@ run_upgrade_all() { # UpgradeAll with RESOLVED manager
   return $rc
 }
 
+run_uninstall() { # Uninstall of PACKAGE_ID with RESOLVED manager
+  local rc=0
+  case "$RESOLVED" in
+    apt)
+      # remove but KEEP config files (no purge)
+      DEBIAN_FRONTEND=noninteractive op apt-get remove -y "$PACKAGE_ID"
+      rc=$?
+      ;;
+    pacman)
+      # -R only (no -Rns): installed dependencies are kept
+      op pacman -R --noconfirm "$PACKAGE_ID"
+      rc=$?
+      ;;
+    dnf)
+      op dnf -y remove "$PACKAGE_ID"
+      rc=$?
+      ;;
+    flatpak)
+      op flatpak uninstall -y --system "$PACKAGE_ID"
+      rc=$?
+      if [ $rc -ne 0 ]; then
+        log "flatpak system uninstall failed (exit $rc) - retrying as user install"
+        op flatpak uninstall -y --user "$PACKAGE_ID"
+        rc=$?
+      fi
+      ;;
+    snap)
+      op snap remove "$PACKAGE_ID"
+      rc=$?
+      ;;
+    pkg)
+      op pkg delete -y "$PACKAGE_ID"
+      rc=$?
+      ;;
+    brew)
+      if [ "$BREW_IS_CASK" -eq 1 ]; then
+        brew_op uninstall --cask "$PACKAGE_ID"
+      else
+        brew_op uninstall "$PACKAGE_ID"
+      fi
+      rc=$?
+      if [ $rc -ne 0 ] && [ "$BREW_IS_CASK" -ne 1 ] \
+        && printf '%s\n' "$OP_OUT" | grep -qi 'no available formula'; then
+        log "brew: formula uninstall failed with 'No available formula' - retrying as cask"
+        brew_op uninstall --cask "$PACKAGE_ID"
+        rc=$?
+      fi
+      ;;
+  esac
+  return $rc
+}
+
+run_reinstall() { # Reinstall of PACKAGE_ID with RESOLVED manager
+  local rc=0
+  if [ "$REINSTALL_FRESH" -eq 1 ]; then
+    # reinstall of a package that is not installed is a plain install
+    # (MODE_LC is only used for the operation dispatch below; the final
+    # summary keeps the original $MODE)
+    log "package '$PACKAGE_ID' is not installed - reinstall runs as a plain install"
+    MODE_LC=install
+    run_operation
+    return $?
+  fi
+  case "$RESOLVED" in
+    apt)
+      DEBIAN_FRONTEND=noninteractive op apt-get install -y --reinstall "$PACKAGE_ID"
+      rc=$?
+      ;;
+    pacman)
+      op pacman -S --noconfirm "$PACKAGE_ID"
+      rc=$?
+      if [ $rc -ne 0 ] && printf '%s\n' "$OP_OUT" | grep -qi 'target not found'; then
+        aur_install
+        rc=$?
+      fi
+      ;;
+    dnf)
+      op dnf -y reinstall "$PACKAGE_ID"
+      rc=$?
+      ;;
+    flatpak)
+      op flatpak install -y --system --reinstall "$PACKAGE_ID"
+      rc=$?
+      if [ $rc -ne 0 ]; then
+        log "flatpak system reinstall failed (exit $rc) - retrying as user install"
+        op flatpak install -y --user --reinstall "$PACKAGE_ID"
+        rc=$?
+      fi
+      ;;
+    snap)
+      # snap has no reinstall operation: refresh re-deploys the snap from
+      # its current channel, which is the closest equivalent
+      op snap refresh "$PACKAGE_ID"
+      rc=$?
+      ;;
+    pkg)
+      op pkg install -fy "$PACKAGE_ID"
+      rc=$?
+      ;;
+    brew)
+      if [ "$BREW_IS_CASK" -eq 1 ]; then
+        brew_op reinstall --cask "$PACKAGE_ID"
+      else
+        brew_op reinstall "$PACKAGE_ID"
+      fi
+      rc=$?
+      if [ $rc -ne 0 ] && [ "$BREW_IS_CASK" -ne 1 ] \
+        && printf '%s\n' "$OP_OUT" | grep -qi 'no available formula'; then
+        log "brew: formula reinstall failed with 'No available formula' - retrying as cask"
+        brew_op reinstall --cask "$PACKAGE_ID"
+        rc=$?
+      fi
+      ;;
+  esac
+  return $rc
+}
+
 REBOOT_MSG=""
 reboot_needed() {
   if [ -e "$REBOOT_FILE" ]; then
@@ -804,17 +1000,18 @@ if [ "$MODE_LC" = "upgradeall" ]; then
   run_upgrade_all
   rc=$?
   if [ $rc -ne 0 ]; then finish_failure "$rc" 1; fi
-else
+elif [ "$MODE_LC" = "uninstall" ]; then
   if [ -z "$PACKAGE_ID" ]; then
     log "FAILURE: -PackageId is required for mode $MODE"
     finish_failure 1 1
   fi
-  resolve_install_manager "$PACKAGE_ID"
+  resolve_uninstall_manager "$PACKAGE_ID"
   case $? in
     0) ;;
     1)
-      log "FAILURE: no package manager knows package '$PACKAGE_ID'"
-      finish_failure 1 1
+      log "package '$PACKAGE_ID' is not installed - nothing to remove"
+      printf 'ALREADY-ABSENT: %s\n' "$PACKAGE_ID"
+      exit 0
       ;;
     2)
       log "FAILURE: no supported package manager found"
@@ -822,13 +1019,67 @@ else
       ;;
   esac
   log "resolved manager: $RESOLVED"
-  if already_satisfied; then
+  stop_services
+  run_uninstall
+  rc=$?
+  if [ $rc -ne 0 ]; then finish_failure "$rc" 1; fi
+else
+  if [ -z "$PACKAGE_ID" ]; then
+    log "FAILURE: -PackageId is required for mode $MODE"
+    finish_failure 1 1
+  fi
+  if [ "$MODE_LC" = "reinstall" ]; then
+    # resolve via the manager that has it installed; not installed anywhere
+    # -> reinstall degrades to a plain install (repo probe like Install)
+    resolve_uninstall_manager "$PACKAGE_ID"
+    case $? in
+      0) ;;
+      1)
+        REINSTALL_FRESH=1
+        resolve_install_manager "$PACKAGE_ID"
+        case $? in
+          0) ;;
+          1)
+            log "FAILURE: no package manager knows package '$PACKAGE_ID'"
+            finish_failure 1 1
+            ;;
+          2)
+            log "FAILURE: no supported package manager found"
+            finish_failure 2 2
+            ;;
+        esac
+        ;;
+      2)
+        log "FAILURE: no supported package manager found"
+        finish_failure 2 2
+        ;;
+    esac
+  else
+    resolve_install_manager "$PACKAGE_ID"
+    case $? in
+      0) ;;
+      1)
+        log "FAILURE: no package manager knows package '$PACKAGE_ID'"
+        finish_failure 1 1
+        ;;
+      2)
+        log "FAILURE: no supported package manager found"
+        finish_failure 2 2
+        ;;
+    esac
+  fi
+  log "resolved manager: $RESOLVED"
+  if [ "$MODE_LC" != "reinstall" ] && already_satisfied; then
     log "$PACKAGE_ID is already installed at >= available version - nothing to do"
     printf 'ALREADY-SATISFIED: %s\n' "$PACKAGE_ID"
     exit 0
   fi
   stop_services
-  run_operation
+  if [ "$MODE_LC" = "reinstall" ]; then
+    run_reinstall
+  else
+    run_operation
+  fi
   rc=$?
   if [ $rc -ne 0 ]; then finish_failure "$rc" 1; fi
 fi

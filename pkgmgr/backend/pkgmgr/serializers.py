@@ -12,6 +12,7 @@ from .models import (
     PkgJob,
     PkgMachineState,
     PkgPackage,
+    PkgRepository,
     PkgSettings,
 )
 
@@ -233,3 +234,43 @@ class DeploymentResultSerializer(serializers.ModelSerializer):
     class Meta:
         model = Result
         fields = ["id", "asset", "asset_name", "status", "comment", "date_created"]
+
+
+class PkgRepositorySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PkgRepository
+        fields = [
+            "id",
+            "name",
+            "manager",
+            "url",
+            "key_url",
+            "suite",
+            "components",
+            "extra_args",
+            "enabled",
+            "notes",
+            "last_rollout",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate_name(self, value):
+        import re
+
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", value or ""):
+            raise serializers.ValidationError(
+                "name may only contain letters, digits, dots, dashes, underscores"
+            )
+        return value
+
+    def validate(self, attrs):
+        manager = attrs.get("manager", getattr(self.instance, "manager", None))
+        url = attrs.get("url") or getattr(self.instance, "url", "")
+        if not url:
+            raise serializers.ValidationError({"url": ["required"]})
+        if manager == "apt":
+            suite = attrs.get("suite", getattr(self.instance, "suite", ""))
+            if not suite:
+                raise serializers.ValidationError({"suite": ["required for apt"]})
+        return attrs

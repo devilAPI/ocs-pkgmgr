@@ -5,12 +5,14 @@ from .views import (
     PkgmgrAutomationRunView,
     PkgmgrDashboardView,
     PkgmgrIngestView,
+    PkgmgrRepoRolloutView,
     PkgInstalledViewSet,
     PkgJobViewSet,
     PkgMachineStateViewSet,
     PkgPackageViewSet,
     PkgmgrPruneView,
     PkgmgrRefreshIndexView,
+    PkgRepositoryViewSet,
     PkgmgrSearchView,
     PkgSettingsView,
 )
@@ -20,8 +22,10 @@ router.register(r"packages", PkgPackageViewSet, basename="pkgpackage")
 router.register(r"machines", PkgMachineStateViewSet, basename="pkgmachine")
 router.register(r"installed", PkgInstalledViewSet, basename="pkginstalled")
 router.register(r"jobs", PkgJobViewSet, basename="pkgjob")
+router.register(r"repositories", PkgRepositoryViewSet, basename="pkgrepository")
 
 urlpatterns = [
+    path("repositories/rollout/", PkgmgrRepoRolloutView.as_view(), name="winget-repo-rollout"),
     path("", include(router.urls)),
     path("settings/", PkgSettingsView.as_view(), name="winget-settings"),
     path("automation/run/", PkgmgrAutomationRunView.as_view(), name="winget-automation-run"),

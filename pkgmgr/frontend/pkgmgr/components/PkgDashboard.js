@@ -233,7 +233,7 @@ export async function createComponent(api) {
 								:hascustomactions="true"
 								title="pkgmgr/dashboard_drilldown"
 							>
-								<template v-slot:cell(actions)="slotProps">
+								<template v-slot:cell(firstActions)="slotProps">
 									<button
 										class="btn btn-sm btn-primary"
 										@click="upgradeAll(slotProps.row.item.asset)"

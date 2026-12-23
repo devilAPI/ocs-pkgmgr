@@ -124,7 +124,7 @@ export async function createComponent(api) {
 					title="pkgmgr/jobs"
 					@reload-datatable="load"
 				>
-					<template v-slot:cell(actions)="slotProps">
+					<template v-slot:cell(firstActions)="slotProps">
 						<button
 							class="btn btn-sm btn-ghost-dark"
 							:title="$t('pkgmgr.refresh_status')"

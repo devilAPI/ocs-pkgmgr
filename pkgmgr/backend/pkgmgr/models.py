@@ -126,6 +126,8 @@ class PkgJob(models.Model):
         ("upgrade_all", "Upgrade all pending packages"),
         ("install", "Install a package"),
         ("upgrade", "Upgrade one package"),
+        ("uninstall", "Uninstall a package"),
+        ("reinstall", "Reinstall a package"),
     )
     TARGET_CHOICES = (
         ("machine", "Single machine"),
@@ -173,6 +175,48 @@ class PkgJob(models.Model):
 
     def __str__(self):
         return f"{self.type}:{self.package_id or '*'} -> {self.target_type}"
+
+
+class PkgRepository(models.Model):
+    """A custom package repository that can be rolled out to clients.
+
+    The registration is delivered as a deployment package: the definition
+    JSON + the per-OS register script are STOREd, then the script runs
+    (apt sources.list.d entry + keyring, pacman repo conf + pacman-key,
+    dnf .repo file, flatpak remote-add, winget source add).
+    """
+
+    MANAGER_CHOICES = (
+        ("apt", "APT (Debian)"),
+        ("pacman", "pacman (Arch)"),
+        ("dnf", "DNF (Fedora, beta)"),
+        ("flatpak", "Flatpak"),
+        ("winget", "winget (Windows)"),
+    )
+
+    name = models.CharField(max_length=64, unique=True)
+    manager = models.CharField(max_length=16, choices=MANAGER_CHOICES)
+    # repo URL / remote URL / winget source argument
+    url = models.CharField(max_length=512, blank=True, default="")
+    # optional signing key URL (ASCII-armored key or https keyserver fetch)
+    key_url = models.CharField(max_length=512, blank=True, default="")
+    # apt only
+    suite = models.CharField(max_length=64, blank=True, default="")
+    components = models.CharField(max_length=128, blank=True, default="")
+    # flatpak only: remote filter/type arguments appended verbatim
+    extra_args = models.CharField(max_length=255, blank=True, default="")
+    enabled = models.BooleanField(default=True)
+    notes = models.TextField(blank=True, default="")
+    last_rollout = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+        permissions = (("rollout_pkgrepository", "Can roll out repositories"),)
+
+    def __str__(self):
+        return f"{self.name} ({self.manager})"
 
 
 class PkgSettings(models.Model):

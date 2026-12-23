@@ -119,6 +119,14 @@ export async function createComponent(api) {
 									<td>{{ r.Publisher }}</td>
 									<td>
 										<button
+											v-if="r.Publisher === 'pkgmgr-repository'"
+											class="btn btn-sm btn-outline-primary"
+											@click="$router.push({ path: '/pkgmgr', query: { tab: 'repositories' } })"
+										>
+											{{ $t('pkgmgr.repo_rollout') }}
+										</button>
+										<button
+											v-else
 											class="btn btn-sm btn-primary"
 											@click="startDeploy(r.PackageIdentifier, r.Name, r.Publisher)"
 										>
