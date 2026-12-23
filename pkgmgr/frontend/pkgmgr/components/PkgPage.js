@@ -18,15 +18,36 @@ export async function createComponent(api) {
 	const ReposMod = await api.importModule("/extensions/pkgmgr/components/PkgRepositories.js")
 	const PkgRepositories = await ReposMod.createComponent(api)
 
+	// each tab is gated by the permission of the endpoint it calls
+	// (Django DefaultModelPermissions codenames, app label "pkgmgr")
+	const TAB_PERMS = {
+		dashboard: "pkgmgr_view_pkgmachinestate",
+		installed: "pkgmgr_view_pkginstalled",
+		deploy: "pkgmgr_view_pkgpackage",
+		jobs: "pkgmgr_view_pkgjob",
+		schedule: "pkgmgr_change_pkgsettings",
+		repositories: "pkgmgr_view_pkgrepository",
+		settings: "pkgmgr_change_pkgsettings",
+	}
+	const PAGE_PERMS = [...new Set(Object.values(TAB_PERMS))]
+
 	const BASE_TABS = [
-		{ key: "dashboard", label: "pkgmgr.tab_dashboard" },
-		{ key: "installed", label: "pkgmgr.tab_installed" },
-		{ key: "deploy", label: "pkgmgr.tab_deploy" },
-		{ key: "jobs", label: "pkgmgr.tab_jobs" },
-		{ key: "schedule", label: "pkgmgr.tab_schedule" },
-		{ key: "repositories", label: "pkgmgr.tab_repositories" },
-		{ key: "settings", label: "pkgmgr.tab_settings" },
+		{ key: "dashboard", label: "pkgmgr.tab_dashboard", perm: TAB_PERMS.dashboard },
+		{ key: "installed", label: "pkgmgr.tab_installed", perm: TAB_PERMS.installed },
+		{ key: "deploy", label: "pkgmgr.tab_deploy", perm: TAB_PERMS.deploy },
+		{ key: "jobs", label: "pkgmgr.tab_jobs", perm: TAB_PERMS.jobs },
+		{ key: "schedule", label: "pkgmgr.tab_schedule", perm: TAB_PERMS.schedule },
+		{ key: "repositories", label: "pkgmgr.tab_repositories", perm: TAB_PERMS.repositories },
+		{ key: "settings", label: "pkgmgr.tab_settings", perm: TAB_PERMS.settings },
 	]
+
+	function cachedPermissions() {
+		try {
+			return (localStorage.getItem("permissions") || "").split(",").filter(Boolean)
+		} catch (e) {
+			return []
+		}
+	}
 
 	return {
 		name: "PkgPage",
@@ -49,6 +70,12 @@ export async function createComponent(api) {
 				activeTab: "dashboard",
 				installedProvider: "all",
 				managers: [],
+				// null = providers response unavailable; [] = server explicitly
+				// reported no enabled repository-capable providers
+				repositoryManagers: null,
+				// effective permissions (localStorage cache, refined by
+				// checkPermissions against the authoritative myaccount endpoint)
+				perms: cachedPermissions(),
 				// true until checkPermissions() settles: the tab UI must not
 				// render (and fire its requests) for a user who ends up
 				// denied
@@ -69,8 +96,9 @@ export async function createComponent(api) {
 					})),
 				]
 			},
+			// only the tabs the user actually has permission for
 			tabs() {
-				return BASE_TABS
+				return BASE_TABS.filter((t) => this.perms.includes(t.perm))
 			},
 			tabKeys() {
 				return this.tabs.map((t) => t.key)
@@ -92,24 +120,40 @@ export async function createComponent(api) {
 			if (this.$route.query.tab && this.tabKeys.includes(this.$route.query.tab)) {
 				this.activeTab = this.$route.query.tab
 			}
-			this.checkPermissions().finally(() => {
-				this.checking = false
-			})
-			this.loadManagers()
+			// Do not fire the providers request until the permission check
+			// has settled; denied users should not trigger extension data
+			// loads at all.
+			return this.checkPermissions()
+				.catch(() => {})
+				.then(() => {
+					this.checking = false
+					if (!this.errored) return this.loadManagers()
+				})
+				.catch(() => {
+					this.checking = false
+				})
 		},
 
 		methods: {
+			// lightweight providers endpoint: manager names only, NOT the
+			// full dashboard aggregates (the dashboard tab fetches those
+			// itself, once, when activated)
 			async loadManagers() {
 				try {
-					const stats = await api.http.get("pkgmgr/dashboard/")
-					this.managers = stats?.data?.managers || []
+					const res = await api.http.get("pkgmgr/providers/")
+					this.managers = Array.isArray(res?.data?.managers)
+						? res.data.managers
+						: []
+					this.repositoryManagers = Array.isArray(res?.data?.repository_managers)
+						? res.data.repository_managers
+						: null
 					// re-apply the deep-linked tab now that the provider
 					// tabs exist (created() ran before they were known)
 					const wanted = this.$route.query.tab
 					if (wanted) {
 						this.activeTab = this.tabKeys.includes(wanted)
 							? wanted
-							: "dashboard"
+							: this.tabKeys[0] || "dashboard"
 					}
 				} catch (e) {
 					// the dashboard tab shows its own error; empty provider tabs
@@ -124,22 +168,37 @@ export async function createComponent(api) {
 			// miss, re-check against the authoritative myaccount endpoint
 			// and refresh the cache.
 			async checkPermissions() {
-				if (api.hasPermissions(["pkgmgr_view_pkgpackage"])) return
-				try {
-					const account = await api.http.get("myaccount/")
-					const perms = account?.data?.full_permissions || []
-					if (perms.includes("pkgmgr_view_pkgpackage")) {
-						localStorage.setItem("permissions", perms.join(","))
-						return
+				if (!this.perms.some((p) => PAGE_PERMS.includes(p))) {
+					try {
+						const account = await api.http.get("myaccount/")
+						const perms = account?.data?.full_permissions || []
+						this.perms = perms
+						try {
+							localStorage.setItem("permissions", perms.join(","))
+						} catch (e) {
+							/* cache write is best-effort */
+						}
+					} catch (e) {
+						// fall through to the permission error
 					}
-				} catch (e) {
-					// fall through to the permission error
 				}
-				this.errormsg = this.$t("message.dont_have_right_to_see")
-				this.errored = true
+				if (!this.perms.some((p) => PAGE_PERMS.includes(p))) {
+					this.errormsg = this.$t("message.dont_have_right_to_see")
+					this.errored = true
+				}
+				this.ensureActiveTab()
+			},
+
+			// fall back to the first allowed tab when the current one is
+			// not permitted (e.g. after permissions were refreshed)
+			ensureActiveTab() {
+				if (this.tabKeys.length && !this.tabKeys.includes(this.activeTab)) {
+					this.activeTab = this.tabKeys[0]
+				}
 			},
 
 			setTab(tab) {
+				if (!this.tabKeys.includes(tab)) return
 				this.activeTab = tab
 				this.$router.replace({ query: { ...this.$route.query, tab } })
 			},
@@ -191,8 +250,8 @@ export async function createComponent(api) {
 						<PkgSearch v-if="activeTab === 'deploy'" :managers="managers" />
 						<PkgJobs v-if="activeTab === 'jobs'" />
 						<PkgSchedule v-if="activeTab === 'schedule'" />
-						<PkgRepositories v-if="activeTab === 'repositories'" :managers="managers" />
-						<PkgSettingsPanel v-if="activeTab === 'settings'" :managers="managers" />
+						<PkgRepositories v-if="activeTab === 'repositories'" :repository-managers="repositoryManagers" />
+						<PkgSettingsPanel v-if="activeTab === 'settings'" />
 					</template>
 				</div>
 			</div>

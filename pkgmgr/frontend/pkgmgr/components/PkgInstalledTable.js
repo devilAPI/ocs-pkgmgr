@@ -2,9 +2,15 @@ export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
 	const Datatable = api.getComponent("Datatable")
+	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
 
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
 	const PkgJobModal = await JobModalMod.createComponent(api)
+
+	// hard ceiling for the pagination loop below: 40 x 500 = 20000 rows.
+	// When the ceiling is hit the table shows a visible truncation warning
+	// instead of silently dropping rows.
+	const MAX_PAGES = 40
 
 	return {
 		name: "PkgInstalledTable",
@@ -19,8 +25,18 @@ export async function createComponent(api) {
 		data() {
 			return {
 				loading: false,
+				// request-generation guard: the newest load wins, stale
+				// pagination loops drop their results
+				loadGen: 0,
+				// blocking error: the initial load failed and there is
+				// nothing to render
 				errored: false,
 				errormsg: null,
+				// dismissible warning: a reload failed but the existing
+				// rows are still shown (NOT presented as a failed action)
+				listWarning: null,
+				// true when the MAX_PAGES ceiling was hit
+				truncated: false,
 				rowdata: [],
 				upgradableOnly: false,
 				assetFilter: "",
@@ -52,11 +68,13 @@ export async function createComponent(api) {
 
 		methods: {
 			async load() {
-				// re-entrancy guard: two rapid searches used to run two
-				// concurrent 40-page loops and interleave their rows
-				if (this.loading) return
+				// generation guard (latest wins): two rapid searches used to
+				// run two concurrent pagination loops and interleave their
+				// rows; now a stale loop drops its results after each page
+				const gen = ++this.loadGen
 				this.loading = true
 				this.errored = false
+				this.listWarning = null
 				try {
 					const query = { limit: 500 }
 					if (this.upgradableOnly) query.upgradable = "true"
@@ -68,16 +86,21 @@ export async function createComponent(api) {
 					// several 10k packages)
 					let offset = 0
 					let rows = []
-					for (let page = 0; page < 40; page++) {
+					let truncated = false
+					for (let page = 0; page < MAX_PAGES; page++) {
 						const res = await this.$api.generic.get("/pkgmgr/installed/", {
 							...query,
 							offset,
 						})
+						if (gen !== this.loadGen) return
 						const results = res?.results ?? res ?? []
 						rows = rows.concat(results)
 						if (!res?.next || !results.length) break
+						if (page === MAX_PAGES - 1) truncated = true
 						offset += results.length
 					}
+					if (gen !== this.loadGen) return
+					this.truncated = truncated
 					this.rowdata = rows.map((row) => ({
 						...row,
 						is_upgradable: row.is_upgradable
@@ -89,10 +112,19 @@ export async function createComponent(api) {
 						actions: "",
 					}))
 				} catch (e) {
-					this.errormsg = e.message
-					this.errored = true
+					if (gen !== this.loadGen) return
+					if (this.rowdata.length) {
+						// reload failure with existing rows: dismissible
+						// warning above the still-rendered table
+						this.listWarning = this.$t("pkgmgr.error_refresh_list", {
+							error: formatApiError(e),
+						})
+					} else {
+						this.errormsg = formatApiError(e)
+						this.errored = true
+					}
 				} finally {
-					this.loading = false
+					if (gen === this.loadGen) this.loading = false
 				}
 			},
 
@@ -105,19 +137,21 @@ export async function createComponent(api) {
 			uninstall(row) {
 				this.openActionModal(row, "uninstall")
 			},
-			// per-row action on one package; the target defaults to this
-			// machine when the table is machine-filtered, else a picker
+			// per-row action on one package; the target is ALWAYS the row's
+			// own machine - never the mutable assetFilter input, which may
+			// have been edited since the rows were loaded
 			openActionModal(row, type) {
 				this.jobType = type
 				this.upgradePackageId = row.package_id
 				this.upgradeManager = row.manager || this.manager || ""
 				this.closeProcesses = []
 				if (row.close_before_install && row.process_list) {
-					this.closeProcesses = row.process_list.split(",").map((p) => p.trim())
+					this.closeProcesses = row.process_list
+						.split(",")
+						.map((p) => p.trim())
+						.filter(Boolean)
 				}
-				this.fixedTarget = this.assetFilter
-					? { type: "machine", ids: [parseInt(this.assetFilter, 10)] }
-					: null
+				this.fixedTarget = { type: "machine", ids: [row.asset] }
 				this.jobModalKey++
 				this.$nextTick(() => this.$refs.jobModal.open())
 			},
@@ -159,10 +193,22 @@ export async function createComponent(api) {
 					</div>
 				</div>
 
-				<Alert v-if="errored" variant="danger" :message="errormsg" />
-				<Loader v-else-if="loading" />
+				<!-- blocking error only when there is nothing to show -->
+				<Alert v-if="errored && !rowdata.length" variant="danger" :message="errormsg" />
+				<!-- reload failure with existing rows: dismissible, table stays -->
+				<div v-if="listWarning" class="alert alert-warning alert-dismissible fade show" role="alert">
+					{{ listWarning }}
+					<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="listWarning = null"></button>
+				</div>
+				<!-- visible truncation protection: never silently cap rows -->
+				<div v-if="truncated" class="alert alert-warning alert-dismissible fade show" role="alert">
+					{{ $t('pkgmgr.list_truncated', { count: rowdata.length }) }}
+					<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="truncated = false"></button>
+				</div>
+
+				<Loader v-if="loading && !rowdata.length" />
 				<Datatable
-					v-else
+					v-if="!loading || rowdata.length"
 					:rowdata="rowdata"
 					:rowheader="rowheader"
 					translationkey="pkgmgr."
