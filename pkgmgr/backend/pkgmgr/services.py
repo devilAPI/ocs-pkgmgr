@@ -113,7 +113,13 @@ def group_assets_by_os(asset_ids):
         manager = known.get(aid, "")
         if manager == "winget" or "windows" in assets.get(aid, ""):
             win_ids.append(aid)
-        elif manager in ("apt", "pacman", "flatpak", "snap", "dnf", "pkg"):
+        elif manager == "brew" and (
+            "mac" in assets.get(aid, "") or "darwin" in assets.get(aid, "")
+        ):
+            # Homebrew on macOS runs the MAC runner; Homebrew on Linux
+            # (Linuxbrew) runs the LIN runner, which also handles brew
+            mac_ids.append(aid)
+        elif manager in ("apt", "pacman", "flatpak", "snap", "dnf", "pkg", "brew"):
             lin_ids.append(aid)
         elif "linux" in assets.get(aid, "") or "debian" in assets.get(aid, "") \
                 or "ubuntu" in assets.get(aid, "") or "arch" in assets.get(aid, ""):
@@ -123,6 +129,8 @@ def group_assets_by_os(asset_ids):
         elif "mac" in assets.get(aid, "") or "darwin" in assets.get(aid, ""):
             mac_ids.append(aid)
         else:
+            # unknown OS: the LIN runner detects the managers available on
+            # the machine and exits 2 harmlessly if it supports none
             lin_ids.append(aid)
     return {OS_WIN: win_ids, OS_LIN: lin_ids, OS_MAC: mac_ids}
 

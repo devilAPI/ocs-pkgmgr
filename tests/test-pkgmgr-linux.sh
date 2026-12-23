@@ -43,21 +43,25 @@ new_sandbox() { # $1 sandbox name -> sets SB BIN CACHE LOGS STATE ERRF
 
 fake() { # fake <name>: create an executable shim from stdin
   local name=$1
+  rm -f "$BIN/$name"   # replace a symlinked coreutils (id/runuser) if present
   cat > "$BIN/$name"
   chmod +x "$BIN/$name"
 }
 
 BUILD_USER=""
+BREW_USER=""
 run_collector() {
   OUT="$(PATH="$BIN" PKG_CACHE_DIR="$CACHE" PKG_LOG_DIR="$LOGS" \
     PKG_REBOOT_REQUIRED_FILE="$SB/no-reboot" FAKE_STATE="$STATE" \
-    OCS_PKGMGR_BUILD_USER="$BUILD_USER" bash "$COLLECTOR" "$@" 2>"$ERRF")"
+    OCS_PKGMGR_BUILD_USER="$BUILD_USER" OCS_PKGMGR_BREW_USER="$BREW_USER" \
+    bash "$COLLECTOR" "$@" 2>"$ERRF")"
   RC=$?
 }
 
 run_runner() {
   OUT="$(PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_REBOOT_REQUIRED_FILE="$SB/no-reboot" \
-    FAKE_STATE="$STATE" OCS_PKGMGR_BUILD_USER="$BUILD_USER" bash "$RUNNER" "$@" 2>>"$ERRF")"
+    FAKE_STATE="$STATE" OCS_PKGMGR_BUILD_USER="$BUILD_USER" \
+    OCS_PKGMGR_BREW_USER="$BREW_USER" bash "$RUNNER" "$@" 2>>"$ERRF")"
   RC=$?
 }
 
@@ -417,6 +421,110 @@ exit 0
 EOF
 }
 
+mk_brew() { # fake Homebrew/Linuxbrew CLI (formulae wget/ripgrep, cask firefox)
+  fake brew <<'EOF'
+#!/bin/bash
+echo "brew $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "update" ] && [ -f "$FAKE_STATE/brew-update-fail" ]; then
+  echo "Error: network unreachable" >&2
+  exit 1
+fi
+case "$1" in
+  --version) echo "Homebrew 4.2.21"; exit 0 ;;
+  info) exit 0 ;;
+  list)
+    cask=0; name=""
+    for a in "${@:2}"; do
+      [ "$a" = "--cask" ] && cask=1
+      case "$a" in --*) ;; *) name=$a ;; esac
+    done
+    if [ $cask -eq 1 ]; then
+      if [ -n "$name" ]; then
+        case "$name" in firefox) echo "firefox 125.0.1"; exit 0 ;; esac
+        exit 1
+      fi
+      echo "firefox 125.0.1"; exit 0
+    fi
+    if [ -n "$name" ]; then
+      case "$name" in
+        wget) echo "wget 1.21.4"; exit 0 ;;
+        ripgrep) echo "ripgrep 14.1.0"; exit 0 ;;
+      esac
+      exit 1
+    fi
+    printf 'wget 1.21.4\nripgrep 14.1.0\n'; exit 0 ;;
+  outdated)
+    name=""
+    for a in "${@:2}"; do case "$a" in --*) ;; *) name=$a ;; esac; done
+    if [ -n "$name" ]; then
+      [ "$name" = "wget" ] && echo "wget (1.21.4 -> 1.21.5)"
+      exit 0
+    fi
+    echo "wget (1.21.4 -> 1.21.5)"; exit 0 ;;
+  install)
+    case " $* " in *' --cask '*) echo "installed cask ${!#}"; exit 0 ;; esac
+    echo "installed ${!#}"; exit 0 ;;
+  upgrade)
+    case " $* " in *' --greedy '*) echo "upgrading outdated packages"; exit 0 ;; esac
+    echo "upgrading ${!#}"; exit 0 ;;
+  update) echo "Updated Homebrew"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_brew_caskretry() { # formula install fails with 'No available formula'
+  fake brew <<'EOF'
+#!/bin/bash
+echo "brew $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Homebrew 4.2.21"; exit 0 ;;
+  info) exit 0 ;;
+  list)
+    name=""
+    for a in "${@:2}"; do case "$a" in --*) ;; *) name=$a ;; esac; done
+    [ -z "$name" ] && exit 0
+    exit 1 ;;
+  outdated) exit 0 ;;
+  install)
+    case " $* " in
+      *' --cask '*) echo "Installing Cask visual-studio-code"; exit 0 ;;
+    esac
+    echo "Error: No available formula with the name 'visual-studio-code'." >&2
+    exit 1 ;;
+esac
+exit 0
+EOF
+}
+
+mk_runuser() { # fake runuser: records the delegation and execs the command
+  fake runuser <<'EOF'
+#!/bin/bash
+echo "runuser $*" >> "$FAKE_STATE/calls.log"
+# runuser -u <user> -- <cmd> <args...>: fake delegation - run the command
+if [ "$1" = "-u" ]; then
+  shift 2
+  [ "${1:-}" = "--" ] && shift
+fi
+exec "$@"
+EOF
+}
+
+mk_root_id() { # emulate EUID 0 for the brew root-delegation checks
+  fake id <<'EOF'
+#!/bin/bash
+# every id call reports uid 0 (root emulation)
+echo 0
+EOF
+}
+
+mk_stat_owner() { # stat -c %U: the owner of every file is 'brewowner'
+  fake stat <<'EOF'
+#!/bin/bash
+echo brewowner
+EOF
+}
+
 # -------------------------------------------------------------------- checks
 
 echo '== 0. script syntax =='
@@ -589,6 +697,129 @@ touch -d '40 days ago' "$LOGS/pkgmgr-action-20200101-000000.log"
 run_runner -Mode Install -PackageId 7zip
 if [ ! -e "$LOGS/pkgmgr-action-20200101-000000.log" ]; then ok 'old action log purged'; else bad 'old action log purged'; fi
 if ls "$LOGS"/pkgmgr-action-*.log >/dev/null 2>&1; then ok 'fresh action log written'; else bad 'fresh action log written'; fi
+
+echo '== 16. fake brew: formulae + casks rows =='
+new_sandbox c16
+mk_brew
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert "len(rows) == 3 and all(r['manager'] == 'brew' and r['scope'] == 'machine' for r in rows)" 'all rows have manager=brew scope=machine'
+pyassert "any(r['id'] == 'wget' and r['name'] == 'wget' and r['source'] == 'homebrew' and r['version'] == '1.21.4' and r['available_version'] == '1.21.5' and r['is_upgradable'] is True for r in rows)" 'brew formula row with pending version'
+pyassert "any(r['id'] == 'ripgrep' and r['source'] == 'homebrew' and r['is_upgradable'] is False and r['available_version'] == '' for r in rows)" 'up-to-date formula NOT marked upgradable'
+pyassert "any(r['id'] == 'firefox' and r['source'] == 'cask' and r['version'] == '125.0.1' and r['is_upgradable'] is False for r in rows)" 'cask row with source=cask'
+pyassert "rows[0]['pm_available'] is True and rows[0]['pm_version'] == 'Homebrew 4.2.21'" 'pm_available=true, pm_version = first line of brew --version'
+pyassert "rows[0]['error'] == ''" 'no error on a healthy brew machine'
+
+echo '== 17. brew as root: delegation via OCS_PKGMGR_BREW_USER =='
+new_sandbox c17
+mk_brew; mk_runuser; mk_root_id
+BREW_USER=brewuser
+run_collector
+BREW_USER=""
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+pyassert "any(r['id'] == 'wget' and r['manager'] == 'brew' and r['is_upgradable'] is True for r in rows)" 'brew rows collected through the delegated user'
+if called 'runuser -u brewuser --'; then ok 'brew delegated via runuser -u brewuser --'; else bad 'brew delegated via runuser -u brewuser --'; fi
+if called 'brew list --cask --versions'; then ok 'cask listing ran (as the resolved user)'; else bad 'cask listing ran (as the resolved user)'; fi
+
+echo '== 18. brew as root: user resolved from the brew binary owner =='
+new_sandbox c18
+mk_brew; mk_runuser; mk_root_id; mk_stat_owner
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+pyassert "any(r['id'] == 'wget' and r['manager'] == 'brew' for r in rows)" 'brew rows collected without OCS_PKGMGR_BREW_USER'
+if called 'runuser -u brewowner --'; then ok 'owner from stat -c %U used as the brew user'; else bad 'owner from stat -c %U used as the brew user'; fi
+
+echo '== 19. brew as root without a usable user: state-only row =='
+new_sandbox c19
+mk_brew; mk_root_id
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert "len(rows) == 1 and rows[0]['id'] == '' and rows[0]['pm_available'] is False and rows[0]['is_upgradable'] is False" 'single state-only row with pm_available=false'
+pyassert "'OCS_PKGMGR_BREW_USER' in rows[0]['error']" 'error mentions OCS_PKGMGR_BREW_USER'
+if ! called 'brew list'; then ok 'no brew invocation without a usable user'; else bad 'brew invoked without a usable user'; fi
+
+echo '== 20. runner brew install with cask retry =='
+new_sandbox c20
+mk_brew_caskretry
+run_runner -Mode Install -PackageId visual-studio-code -Manager brew
+if [ $RC -eq 0 ]; then ok 'cask install exits 0'; else bad "cask install exit $RC"; fi
+if contains 'SUCCESS'; then ok 'prints SUCCESS'; else bad "cask install output: $OUT"; fi
+if called 'brew install visual-studio-code'; then ok 'formula install attempted first'; else bad 'formula install attempted first'; fi
+if called 'brew install --cask visual-studio-code'; then ok 'install retried with --cask'; else bad 'install retried with --cask'; fi
+
+echo '== 21. runner brew UpgradeAll: update non-fatal, upgrade --greedy =='
+new_sandbox c21
+mk_brew
+touch "$STATE/brew-update-fail"
+run_runner -Mode UpgradeAll -Manager brew
+if [ $RC -eq 0 ]; then ok 'UpgradeAll exits 0 (failing brew update is non-fatal)'; else bad "UpgradeAll exit $RC"; fi
+if contains 'SUCCESS'; then ok 'prints SUCCESS'; else bad "UpgradeAll output: $OUT"; fi
+if called 'brew update'; then ok 'brew update ran'; else bad 'brew update ran'; fi
+if called 'brew upgrade --greedy'; then ok 'brew upgrade --greedy ran'; else bad 'brew upgrade --greedy ran'; fi
+new_sandbox c21b
+mk_brew
+run_runner -Mode UpgradeAll
+if [ $RC -eq 0 ]; then ok 'UpgradeAll auto-detects brew (brew-only machine)'; else bad "auto UpgradeAll exit $RC"; fi
+if contains 'SUCCESS: brew UpgradeAll completed'; then ok 'prints SUCCESS: brew UpgradeAll completed'; else bad "auto UpgradeAll output: $OUT"; fi
+
+echo '== 22. runner brew idempotency =='
+new_sandbox c22
+mk_brew
+run_runner -Mode Install -PackageId ripgrep -Manager brew
+if [ $RC -eq 0 ]; then ok 'already-installed install exits 0'; else bad "idempotent install exit $RC"; fi
+if [ "$OUT" = 'ALREADY-SATISFIED: ripgrep' ]; then ok 'prints ALREADY-SATISFIED: ripgrep'; else bad "idempotent install output: $OUT"; fi
+if grep -q 'already installed at >= available version' "$LOGS"/pkgmgr-action-*.log 2>/dev/null; then
+  ok 'log notes the idempotent skip'
+else
+  bad 'log notes the idempotent skip'
+fi
+if ! called 'brew install ripgrep'; then ok 'no brew install performed'; else bad 'brew install performed on installed package'; fi
+run_runner -Mode Upgrade -PackageId ripgrep -Manager brew
+if [ $RC -eq 0 ]; then ok 'already-up-to-date upgrade exits 0'; else bad "idempotent upgrade exit $RC"; fi
+if [ "$OUT" = 'ALREADY-SATISFIED: ripgrep' ]; then ok 'up-to-date upgrade prints ALREADY-SATISFIED'; else bad "idempotent upgrade output: $OUT"; fi
+if ! called 'brew upgrade'; then ok 'no brew upgrade performed'; else bad 'brew upgrade performed on up-to-date package'; fi
+run_runner -Mode Upgrade -PackageId wget -Manager brew
+if [ $RC -eq 0 ]; then ok 'outdated upgrade exits 0'; else bad "outdated upgrade exit $RC"; fi
+if contains 'SUCCESS'; then ok 'prints SUCCESS'; else bad "outdated upgrade output: $OUT"; fi
+if called 'brew upgrade wget'; then ok 'brew upgrade <id> performed'; else bad 'brew upgrade <id> performed'; fi
+
+echo '== 23. runner brew as root: delegation via runuser =='
+new_sandbox c23
+mk_brew; mk_runuser; mk_root_id
+BREW_USER=brewuser
+run_runner -Mode Upgrade -PackageId wget -Manager brew
+BREW_USER=""
+if [ $RC -eq 0 ]; then ok 'brew upgrade as root exits 0 (delegated)'; else bad "delegated upgrade exit $RC"; fi
+if contains 'SUCCESS'; then ok 'prints SUCCESS'; else bad "delegated upgrade output: $OUT"; fi
+if called 'runuser -u brewuser --'; then ok 'brew delegated via runuser -u brewuser --'; else bad 'brew delegated via runuser -u brewuser --'; fi
+if called 'brew upgrade wget'; then ok 'upgrade ran through the delegated user'; else bad 'upgrade ran through the delegated user'; fi
+
+echo '== 24. runner brew as root without a usable user exits 2 =='
+new_sandbox c24
+mk_brew; mk_root_id
+run_runner -Mode UpgradeAll -Manager brew
+if [ $RC -eq 2 ]; then ok 'root without usable brew user exits 2'; else bad "root without usable user exit $RC"; fi
+if contains 'FAILURE exit=2'; then ok 'prints FAILURE exit=2'; else bad "root without usable user output: $OUT"; fi
+if contains 'OCS_PKGMGR_BREW_USER'; then ok 'summary/log mentions OCS_PKGMGR_BREW_USER'; else bad 'summary/log mentions OCS_PKGMGR_BREW_USER'; fi
+new_sandbox c24b
+mk_brew; mk_root_id
+run_runner -Mode UpgradeAll
+if [ $RC -eq 2 ]; then ok 'auto-detected brew-only machine without user exits 2'; else bad "auto brew-only exit $RC"; fi
+
+echo '== 25. brew --no-cache still honored =='
+new_sandbox c25
+mk_brew
+run_collector
+OUT1="$OUT"
+if [ "$(calls brew)" -eq 4 ]; then ok 'first scan invoked brew 4 times'; else bad "first scan brew calls: $(calls brew)"; fi
+run_collector
+if [ "$OUT" = "$OUT1" ]; then ok 'cached scan returns identical output'; else bad 'cached scan output differs'; fi
+if [ "$(calls brew)" -eq 4 ]; then ok 'cache hit: brew NOT invoked again'; else bad "cache hit: brew called $(calls brew) times"; fi
+run_collector --no-cache
+if [ "$(calls brew)" -eq 8 ]; then ok '--no-cache forces a fresh scan'; else bad "--no-cache: brew called $(calls brew) times"; fi
+if [ "$OUT" = "$OUT1" ]; then ok 'fresh scan output matches'; else bad 'fresh scan output differs'; fi
 
 # -------------------------------------------------------------------- summary
 echo

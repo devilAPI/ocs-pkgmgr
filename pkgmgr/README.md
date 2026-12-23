@@ -13,7 +13,7 @@ extension, multiple **providers**:
 | snap | Linux | stable | bash (`collector.sh` / `runner.sh`) |
 | dnf | Fedora/RHEL | beta | bash (`collector.sh` / `runner.sh`) |
 | pkg | FreeBSD | beta | bash (`collector.sh` / `runner.sh`) |
-| brew (formulae + casks) | macOS | beta | bash (`brew-collector.sh` / `brew-runner.sh`) |
+| brew (formulae + casks) | Linux (Linuxbrew) + macOS | beta | bash (`collector.sh`/`runner.sh` on Linux, `brew-collector.sh`/`brew-runner.sh` on macOS) |
 
 Self-contained extension: Django `backend/` app + Vue `frontend/` module.
 **No core file is modified.** All providers share the same jobs, Schedule
@@ -114,14 +114,19 @@ the Settings tab.
 - **dnf (beta)** — Fedora/RHEL/Alma/Rocky; `dnf list installed` +
   `dnf check-update`.
 - **pkg (beta)** — FreeBSD `pkg` with `pkg audit -F` for pending updates.
-- **brew (beta, macOS)** — brew refuses to run as root: the collector and
-  runner delegate to the console user (`sudo -u`, override with
-  `OCS_PKGMGR_BREW_USER`). Covers formulae **and** casks
-  (`brew list --cask`, `brew outdated --greedy`); `UpgradeAll` runs
-  `brew update` (non-fatal) + `brew upgrade --greedy`. Bash 3.2
-  compatible (no coreutils dependency; `gtimeout` is used if present).
+- **brew (beta, Linux + macOS)** — brew refuses to run as root: collector
+  and runner delegate to a non-root user (`OCS_PKGMGR_BREW_USER`, else the
+  owner of the brew binary; `sudo -u` on macOS, `runuser` on Linux). On
+  **Linux (Linuxbrew)** the regular `PkgMgr LIN` section collects it
+  alongside apt/pacman/flatpak/snap/dnf/pkg — machines with brew-only
+  installs are grouped to the Linux runner automatically. On **macOS** the
+  `PkgMgr MAC` section uses the dedicated brew scripts. Covers formulae
+  **and** casks (`brew list --cask`, `brew outdated --greedy`);
+  `UpgradeAll` runs `brew update` (non-fatal) + `brew upgrade --greedy`.
   A machine without brew or without a usable non-root user reports
   `pm_available=false` with the reason — inventory is unaffected.
+  On **Windows** brew only exists inside WSL and is not inventoried by
+  the Windows agent.
 
 ## Agent fleet rollout
 
@@ -170,8 +175,12 @@ not reuse the v2 plugin's agent scripts.
 - Server-side winget search uses a locally refreshed JSON index (winget
   can only search on clients); Linux/macOS searches use the ingested
   catalog plus free-text package ids.
-- FreeBSD/macOS agents have not been live-tested (unit-tested with fake
-  manager fixtures; Linux is live-tested on Debian).
+- FreeBSD and macOS agents have not been live-tested — no such machine is
+  available on the test rig. Both providers are covered by fixture-based
+  tests with fake managers (`tests/test-pkgmgr-linux.sh` including
+  Linuxbrew fixtures, `tests/test-pkgmgr-macos.sh`, 75 checks); treat
+  them as beta. Linux is live-tested on Debian (apt end-to-end including
+  an upgrade_all job).
 
 ## Failsafes
 

@@ -5,7 +5,7 @@
 # path. Usage:
 #
 #   runner.sh -Mode Install|Upgrade|UpgradeAll [-PackageId <id>]
-#             [-Manager <apt|pacman|flatpak|snap|dnf|pkg>]
+#             [-Manager <apt|pacman|flatpak|snap|dnf|pkg|brew>]
 #             [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]
 #             [-LogRetentionDays 30]
 #
@@ -21,9 +21,14 @@
 #   2     no supported package manager
 #
 # Manager resolution for Install/Upgrade: -Manager if given, else probe in the
-# order apt, dnf, pacman, flatpak, snap, pkg (apt-cache policy -> apt;
-# dnf info; pacman -Si; flatpak info; snap info; pkg info). For UpgradeAll
-# the first installed manager in the same order wins.
+# order apt, dnf, pacman, flatpak, snap, pkg, brew (apt-cache policy -> apt;
+# dnf info; pacman -Si; flatpak info; snap info; pkg info; brew info). For
+# UpgradeAll the first installed manager in the same order wins.
+#
+# Homebrew (brew, incl. Homebrew-on-Linux/Linuxbrew) REFUSES to run as root:
+# every brew invocation is delegated to a non-root user
+# ($OCS_PKGMGR_BREW_USER, else the owner of the brew executable) via
+# "runuser -u <user> --"; without a usable user the runner exits 2.
 #
 # All package-manager operations run under `timeout <TimeoutSeconds>`.
 # Logging: /var/lib/ocs-pkgmgr/logs/pkgmgr-action-YYYYmmdd-HHMMSS.log (env
@@ -45,7 +50,7 @@ REBOOT_FILE="${PKG_REBOOT_REQUIRED_FILE:-/var/run/reboot-required}"
 usage() {
   printf '%s\n' \
     'usage: runner.sh -Mode Install|Upgrade|UpgradeAll [-PackageId <id>]' \
-    '                [-Manager <apt|pacman|flatpak|snap|dnf|pkg>]' \
+    '                [-Manager <apt|pacman|flatpak|snap|dnf|pkg|brew>]' \
     '                [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]' \
     '                [-LogRetentionDays 30]' >&2
 }
@@ -146,9 +151,9 @@ case "$MODE_LC" in
 esac
 
 case "$MANAGER_ARG" in
-  ""|apt|dnf|pacman|flatpak|snap|pkg) ;;
+  ""|apt|dnf|pacman|flatpak|snap|pkg|brew) ;;
   *)
-    log "invalid -Manager '$MANAGER_ARG' (apt|pacman|flatpak|snap|dnf|pkg)"
+    log "invalid -Manager '$MANAGER_ARG' (apt|pacman|flatpak|snap|dnf|pkg|brew)"
     finish_failure 1 1
     ;;
 esac
@@ -160,6 +165,68 @@ log "=== pkgmgr runner start (pid $$) ==="
 log "mode=$MODE package_id=$PACKAGE_ID manager=${MANAGER_ARG:-auto} timeout=${TIMEOUT_SECONDS}s retention=${RETENTION_DAYS}d"
 
 # --------------------------------------------------------- manager resolution
+# Homebrew lives off PATH in service contexts; Linuxbrew's default prefix is
+# probed when `command -v brew` finds nothing.
+find_brew() {
+  BREW_BIN=""
+  if command -v brew >/dev/null 2>&1; then
+    BREW_BIN=$(command -v brew)
+  elif [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+    BREW_BIN=/home/linuxbrew/.linuxbrew/bin/brew
+    PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+    export PATH
+  fi
+}
+
+# Homebrew refuses root: resolve the delegating user ($OCS_PKGMGR_BREW_USER,
+# else the owner of the brew executable) BEFORE any brew call. 0 = brew
+# usable (as root: delegated), 1 = not usable (root + no user / no runuser).
+ensure_brew_ready() {
+  [ "$BREW_READY" -eq 1 ] && return 0
+  find_brew
+  if [ -z "$BREW_BIN" ]; then
+    log "brew not found (PATH, /home/linuxbrew/.linuxbrew/bin/brew)"
+    return 1
+  fi
+  BREW_USER="${OCS_PKGMGR_BREW_USER:-}"
+  BREW_DELEGATE=0
+  if [ "$(id -u)" -eq 0 ]; then
+    if [ -z "$BREW_USER" ]; then
+      BREW_USER=$(stat -c %U "$BREW_BIN" 2>/dev/null)
+    fi
+    if [ -z "$BREW_USER" ] || [ "$BREW_USER" = "root" ]; then
+      log "FAILURE: running as root and no usable non-root brew user found (set OCS_PKGMGR_BREW_USER)"
+      return 1
+    fi
+    if ! command -v runuser >/dev/null 2>&1; then
+      log "FAILURE: runuser not found - cannot delegate brew to user '$BREW_USER' (set OCS_PKGMGR_BREW_USER)"
+      return 1
+    fi
+    BREW_DELEGATE=1
+    log "running as root: delegating brew commands to user '$BREW_USER'"
+  fi
+  BREW_READY=1
+  return 0
+}
+
+brew_exec() { # brew_exec <seconds> <args...>: brew under timeout, stdout to caller
+  local secs=$1
+  shift
+  if [ "$BREW_DELEGATE" -eq 1 ]; then
+    tmo "$secs" runuser -u "$BREW_USER" -- "$BREW_BIN" "$@"
+  else
+    tmo "$secs" "$BREW_BIN" "$@"
+  fi
+}
+
+brew_op() { # brew_op <args...>: one brew operation (as resolved user), op-style
+  if [ "$BREW_DELEGATE" -eq 1 ]; then
+    op runuser -u "$BREW_USER" -- "$BREW_BIN" "$@"
+  else
+    op "$BREW_BIN" "$@"
+  fi
+}
+
 manager_available() { # command -v on the manager's main binary
   case "$1" in
     apt) command -v apt-get >/dev/null 2>&1 ;;
@@ -168,6 +235,7 @@ manager_available() { # command -v on the manager's main binary
     flatpak) command -v flatpak >/dev/null 2>&1 ;;
     snap) command -v snap >/dev/null 2>&1 ;;
     pkg) command -v pkg >/dev/null 2>&1 ;;
+    brew) ensure_brew_ready ;;
     *) return 1 ;;
   esac
 }
@@ -212,6 +280,10 @@ probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
     pkg)
       out=$(tmo "$PROBE_TIMEOUT" pkg info "$pid"); rc=$?
       ;;
+    brew)
+      ensure_brew_ready || return 1
+      out=$(brew_exec "$PROBE_TIMEOUT" info "$pid"); rc=$?
+      ;;
     *) return 1 ;;
   esac
   if [ $rc -eq 0 ]; then
@@ -223,9 +295,11 @@ probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
 }
 
 RESOLVED=""
+# Homebrew state (resolved lazily, before the first brew invocation)
+BREW_BIN="" BREW_USER="" BREW_DELEGATE=0 BREW_READY=0 BREW_IS_CASK=0
 resolve_install_manager() { # <id> -> 0 resolved, 1 unknown package, 2 no manager
   local pid=$1 m any=0
-  for m in apt dnf pacman flatpak snap pkg; do
+  for m in apt dnf pacman flatpak snap pkg brew; do
     manager_available "$m" || continue
     any=1
     if [ -n "$MANAGER_ARG" ] && [ "$m" != "$MANAGER_ARG" ]; then continue; fi
@@ -242,7 +316,7 @@ resolve_upgrade_all_manager() { # -> 0 resolved, 2 no manager
     log "manager '$MANAGER_ARG' requested but not installed"
     return 2
   fi
-  for m in apt dnf pacman flatpak snap pkg; do
+  for m in apt dnf pacman flatpak snap pkg brew; do
     if manager_available "$m"; then RESOLVED=$m; return 0; fi
   done
   return 2
@@ -291,6 +365,18 @@ installed_version() { # installed_version <manager> <id>: prints version, rc 1 i
       [ -n "$out" ] || return 1
       printf '%s\n' "$out"
       ;;
+    brew)
+      BREW_IS_CASK=0
+      out=$(brew_exec 60 list --versions "$pid")
+      out=$(printf '%s\n' "$out" | awk -v id="$pid" '$1 == id {print $2; exit}')
+      if [ -z "$out" ]; then
+        out=$(brew_exec 60 list --cask --versions "$pid")
+        out=$(printf '%s\n' "$out" | awk -v id="$pid" '$1 == id {print $2; exit}')
+        [ -n "$out" ] && BREW_IS_CASK=1
+      fi
+      [ -n "$out" ] || return 1
+      printf '%s\n' "$out"
+      ;;
     *) return 1 ;;
   esac
 }
@@ -321,6 +407,9 @@ available_version() { # available_version <manager> <id>: prints version, rc 1 i
     snap)
       return 1   # snap exposes no candidate version
       ;;
+    brew)
+      return 1   # brew exposes no candidate version (outdated needs the
+      ;;         # installed version - is_pending covers it)
     dnf)
       out=$(tmo 60 dnf info "$pid") || return 1
       out=$(ver_of "$out")
@@ -433,6 +522,14 @@ is_pending() { # is_pending <manager> <id>: 0 pending, 1 not pending, 2 unknown
       fi
       return 1
       ;;
+    brew)
+      out=$(brew_exec 120 outdated --verbose --greedy "$pid"); rc=$?
+      case $rc in 0|1) ;; *) return 2 ;; esac
+      if printf '%s\n' "$out" | awk -v id="$pid" '$1 == id { found = 1; exit } END { exit found ? 0 : 1 }'; then
+        return 0
+      fi
+      return 1
+      ;;
     *) return 2 ;;
   esac
 }
@@ -492,6 +589,14 @@ has_pending_updates() { # <manager>: 0 pending, 1 none, 2 unknown
       out=$(tmo 120 pkg upgrade -n); rc=$?
       [ $rc -eq 0 ] || return 2
       case "$out" in *" -> "*) return 0 ;; esac
+      return 1
+      ;;
+    brew)
+      out=$(brew_exec 120 outdated --greedy); rc=$?
+      case $rc in 0|1) ;; *) return 2 ;; esac
+      if printf '%s\n' "$out" | grep -q '[^[:space:]]'; then
+        return 0
+      fi
       return 1
       ;;
     *) return 2 ;;
@@ -608,12 +713,34 @@ run_operation() { # Install / Upgrade of PACKAGE_ID with RESOLVED manager
       op pkg install -y "$PACKAGE_ID"
       rc=$?
       ;;
+    brew)
+      if [ "$MODE_LC" = "install" ]; then
+        brew_op install "$PACKAGE_ID"
+        rc=$?
+        if [ $rc -ne 0 ] && printf '%s\n' "$OP_OUT" | grep -qi 'no available formula'; then
+          log "brew: formula install failed with 'No available formula' - retrying as cask"
+          brew_op install --cask "$PACKAGE_ID"
+          rc=$?
+        fi
+      elif [ "$BREW_IS_CASK" -eq 1 ]; then
+        brew_op upgrade --cask "$PACKAGE_ID"
+        rc=$?
+      else
+        brew_op upgrade "$PACKAGE_ID"
+        rc=$?
+        if [ $rc -ne 0 ] && printf '%s\n' "$OP_OUT" | grep -qi 'no available formula'; then
+          log "brew: formula upgrade failed with 'No available formula' - retrying as cask"
+          brew_op upgrade --cask "$PACKAGE_ID"
+          rc=$?
+        fi
+      fi
+      ;;
   esac
   return $rc
 }
 
 run_upgrade_all() { # UpgradeAll with RESOLVED manager
-  local rc=0
+  local rc=0 rcu
   case "$RESOLVED" in
     apt)
       # held packages are naturally protected by apt - never force them
@@ -625,6 +752,16 @@ run_upgrade_all() { # UpgradeAll with RESOLVED manager
     snap) op snap refresh; rc=$? ;;
     dnf) op dnf -y upgrade; rc=$? ;;
     pkg) op pkg upgrade -y; rc=$? ;;
+    brew)
+      # brew update is guarded: a failure is NOT fatal
+      brew_op update
+      rcu=$?
+      if [ $rcu -ne 0 ]; then
+        log "brew update failed (exit $rcu) - non-fatal, continuing"
+      fi
+      brew_op upgrade --greedy
+      rc=$?
+      ;;
   esac
   return $rc
 }
@@ -637,6 +774,10 @@ reboot_needed() {
   fi
   if [ "$RESOLVED" = "pacman" ] && printf '%s\n' "$OP_OUT" | grep -q 'upgrading linux'; then
     REBOOT_MSG="linux kernel package was in the upgraded set"
+    return 0
+  fi
+  if [ "$RESOLVED" = "brew" ] && printf '%s\n' "$OP_OUT" | grep -qi 'reboot'; then
+    REBOOT_MSG="brew output mentions a reboot"
     return 0
   fi
   return 1

@@ -15,14 +15,19 @@
 # supported manager prints ONE state-only row. Rows from ALL detected
 # managers are emitted; `manager` is the manager owning the package, and the
 # machine-level pm_version comes from the PRIMARY manager
-# (apt > dnf > pacman > pkg > flatpak > snap).
+# (apt > dnf > pacman > pkg > flatpak > snap > brew).
 #
 # Supported managers: apt, pacman (incl. AUR builds via yay), flatpak, snap,
-# dnf (beta), pkg (beta). A manager that is not installed contributes no
-# rows and no error. Every package-manager invocation runs under coreutils
+# dnf (beta), pkg (beta), brew (Homebrew-on-Linux/Linuxbrew). A manager that
+# is not installed contributes no rows and no error. Every package-manager invocation runs under coreutils
 # `timeout 120`; a manager that times out or fails is noted in the row error
 # field (accumulated with "; ") and the sweep continues - hence set -u but
 # deliberately NO set -e.
+#
+# Homebrew refuses to run as root: when the collector runs as root, every
+# brew invocation is delegated to a non-root user ($OCS_PKGMGR_BREW_USER,
+# else the owner of the brew executable) via "runuser -u <user> --"; with
+# no usable user the brew collection is skipped (error mentions the env var).
 #
 # Cache: /var/lib/ocs-pkgmgr/last-scan.json (env PKG_CACHE_DIR overrides the
 # directory), refreshed at most once per day (file mtime); --no-cache forces
@@ -91,7 +96,8 @@ PM_AVAILABLE=0
 PM_VERSION=""
 PM_ERROR=""
 DETECTED_APT=0 DETECTED_PACMAN=0 DETECTED_FLATPAK=0 DETECTED_SNAP=0
-DETECTED_DNF=0 DETECTED_PKG=0
+DETECTED_DNF=0 DETECTED_PKG=0 DETECTED_BREW=0
+BREW_BIN="" BREW_RUN_USER=""
 
 add_row() { # id name version available_version is_upgradable source manager scope
   ROW_ID+=("$1"); ROW_NAME+=("$2"); ROW_VERSION+=("$3"); ROW_AVAIL+=("$4")
@@ -440,6 +446,103 @@ collect_pkg() {
   return 0
 }
 
+# Homebrew lives off PATH in service contexts; Linuxbrew's default prefix is
+# probed when `command -v brew` finds nothing.
+find_brew() {
+  BREW_BIN=""
+  if command -v brew >/dev/null 2>&1; then
+    BREW_BIN=$(command -v brew)
+  elif [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+    BREW_BIN=/home/linuxbrew/.linuxbrew/bin/brew
+    PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+    export PATH
+  fi
+}
+
+brew_call() { # brew args...: pm_run with root delegation when needed
+  if [ -n "$BREW_RUN_USER" ]; then
+    pm_run runuser -u "$BREW_RUN_USER" -- "$BREW_BIN" "$@"
+  else
+    pm_run "$BREW_BIN" "$@"
+  fi
+}
+
+collect_brew() {
+  find_brew
+  [ -n "$BREW_BIN" ] || return 0
+
+  # Homebrew refuses to run as root: delegate every brew command to a
+  # non-root user ($OCS_PKGMGR_BREW_USER, else the owner of the brew
+  # executable). Without a usable user the collection is skipped.
+  BREW_RUN_USER=""
+  if [ "$(id -u)" -eq 0 ]; then
+    local u="${OCS_PKGMGR_BREW_USER:-}"
+    if [ -z "$u" ]; then
+      u=$(stat -c %U "$BREW_BIN" 2>/dev/null)
+    fi
+    if [ -z "$u" ] || [ "$u" = "root" ]; then
+      log "brew: running as root and no usable non-root user found (set OCS_PKGMGR_BREW_USER)"
+      add_error "brew requires a non-root user (set OCS_PKGMGR_BREW_USER) - collection skipped"
+      return 1
+    fi
+    if ! command -v runuser >/dev/null 2>&1; then
+      log "brew: runuser not found - cannot delegate to user '$u'"
+      add_error "brew: runuser not found - cannot delegate to user '$u' (set OCS_PKGMGR_BREW_USER)"
+      return 1
+    fi
+    BREW_RUN_USER=$u
+    log "brew: running as root - delegating brew commands to user '$u'"
+  fi
+
+  DETECTED_BREW=1
+  log "brew: collecting installed formulae and casks"
+  local out rc line pkg ver avail upg
+
+  AVAIL=()
+
+  # pending upgrades: "name (installed -> available)"
+  out=$(brew_call outdated --verbose --greedy); rc=$?
+  if [ $rc -gt 1 ]; then
+    add_error "brew outdated failed (exit $rc)"
+  else
+    while read -r pkg line; do
+      [ -n "$pkg" ] || continue
+      avail=$(printf '%s' "$line" | sed -n 's/.*->[[:space:]]*\([^)]*\).*/\1/p')
+      [ -n "$avail" ] || continue
+      AVAIL[$pkg]=$avail
+    done <<<"$out"
+  fi
+
+  # installed formulae: "name version [version2 ...]" - first version wins
+  out=$(brew_call list --versions); rc=$?
+  if [ $rc -ne 0 ]; then
+    add_error "brew list --versions failed (exit $rc)"
+  else
+    while read -r pkg ver; do
+      [ -n "$pkg" ] || continue
+      case "$pkg" in *[!a-zA-Z0-9@._+-]*) continue ;; esac   # noise, not rows
+      avail=""; upg=0
+      if [ -n "${AVAIL[$pkg]:-}" ]; then avail=${AVAIL[$pkg]}; upg=1; fi
+      add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "homebrew" "brew" "machine"
+    done <<<"$out"
+  fi
+
+  # installed casks: same "name version" format
+  out=$(brew_call list --cask --versions); rc=$?
+  if [ $rc -ne 0 ]; then
+    add_error "brew list --cask --versions failed (exit $rc)"
+  else
+    while read -r pkg ver; do
+      [ -n "$pkg" ] || continue
+      case "$pkg" in *[!a-zA-Z0-9@._+-]*) continue ;; esac
+      avail=""; upg=0
+      if [ -n "${AVAIL[$pkg]:-}" ]; then avail=${AVAIL[$pkg]}; upg=1; fi
+      add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "cask" "brew" "machine"
+    done <<<"$out"
+  fi
+  return 0
+}
+
 resolve_pm_state() {
   PM_AVAILABLE=0
   [ $DETECTED_APT -eq 1 ] && PM_AVAILABLE=1
@@ -448,8 +551,10 @@ resolve_pm_state() {
   [ $DETECTED_SNAP -eq 1 ] && PM_AVAILABLE=1
   [ $DETECTED_DNF -eq 1 ] && PM_AVAILABLE=1
   [ $DETECTED_PKG -eq 1 ] && PM_AVAILABLE=1
+  [ $DETECTED_BREW -eq 1 ] && PM_AVAILABLE=1
 
-  # pm_version from the PRIMARY manager: apt > dnf > pacman > pkg > flatpak > snap
+  # pm_version from the PRIMARY manager:
+  # apt > dnf > pacman > pkg > flatpak > snap > brew
   local out
   PM_VERSION=""
   if [ $DETECTED_APT -eq 1 ]; then
@@ -465,6 +570,9 @@ resolve_pm_state() {
     out=$(pm_run flatpak --version) && PM_VERSION=$(extract_version "$out")
   elif [ $DETECTED_SNAP -eq 1 ]; then
     out=$(pm_run snap version) && PM_VERSION=$(extract_version "$out")
+  elif [ $DETECTED_BREW -eq 1 ]; then
+    # first line of brew --version, e.g. "Homebrew 4.2.21"
+    out=$(brew_call --version) && PM_VERSION=$(printf '%s\n' "$out" | head -n 1)
   fi
   log "machine state: pm_available=$PM_AVAILABLE pm_version='$PM_VERSION' error='$PM_ERROR'"
 }
@@ -582,6 +690,7 @@ collect_flatpak
 collect_snap
 collect_dnf
 collect_pkg
+collect_brew
 resolve_pm_state
 
 JSON="$(build_json)"

@@ -256,6 +256,25 @@ class TestJobPackages:
         assert "winget-runner.ps1" in cmds["WIN"]
         assert "runner.sh" in cmds["LIN"]
 
+    def test_brew_grouping_linuxbrew_vs_macos(self, db):
+        from asset.inventory_base.models import InventoryBase
+        from extensions.pkgmgr.models import PkgMachineState
+        from extensions.pkgmgr.services import group_assets_by_os
+
+        lin = InventoryBase.objects.create(
+            name="PC-BREW-LIN", uuid="uuid-pc-brew-lin", osname="Linux (Homebrew only)"
+        )
+        mac = InventoryBase.objects.create(
+            name="MAC-BREW", uuid="uuid-mac-brew", osname="macOS"
+        )
+        PkgMachineState.objects.create(asset=lin, manager="brew", pm_available=True)
+        PkgMachineState.objects.create(asset=mac, manager="brew", pm_available=True)
+        groups = group_assets_by_os([lin.id, mac.id])
+        # Linuxbrew machine -> LIN runner (which also handles brew)
+        assert groups["LIN"] == [lin.id]
+        # macOS machine -> MAC runner (brew-runner.sh)
+        assert groups["MAC"] == [mac.id]
+
     def test_status_aggregation(self, assets, db):
         job = create_job("upgrade_all", "", "machine", [assets[0].id, assets[1].id])
         from deployment.result.models import Result

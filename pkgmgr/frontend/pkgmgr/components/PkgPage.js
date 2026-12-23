@@ -48,16 +48,35 @@ export async function createComponent(api) {
 		},
 
 		created() {
-			if (!api.hasPermissions(["pkgmgr_view_pkgpackage"])) {
-				this.errormsg = this.$t("message.dont_have_right_to_see")
-				this.errored = true
-			}
 			if (this.$route.query.tab && TABS.some((t) => t.key === this.$route.query.tab)) {
 				this.activeTab = this.$route.query.tab
 			}
+			this.checkPermissions()
 		},
 
 		methods: {
+			// The permission gate must not rely solely on the localStorage
+			// cache: it is only refreshed by the core at login / app boot,
+			// so a session opened before the extension's permissions were
+			// created would block the page even for an admin. On a cache
+			// miss, re-check against the authoritative myaccount endpoint
+			// and refresh the cache.
+			async checkPermissions() {
+				if (api.hasPermissions(["pkgmgr_view_pkgpackage"])) return
+				try {
+					const account = await api.http.get("myaccount/")
+					const perms = account?.data?.full_permissions || []
+					if (perms.includes("pkgmgr_view_pkgpackage")) {
+						localStorage.setItem("permissions", perms.join(","))
+						return
+					}
+				} catch (e) {
+					// fall through to the permission error
+				}
+				this.errormsg = this.$t("message.dont_have_right_to_see")
+				this.errored = true
+			},
+
 			setTab(tab) {
 				this.activeTab = tab
 				this.$router.replace({ query: { ...this.$route.query, tab } })
