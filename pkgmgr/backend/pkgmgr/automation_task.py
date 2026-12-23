@@ -18,6 +18,24 @@ CHUNK_SIZE = 500
 # A signed bigint key in the pkgmgr-owned automation namespace.
 AUTO_UPGRADE_LOCK_ID = 731942
 
+# Exact scheduler row names owned by this extension. install.sh calls the
+# helper below before removing the app so protected tasks cannot keep
+# importing a deleted extension; other extensions' rows are never matched.
+OWNED_SCHEDULER_NAMES = (TASK_NAME, INVENTORY_TASK_NAME)
+
+
+def disable_owned_scheduler_rows():
+    """Disable and delete only pkgmgr's own Scheduler rows."""
+    affected = []
+    for name in OWNED_SCHEDULER_NAMES:
+        rows = Scheduler.objects.filter(name=name)
+        for row in rows:
+            row.active = False
+            row.save(update_fields=["active"])
+            affected.append(name)
+        rows.delete()
+    return affected
+
 
 @contextmanager
 def postgresql_advisory_lock(lock_id=AUTO_UPGRADE_LOCK_ID):

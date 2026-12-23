@@ -76,17 +76,26 @@ needed for it. Housekeeping that is not covered by the platform scheduler:
 
 ## 6. Agent fleet rollout (optional)
 
-`pkgmgr_rollout` builds a self-contained bundle (agent installer + collector
-scripts + a bootstrap deployment package) for Windows/Linux/macOS machines:
+`pkgmgr_rollout` builds a self-contained bundle for Windows/Linux machines:
+the official agent MSI + `install-windows.ps1` (silent `msiexec /qn` with
+the official `OCS_*` properties, reboot-3010 handling) and the Linux deb
+tar.xz + `install-linux.sh`, all provider collector/runner scripts,
+`SHA256SUMS` + `MANIFEST.json` (per-archive verification status) and
+`README-ROLLOUT.md`. Every downloaded archive is verified against the
+publisher digest from the GitHub release API before any installer script
+is generated; both generated installers re-verify before changing
+anything on the target. macOS gets provider scripts only (brew, beta,
+untested) - no macOS agent archive is bundled.
 
 ```bash
 cd /opt/ocs-backend && /opt/venv/bin/python manage.py pkgmgr_rollout \
     --url https://ocs.example.com --username agent-api-user
-# password read from $OCS_AGENT_PW
+# password read from $OCS_AGENT_PW at deployment time, never bundled
 ```
 
-Distribute the generated rollout bundle via GPO startup script, Intune or
-Ansible. Details: `pkgmgr/README.md` §Agent fleet rollout.
+Distribute the generated rollout bundle via GPO startup script, Intune,
+SSH configuration management, etc. Details: `pkgmgr/README.md` §Agent
+fleet rollout.
 
 ## 7. Updating / removing
 
