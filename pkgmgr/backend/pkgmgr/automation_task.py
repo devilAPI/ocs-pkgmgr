@@ -17,6 +17,34 @@ logger = logging.getLogger("extensions.pkgmgr")
 
 TASK_NAME = "pkgmgrAutoUpgrade"
 
+# Scheduler row names this extension owns. The uninstall path
+# (install.sh --uninstall) disables/removes exactly these rows through
+# disable_owned_scheduler_rows() before the app folder is removed, so
+# protected automation tasks cannot keep importing a deleted extension.
+# The filter is exact-name only: another extension's rows (e.g.
+# windows-update) are never matched.
+OWNED_SCHEDULER_NAMES = (TASK_NAME, "pkgmgrInventoryIngest")
+
+
+def disable_owned_scheduler_rows():
+    """Disable + delete ONLY this extension's own Scheduler rows.
+
+    Extension-owned cleanup contract for uninstall: called by install.sh
+    before the app is removed. Returns the list of affected row names.
+    Never touches rows owned by other extensions (exact-name filter).
+    """
+    from automation.scheduler.models import Scheduler
+
+    affected = []
+    for name in OWNED_SCHEDULER_NAMES:
+        rows = Scheduler.objects.filter(name=name)
+        for row in rows:
+            row.active = False
+            row.save(update_fields=["active"])
+            affected.append(name)
+        rows.delete()
+    return affected
+
 # max targets per generated package: keeps each transaction bounded on
 # large fleets (one package + one Result row per target)
 CHUNK_SIZE = 500

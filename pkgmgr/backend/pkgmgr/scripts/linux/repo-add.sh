@@ -26,13 +26,31 @@
 # Managers:
 #   apt     /etc/apt/sources.list.d/pkgmgr-<name>.list (signed-by keyring
 #           /usr/share/keyrings/pkgmgr-<name>.gpg when key_url is set),
-#           then apt-get update (non-fatal)
-#   pacman  /etc/pacman.d/pkgmgr-<name>.conf, signing key via pacman-key
-#           --add + --lsign-key (lsign failure is logged, non-fatal),
-#           then pacman -Sy (non-fatal)
-#   dnf     /etc/yum.repos.d/pkgmgr-<name>.repo (gpgkey when key_url is
-#           set), then dnf -q makecache (non-fatal)
-#   flatpak flatpak remote-add --if-not-exists <name> <url> [extra_args]
+#           then apt-get update. The key is fetched into a temp file
+#           FIRST; keyring + list are installed atomically (temp file +
+#           rename) and a failed fetch/write/refresh rolls back to the
+#           previous working configuration.
+#   pacman  /etc/pacman.d/pkgmgr-<name>.conf PLUS an idempotent
+#           "Include = <conf>" line maintained in /etc/pacman.conf
+#           (pacman does NOT auto-read /etc/pacman.d/*.conf - without the
+#           Include the section is dead config). The signing key is
+#           imported, locally signed and VERIFIED via pacman-key before
+#           any config is exposed; every config update is atomic with
+#           rollback to the previous working key/config on failure.
+#           "pacman -Sy" is NEVER run on its own (partial-upgrade risk).
+#           PRECONDITION: until a FULL upgrade (pacman -Syu) runs on the
+#           machine, sync databases stay stale and packages from the new
+#           repo remain invisible to pacman -Si/-S - that full upgrade is
+#           an explicit operator action, never performed by this script.
+#   dnf     /etc/yum.repos.d/pkgmgr-<name>.repo (gpgcheck=1 + gpgkey when
+#           key_url is set), then dnf -q makecache; atomic write with
+#           rollback on failure.
+#   flatpak flatpak remote-add --if-not-exists <name> <url> [extra_args].
+#           Existing remotes are compared by NAME *and* URL. Ownership is
+#           tracked in $PKG_STATE_DIR/flatpak-remotes.tsv (remotes pkgmgr
+#           added itself): a same-name remote pkgmgr cannot prove is its
+#           own is never modified - same URL logs "foreign" and exits 0,
+#           a different URL fails closed (exit 1) even with override.
 #
 # Idempotent: by default an already-registered repository is left
 # untouched; with "override": true pkgmgr's own config file is
@@ -41,22 +59,33 @@
 # re-registration is refused with exit 1 unless override is set (a
 # server-side url edit must never be silently ignored).
 #
+# Refresh failures (apt-get update / dnf makecache / flatpak
+# remote-add|remote-modify) are NEVER reported as success: they exit 1
+# and roll back to the previous working configuration.
+#
 # Exit codes (hard contract, aligned with repo-add.ps1 on Windows):
-#   0   success (repo registered; cache-refresh failures are logged only)
-#   1   failure (key fetch/dearmor/import, config write, manager call,
-#       own registration with a different url and no override)
+#   0   success (repo registered and refresh ok, or already registered)
+#   1   failure (key fetch/dearmor/import/verify, config write, manager
+#       call, refresh failure, own registration with a different url and
+#       no override, ambiguous/foreign flatpak remote, enumeration
+#       failure)
 #   2   bad input (no python3, unparsable definition, unknown manager,
-#       missing url, unsafe repository name (only [A-Za-z0-9._-]),
-#       unsafe url, unsafe extra_args token)
+#       missing/unsafe url or key_url, unsafe suite/components,
+#       missing suite for apt, unsafe repository name
+#       (only [A-Za-z0-9._-]), unsafe extra_args token)
 #
 # STDOUT stays EMPTY (the deployment agent captures it); every diagnostic
 # goes to stderr and, when writable, to the log file. set -u but
 # deliberately NO set -e; every external call is bounded by the portable
-# timeout pattern (tmo, 120s) copied from runner.sh.
+# timeout pattern (tmo, 120s) copied from runner.sh. tmo redirects the
+# command's stderr to fd 3 (the log file opened at startup, /dev/null
+# when unwritable) so an unwritable log can never prevent a command
+# from running.
 
 set -u
 
-TIMEOUT_SECONDS=120
+TIMEOUT_SECONDS="${PKG_TIMEOUT_SECONDS:-120}"
+KILL_AFTER_SECONDS=5
 
 # system layout (env overrides exist so the fixture tests stay hermetic)
 LOG_DIR="${PKG_LOG_DIR:-/var/log}"
@@ -67,6 +96,8 @@ KEYRINGS_DIR="${PKG_KEYRINGS_DIR:-/usr/share/keyrings}"
 PACMAN_CONF_DIR="${PKG_PACMAN_DIR:-/etc/pacman.d}"
 PACMAN_MAIN="${PKG_PACMAN_MAIN:-/etc/pacman.conf}"
 YUM_REPOS_DIR="${PKG_DNF_DIR:-/etc/yum.repos.d}"
+STATE_DIR="${PKG_STATE_DIR:-/var/lib/ocs-pkgmgr}"
+FLATPAK_STATE="$STATE_DIR/flatpak-remotes.tsv"
 
 # ------------------------------------------------------------------ logging
 # log lines go to stderr (the agent captures stdout only) and, when the log
@@ -91,23 +122,154 @@ usage() {
   printf '%s\n' \
     'usage: repo-add.sh <path-to-def.json>' \
     '  registers the repository described by the definition JSON' \
-    'env: PKG_LOG_DIR (default /var/log) - log directory override' >&2
+    'env: PKG_LOG_DIR (default /var/log) - log directory override' \
+    'env: PKG_STATE_DIR (default /var/lib/ocs-pkgmgr) - ownership state dir' >&2
 }
 
-# run under timeout; stderr -> log file, stdout stays with the caller
+# run under timeout; stderr -> fd 3 (the log file or /dev/null), stdout
+# stays with the caller. Using fd 3 instead of re-opening $LOG_FILE means
+# an unwritable log file can never prevent the command from running.
+# Every command is bounded: coreutils timeout (with -k kill-after) when
+# available, otherwise a bash watchdog that TERMinates the command (and
+# its children when pkill exists) after the deadline and KILLs it after
+# KILL_AFTER_SECONDS. When neither timeout nor sleep exists the script
+# refuses to run manager commands at all (checked before any change).
+#
+# Watchdog details (a leaked pipe here hangs every command substitution):
+# - the watchdog runs with stdin/stdout on /dev/null (stderr -> fd3), so
+#   it never holds the caller's stdout pipe open - the COMMAND keeps the
+#   caller's stdout (derive_fingerprint relies on that)
+# - the watchdog runs its sleep in the background and traps TERM/INT to
+#   kill that sleep and exit, so terminating the watchdog reaps its
+#   current sleep instead of leaving an orphan holding pipes open
 tmo() { # tmo <seconds> <command...>
   local secs=$1
   shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$secs" "$@" 2>>"$LOG_FILE"
-  else
-    log "warning: coreutils timeout not found - running $1 without a timeout"
-    "$@" 2>>"$LOG_FILE"
+    timeout -k "$KILL_AFTER_SECONDS" "$secs" "$@" 2>&3
+    return $?
   fi
+  # watchdog fallback (no coreutils timeout)
+  local rc=0 pid wd
+  "$@" 2>&3 &
+  pid=$!
+  (
+    wd_sleep=""
+    trap '[ -n "$wd_sleep" ] && kill "$wd_sleep" 2>/dev/null; exit 0' TERM INT
+    sleep "$secs" &
+    wd_sleep=$!
+    wait "$wd_sleep" 2>/dev/null
+    wd_sleep=""
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -TERM -P "$pid" 2>/dev/null
+    fi
+    kill -TERM "$pid" 2>/dev/null
+    sleep "$KILL_AFTER_SECONDS" &
+    wd_sleep=$!
+    wait "$wd_sleep" 2>/dev/null
+    wd_sleep=""
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -KILL -P "$pid" 2>/dev/null
+    fi
+    kill -KILL "$pid" 2>/dev/null
+    exit 0
+  ) </dev/null >/dev/null 2>&3 &
+  wd=$!
+  wait "$pid" 2>/dev/null || rc=$?
+  kill "$wd" 2>/dev/null
+  wait "$wd" 2>/dev/null
+  return $rc
 }
 
+# ------------------------------------------------- rollback framework
+# Every config file a manager is about to replace is snapshotted first
+# (rollback_backup). On ANY non-zero exit the EXIT trap restores the
+# snapshots (or removes files that did not exist before); on exit 0 the
+# snapshots are simply deleted. This makes every manager transactional:
+# a failed key fetch, write, include-update or refresh leaves the
+# previous working configuration in place.
+ROLLBACK_PATHS=()
+ROLLBACK_BACKUPS=()
+ROLLBACK_ACTIVE=0
+ROLLBACK_FAILED=""
 TMP_KEY=""
-cleanup() { [ -n "$TMP_KEY" ] && rm -f "$TMP_KEY" 2>/dev/null; }
+
+rollback_backup() { # rollback_backup <path>... : snapshot current state
+  local p bak
+  for p in "$@"; do
+    bak=""
+    if [ -e "$p" ]; then
+      bak="$(mktemp)" || return 1
+      cp -a "$p" "$bak" 2>/dev/null || { rm -f "$bak"; return 1; }
+    fi
+    ROLLBACK_PATHS+=("$p")
+    ROLLBACK_BACKUPS+=("$bak")
+  done
+  ROLLBACK_ACTIVE=1
+  return 0
+}
+
+rollback_restore() { # restore all snapshots (reverse order); rc 1 when any restore failed
+  local i dest bak dir tmp failed=""
+  for (( i=${#ROLLBACK_PATHS[@]}-1; i>=0; i-- )); do
+    dest="${ROLLBACK_PATHS[$i]}"
+    bak="${ROLLBACK_BACKUPS[$i]}"
+    if [ -n "$bak" ] && [ -e "$bak" ]; then
+      # atomic same-directory restore: temp file + rename over the target
+      dir="$(dirname "$dest")"
+      tmp="$(mktemp "$dir/.pkgmgr-rollback-XXXXXX" 2>/dev/null)"
+      if [ -n "$tmp" ] && cp -a "$bak" "$tmp" 2>/dev/null \
+        && mv -f "$tmp" "$dest" 2>/dev/null; then
+        rm -f "$bak" 2>/dev/null
+      else
+        rm -f "$tmp" 2>/dev/null
+        # non-atomic fallback (e.g. directory not writable for a temp file)
+        if cp -a "$bak" "$dest" 2>/dev/null; then
+          rm -f "$bak" 2>/dev/null
+        else
+          failed="$failed $dest"
+        fi
+      fi
+    else
+      # the path did not exist before: remove what we created
+      if ! rm -f "$dest" 2>/dev/null; then
+        failed="$failed $dest"
+      fi
+    fi
+  done
+  ROLLBACK_PATHS=()
+  ROLLBACK_BACKUPS=()
+  ROLLBACK_ACTIVE=0
+  if [ -n "$failed" ]; then
+    ROLLBACK_FAILED="$failed"
+    return 1
+  fi
+  return 0
+}
+
+rollback_purge() { # success path: delete snapshots without restoring
+  local b
+  for b in ${ROLLBACK_BACKUPS[@]+"${ROLLBACK_BACKUPS[@]}"}; do
+    [ -n "$b" ] && rm -f "$b" 2>/dev/null
+  done
+  ROLLBACK_PATHS=()
+  ROLLBACK_BACKUPS=()
+  ROLLBACK_ACTIVE=0
+}
+
+cleanup() {
+  local rc=$?
+  [ -n "$TMP_KEY" ] && rm -f "$TMP_KEY" 2>/dev/null
+  if [ "$ROLLBACK_ACTIVE" -eq 1 ] && [ "$rc" -ne 0 ]; then
+    if rollback_restore; then
+      log "rolled back to the previous working configuration"
+    else
+      log "WARNING: rollback INCOMPLETE - manual inspection required for:$ROLLBACK_FAILED"
+    fi
+  else
+    rollback_purge
+  fi
+}
 trap cleanup EXIT
 
 # --------------------------------------------------------------------- input
@@ -185,13 +347,49 @@ esac
 
 [ -n "$URL" ] || fail 2 "repository url is missing"
 
-# apt sources lines are whitespace-separated: a url containing whitespace
-# would corrupt the line (the suite/version fields would shift). Rejected
-# here, at the input-validation point (like the name check above).
-if [ "$MANAGER" = "apt" ]; then
-  case "$URL" in
-    *[[:space:]]*) fail 2 "apt repository url contains whitespace: '$URL'" ;;
+# ---- client-side validation, mirroring PkgRepositorySerializer (the
+# server is authoritative; the client rejects bad input before touching
+# the system). url/key_url/suite: no whitespace or control characters and
+# plain http(s). components/extra_args: space-separated lists, control
+# characters (other than the separating space) are rejected.
+case "$URL" in
+  *[[:space:]]*) fail 2 "repository url contains whitespace: '$URL'" ;;
+esac
+if printf '%s' "$URL" | grep -q '[[:cntrl:]]'; then
+  fail 2 "repository url contains control characters"
+fi
+case "$URL" in
+  http://*|https://*) ;;
+  *) fail 2 "repository url must be a plain http(s) url: '$URL'" ;;
+esac
+
+if [ -n "$KEY_URL" ]; then
+  case "$KEY_URL" in
+    *[[:space:]]*) fail 2 "key_url contains whitespace: '$KEY_URL'" ;;
   esac
+  if printf '%s' "$KEY_URL" | grep -q '[[:cntrl:]]'; then
+    fail 2 "key_url contains control characters"
+  fi
+  case "$KEY_URL" in
+    http://*|https://*) ;;
+    *) fail 2 "key_url must be a plain http(s) url: '$KEY_URL'" ;;
+  esac
+fi
+
+if [ -n "$SUITE" ]; then
+  case "$SUITE" in
+    *[[:space:]]*) fail 2 "suite contains whitespace: '$SUITE'" ;;
+  esac
+  if printf '%s' "$SUITE" | grep -q '[[:cntrl:]]'; then
+    fail 2 "suite contains control characters"
+  fi
+fi
+if [ "$MANAGER" = "apt" ] && [ -z "$SUITE" ]; then
+  fail 2 "suite is required for apt repositories"
+fi
+
+if [ -n "$COMPONENTS" ] && printf '%s' "$COMPONENTS" | grep -q '[[:cntrl:]]'; then
+  fail 2 "components contains control characters (only spaces may separate components)"
 fi
 
 # extra_args is word-split into manager CLIs (flatpak remote-add /
@@ -207,13 +405,43 @@ fi
 
 log "=== pkgmgr repo-add start (pid $$) name=$NAME manager=$MANAGER ==="
 
+# fail BEFORE any change when no bounding primitive exists: manager
+# commands must never run untimed
+if ! command -v timeout >/dev/null 2>&1 && ! command -v sleep >/dev/null 2>&1; then
+  fail 1 "neither 'timeout' nor 'sleep' found - cannot bound manager commands; refusing to run untimed"
+fi
+
+# ------------------------------------------------- ownership state (flatpak)
+# pkgmgr records every flatpak remote it added itself (name + url) so a
+# later run can prove ownership before modifying a same-name remote.
+state_lookup() { # state_lookup <name> -> prints recorded url; rc 1 when absent
+  [ -f "$FLATPAK_STATE" ] || return 1
+  awk -F'\t' -v n="$1" '$1==n {print $2; f=1; exit} END {if (!f) exit 1}' \
+    "$FLATPAK_STATE" 2>/dev/null
+}
+
+state_record() { # state_record <name> <url> : atomic upsert; rc 1 on error
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+  local tmp
+  tmp="$(mktemp "$STATE_DIR/.pkgmgr-state-XXXXXX")" || return 1
+  {
+    [ -f "$FLATPAK_STATE" ] && awk -F'\t' -v n="$1" '$1!=n' "$FLATPAK_STATE"
+    printf '%s\t%s\n' "$1" "$2"
+  } >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$FLATPAK_STATE" 2>/dev/null || { rm -f "$tmp"; return 1; }
+  return 0
+}
+
 # ------------------------------------------------- already-registered check
 # Prints "own" when pkgmgr's config file for this repository exists AND
 # carries the definition's url, "own-mismatch" when pkgmgr's own file
 # exists but holds a different url (server-side url edits must surface,
 # not silently pass), "foreign" when any other configuration references
 # the same URL (a hand-set-up repository pkgmgr must never touch),
-# nothing when the repository is not registered. Reads only; writes nothing.
+# "ambiguous" (flatpak only) when a same-name remote with a different
+# URL exists but pkgmgr cannot prove ownership, "error" (flatpak only)
+# when the existing remotes cannot be enumerated, and nothing when the
+# repository is not registered. Reads only; writes nothing.
 already_registered() {
   case "$MANAGER" in
     apt)
@@ -261,11 +489,23 @@ already_registered() {
       fi
       ;;
     flatpak)
-      local remotes
-      remotes="$(tmo "$TIMEOUT_SECONDS" flatpak remotes 2>/dev/null)" || remotes=""
-      if [ -n "$remotes" ] \
-        && printf '%s\n' "$remotes" | awk '{print $1}' | grep -qx "$NAME"; then
-        printf 'own\n'
+      # compare NAME *and* URL: `flatpak remotes` lists both columns and
+      # both are validated whitespace-free, so $1/$2 are exact.
+      local remotes rc rurl recorded
+      command -v flatpak >/dev/null 2>&1 || { printf 'error\n'; return 0; }
+      remotes="$(tmo "$TIMEOUT_SECONDS" flatpak remotes --columns=name,url)"
+      rc=$?
+      [ "$rc" -eq 0 ] || { printf 'error\n'; return 0; }
+      rurl="$(printf '%s\n' "$remotes" | awk -v n="$NAME" \
+        'NR==1 && $1=="Name" {next} $1==n {print $2; exit}')"
+      [ -n "$rurl" ] || return 0   # no remote with this name
+      recorded="$(state_lookup "$NAME")" || recorded=""
+      if [ -n "$recorded" ]; then
+        # pkgmgr can prove it added this remote itself
+        if [ "$rurl" = "$URL" ]; then printf 'own\n'; else printf 'own-mismatch\n'; fi
+      else
+        # not recorded as pkgmgr-owned: never modify it
+        if [ "$rurl" = "$URL" ]; then printf 'foreign\n'; else printf 'ambiguous\n'; fi
       fi
       ;;
   esac
@@ -273,23 +513,37 @@ already_registered() {
 }
 
 REG_STATE="$(already_registered)"
-if [ "$REG_STATE" = "own-mismatch" ] && [ -z "$OVERRIDE" ]; then
-  log "repository '$NAME' registered with a different URL - re-register/override required"
-  exit 1
-fi
-if [ -n "$REG_STATE" ] && [ -z "$OVERRIDE" ]; then
-  log "repository '$NAME' already registered ($REG_STATE configuration) - leaving the existing configuration untouched (override to replace)"
-  exit 0
-fi
-if [ "$REG_STATE" = "foreign" ]; then
-  log "repository '$NAME' has a foreign configuration with the same url - pkgmgr never touches it; remove it manually to let pkgmgr manage this repository"
-  exit 0
-fi
+case "$REG_STATE" in
+  error)
+    fail 1 "cannot enumerate existing $MANAGER configurations - failing closed (nothing was changed)"
+    ;;
+  ambiguous)
+    fail 1 "a flatpak remote named '$NAME' with a different URL exists but pkgmgr cannot prove ownership - refusing to modify it (remove it manually first)"
+    ;;
+  own-mismatch)
+    if [ -z "$OVERRIDE" ]; then
+      log "repository '$NAME' registered with a different URL - re-register/override required"
+      exit 1
+    fi
+    ;;
+  own|foreign)
+    if [ -z "$OVERRIDE" ]; then
+      log "repository '$NAME' already registered ($REG_STATE configuration) - leaving the existing configuration untouched (override to replace)"
+      exit 0
+    fi
+    if [ "$REG_STATE" = "foreign" ]; then
+      log "repository '$NAME' has a foreign configuration with the same url - pkgmgr never touches it, even with override"
+      exit 0
+    fi
+    ;;
+esac
 [ -n "$OVERRIDE" ] && log "override requested - re-registering repository '$NAME'"
 
 # ----------------------------------------------------------------- managers
 
-# fetch_dearmor <url> <dest>: curl | gpg --dearmor, bounded, exit 1 on error
+# fetch_dearmor <url> <dest>: curl | gpg --dearmor, bounded, exit 1 on error.
+# <dest> must be a temp file - the key material is only installed into its
+# final location afterwards, atomically, by the caller.
 fetch_dearmor() {
   local url=$1 dest=$2
   command -v curl >/dev/null 2>&1 \
@@ -311,23 +565,60 @@ fetch_dearmor() {
 repo_apt() {
   mkdir -p "$APT_SOURCES_DIR" 2>/dev/null \
     || fail 1 "cannot create apt sources dir $APT_SOURCES_DIR"
-  local list="$APT_SOURCES_DIR/pkgmgr-$NAME.list" line
+  local list="$APT_SOURCES_DIR/pkgmgr-$NAME.list"
+  local keyring="$KEYRINGS_DIR/pkgmgr-$NAME.gpg"
+  local line tmp_list tmp_key
+
+  # phase 1: key material first, into a temp file - nothing is exposed
+  # yet, so a failed fetch leaves the previous keyring/list untouched
   if [ -n "$KEY_URL" ]; then
     mkdir -p "$KEYRINGS_DIR" 2>/dev/null \
       || fail 1 "cannot create keyrings dir $KEYRINGS_DIR"
-    fetch_dearmor "$KEY_URL" "$KEYRINGS_DIR/pkgmgr-$NAME.gpg"
-    line="deb [signed-by=$KEYRINGS_DIR/pkgmgr-$NAME.gpg] $URL $SUITE $COMPONENTS"
+    TMP_KEY="$(mktemp)" || fail 1 "mktemp failed"
+    fetch_dearmor "$KEY_URL" "$TMP_KEY"
+    line="deb [signed-by=$keyring] $URL $SUITE $COMPONENTS"
   else
     line="deb $URL $SUITE $COMPONENTS"
   fi
-  printf '%s\n' "$line" >"$list" 2>/dev/null \
-    || fail 1 "cannot write $list"
+
+  # phase 2: snapshot the previous state, then install atomically
+  # (temp file in the target directory + rename)
+  local -a targets=("$list")
+  if [ -n "$KEY_URL" ]; then targets+=("$keyring"); fi
+  rollback_backup "${targets[@]}" \
+    || fail 1 "cannot back up the previous apt configuration"
+  tmp_list="$(mktemp "$APT_SOURCES_DIR/.pkgmgr-list-XXXXXX")" \
+    || fail 1 "cannot create a temp file in $APT_SOURCES_DIR"
+  if ! printf '%s\n' "$line" >"$tmp_list" 2>/dev/null; then
+    rm -f "$tmp_list"
+    fail 1 "cannot write the new sources list"
+  fi
+  if [ -n "$KEY_URL" ]; then
+    tmp_key="$(mktemp "$KEYRINGS_DIR/.pkgmgr-key-XXXXXX")" \
+      || { rm -f "$tmp_list"; fail 1 "cannot create a temp file in $KEYRINGS_DIR"; }
+    if ! cat "$TMP_KEY" >"$tmp_key" 2>/dev/null; then
+      rm -f "$tmp_list" "$tmp_key"
+      fail 1 "cannot stage the new keyring"
+    fi
+    if ! mv -f "$tmp_key" "$keyring" 2>/dev/null; then
+      rm -f "$tmp_list" "$tmp_key"
+      fail 1 "cannot install $keyring"
+    fi
+    log "apt: installed keyring $keyring"
+  fi
+  if ! mv -f "$tmp_list" "$list" 2>/dev/null; then
+    rm -f "$tmp_list"
+    fail 1 "cannot install $list"
+  fi
   log "apt: wrote $list"
+
+  # phase 3: refresh - a failure is NOT success and rolls back to the
+  # previous working configuration
   if command -v apt-get >/dev/null 2>&1; then
     if tmo "$TIMEOUT_SECONDS" apt-get update >/dev/null; then
       log "apt: apt-get update ok"
     else
-      log "warning: apt-get update failed (exit $?) - continuing"
+      fail 1 "apt-get update failed (exit $?) - previous configuration restored"
     fi
   else
     log "warning: apt-get not found - skipping apt-get update"
@@ -350,90 +641,194 @@ derive_fingerprint() { # derive_fingerprint <key-file> -> stdout
   '
 }
 
+# pacman_ensure_include <conf>: idempotently maintain "Include = <conf>"
+# in $PACMAN_MAIN. pacman does NOT auto-read /etc/pacman.d/*.conf, so
+# without this line the section would be dead config. Only an ACTIVE
+# Include directive counts (a commented-out '#Include = ...' does not);
+# an existing readable pacman.conf is REQUIRED - the script never creates
+# a one-line replacement for a missing main config. The update is atomic
+# (temp file in the same directory + rename); any failure exits non-zero
+# and the caller's rollback framework restores the previous pacman.conf
+# and section file.
+pacman_ensure_include() {
+  local conf=$1
+  local line="Include = $conf"
+  if [ ! -f "$PACMAN_MAIN" ] || [ ! -r "$PACMAN_MAIN" ]; then
+    fail 1 "pacman.conf not found or not readable at $PACMAN_MAIN - refusing to create a replacement; add 'Include = $conf' manually"
+  fi
+  # active-directive check: skip comments, strip trailing comments, compare
+  # the Include value with the conf path (whitespace-tolerant)
+  if awk -v conf="$conf" '
+    /^[[:space:]]*#/ { next }
+    {
+      line = $0
+      sub(/[[:space:]]#.*/, "", line)
+      if (line ~ /^[[:space:]]*Include[[:space:]]*=/) {
+        val = line
+        sub(/^[^=]*=[[:space:]]*/, "", val)
+        gsub(/[[:space:]]/, "", val)
+        if (val == conf) found = 1
+      }
+    }
+    END { exit !found }
+  ' "$PACMAN_MAIN" 2>/dev/null; then
+    log "pacman: $PACMAN_MAIN already has an active Include for $conf"
+    return 0
+  fi
+  local dir tmp
+  dir="$(dirname "$PACMAN_MAIN")"
+  [ -d "$dir" ] || fail 1 "cannot maintain the Include line: directory $dir missing"
+  tmp="$(mktemp "$dir/.pkgmgr-pacman-main-XXXXXX")" \
+    || fail 1 "cannot create a temp file next to $PACMAN_MAIN"
+  if ! cat "$PACMAN_MAIN" >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    fail 1 "cannot read $PACMAN_MAIN"
+  fi
+  if ! printf '%s\n' "$line" >>"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    fail 1 "cannot write the new $PACMAN_MAIN"
+  fi
+  if ! mv -f "$tmp" "$PACMAN_MAIN" 2>/dev/null; then
+    rm -f "$tmp"
+    fail 1 "cannot replace $PACMAN_MAIN"
+  fi
+  log "pacman: added '$line' to $PACMAN_MAIN"
+}
+
 repo_pacman() {
   mkdir -p "$PACMAN_CONF_DIR" 2>/dev/null \
     || fail 1 "cannot create pacman conf dir $PACMAN_CONF_DIR"
   local conf="$PACMAN_CONF_DIR/pkgmgr-$NAME.conf"
-  printf '[pkgmgr-%s]\nServer = %s\n' "$NAME" "$URL" >"$conf" 2>/dev/null \
-    || fail 1 "cannot write $conf"
-  log "pacman: wrote $conf"
 
+  # phase 1: import + locally sign + VERIFY the signing key before any
+  # config is exposed. A failure here leaves the previous working
+  # key/config completely untouched. (Keyring imports are additive and
+  # never rolled back - removing a key could break other repositories
+  # that share it; the config files are what gets rolled back.)
   if [ -n "$KEY_URL" ]; then
+    command -v pacman-key >/dev/null 2>&1 \
+      || fail 1 "pacman-key not found - cannot import the signing key for $NAME"
     TMP_KEY="$(mktemp)" || fail 1 "mktemp failed"
     fetch_dearmor "$KEY_URL" "$TMP_KEY"
-    if command -v pacman-key >/dev/null 2>&1; then
-      if tmo "$TIMEOUT_SECONDS" pacman-key --add "$TMP_KEY" >/dev/null; then
-        log "pacman: key imported into the pacman keyring"
-      else
-        fail 1 "pacman-key --add failed for $NAME"
-      fi
-      local fpr
-      fpr="$(derive_fingerprint "$TMP_KEY")"
-      if [ -n "$fpr" ]; then
-        if tmo "$TIMEOUT_SECONDS" pacman-key --lsign-key "$fpr" >/dev/null; then
-          log "pacman: key locally signed ($fpr)"
-        else
-          log "warning: pacman-key --lsign-key failed - continuing"
-        fi
-      else
-        log "warning: cannot derive key fingerprint - skipping lsign"
-      fi
-    else
-      log "warning: pacman-key not found - key not imported"
+    if ! tmo "$TIMEOUT_SECONDS" pacman-key --add "$TMP_KEY" >/dev/null; then
+      fail 1 "pacman-key --add failed for $NAME - configuration left untouched"
     fi
+    local fpr keylist
+    fpr="$(derive_fingerprint "$TMP_KEY")"
+    [ -n "$fpr" ] \
+      || fail 1 "cannot derive the key fingerprint - configuration left untouched"
+    if ! tmo "$TIMEOUT_SECONDS" pacman-key --lsign-key "$fpr" >/dev/null; then
+      fail 1 "pacman-key --lsign-key failed for $fpr - the key would stay untrusted; configuration left untouched"
+    fi
+    keylist="$(tmo "$TIMEOUT_SECONDS" pacman-key --finger "$fpr")"
+    if ! printf '%s' "$keylist" | grep -qi "$fpr"; then
+      fail 1 "key $fpr not found in the pacman keyring after import - configuration left untouched"
+    fi
+    log "pacman: key $fpr imported, locally signed and verified"
   fi
 
-  if command -v pacman >/dev/null 2>&1; then
-    if tmo "$TIMEOUT_SECONDS" pacman -Sy >/dev/null; then
-      log "pacman: pacman -Sy ok"
-    else
-      log "warning: pacman -Sy failed (exit $?) - continuing"
-    fi
-  else
-    log "warning: pacman not found - skipping pacman -Sy"
+  # phase 2: snapshot, then commit the section file and the Include line
+  # atomically; any failure rolls back to the previous working config
+  rollback_backup "$conf" "$PACMAN_MAIN" \
+    || fail 1 "cannot back up the previous pacman configuration"
+  local tmp_conf
+  tmp_conf="$(mktemp "$PACMAN_CONF_DIR/.pkgmgr-conf-XXXXXX")" \
+    || fail 1 "cannot create a temp file in $PACMAN_CONF_DIR"
+  if ! printf '[pkgmgr-%s]\nServer = %s\n' "$NAME" "$URL" >"$tmp_conf" 2>/dev/null; then
+    rm -f "$tmp_conf"
+    fail 1 "cannot write the new pacman section"
   fi
+  if ! mv -f "$tmp_conf" "$conf" 2>/dev/null; then
+    rm -f "$tmp_conf"
+    fail 1 "cannot install $conf"
+  fi
+  log "pacman: wrote $conf"
+  pacman_ensure_include "$conf"
+
+  # deliberately NO 'pacman -Sy' here: refreshing the sync databases
+  # without a full upgrade risks a partial upgrade. NOTE the precondition
+  # this creates: until a FULL upgrade (pacman -Syu) runs on the machine,
+  # the sync databases are stale and packages from this new repo stay
+  # invisible to pacman -Si/-S. That full upgrade is an explicit operator
+  # action - it is never performed by this script.
+  log "pacman: repository '$NAME' registered; NO 'pacman -Sy' was run (partial-upgrade risk) - a FULL upgrade (pacman -Syu) is required before packages from this repo become visible to pacman -Si/-S"
 }
 
 repo_dnf() {
   mkdir -p "$YUM_REPOS_DIR" 2>/dev/null \
     || fail 1 "cannot create yum repos dir $YUM_REPOS_DIR"
   local repo="$YUM_REPOS_DIR/pkgmgr-$NAME.repo"
-  {
+  rollback_backup "$repo" \
+    || fail 1 "cannot back up the previous dnf configuration"
+  local tmp
+  tmp="$(mktemp "$YUM_REPOS_DIR/.pkgmgr-repo-XXXXXX")" \
+    || fail 1 "cannot create a temp file in $YUM_REPOS_DIR"
+  if ! {
     printf '[pkgmgr-%s]\n' "$NAME"
     printf 'name=%s\n' "$NAME"
     printf 'baseurl=%s\n' "$URL"
     printf 'enabled=1\n'
     if [ -n "$KEY_URL" ]; then
+      printf 'gpgcheck=1\n'
       printf 'gpgkey=%s\n' "$KEY_URL"
     fi
-  } >"$repo" 2>/dev/null || fail 1 "cannot write $repo"
+  } >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    fail 1 "cannot write the new repo file"
+  fi
+  if ! mv -f "$tmp" "$repo" 2>/dev/null; then
+    rm -f "$tmp"
+    fail 1 "cannot install $repo"
+  fi
   log "dnf: wrote $repo"
   if command -v dnf >/dev/null 2>&1; then
     if tmo "$TIMEOUT_SECONDS" dnf -q makecache >/dev/null; then
       log "dnf: dnf -q makecache ok"
     else
-      log "warning: dnf -q makecache failed (exit $?) - continuing"
+      fail 1 "dnf -q makecache failed (exit $?) - previous configuration restored"
     fi
   else
     log "warning: dnf not found - skipping dnf -q makecache"
   fi
 }
 
+# flatpak_remote_url <name>: print the current url of a remote; rc 1 when
+# the remote list cannot be read or the remote is absent
+flatpak_remote_url() {
+  local remotes
+  remotes="$(tmo "$TIMEOUT_SECONDS" flatpak remotes --columns=name,url)" || return 1
+  printf '%s\n' "$remotes" | awk -v n="$1" \
+    'NR==1 && $1=="Name" {next} $1==n {print $2; found=1; exit} END {if (!found) exit 1}'
+}
+
 repo_flatpak() {
   command -v flatpak >/dev/null 2>&1 \
     || fail 1 "flatpak not found - cannot add remote $NAME"
-  local rc=0
-  if [ "$REG_STATE" = "own" ] && [ -n "$OVERRIDE" ]; then
-    # the remote exists; override re-points it at the definition's url
-    # (remote-add --if-not-exists would silently do nothing)
+  if [ "$REG_STATE" = "own-mismatch" ] && [ -n "$OVERRIDE" ]; then
+    # the remote exists and the state file proves pkgmgr added it:
+    # override re-points it at the definition's url (remote-add
+    # --if-not-exists would silently do nothing). A remote pkgmgr cannot
+    # prove ownership of never reaches this branch (fail closed above).
+    local old_url=""
+    old_url="$(flatpak_remote_url "$NAME")" || old_url=""
     # shellcheck disable=SC2086
     if tmo "$TIMEOUT_SECONDS" flatpak remote-modify --url="$URL" "$NAME" $EXTRA_ARGS >/dev/null; then
+      if ! state_record "$NAME" "$URL"; then
+        # the state write failed: roll back the url change so a failed run
+        # leaves no real change behind
+        if [ -n "$old_url" ]; then
+          tmo "$TIMEOUT_SECONDS" flatpak remote-modify --url="$old_url" "$NAME" >/dev/null \
+            || log "WARNING: could not restore the previous url of remote $NAME"
+        fi
+        fail 1 "remote $NAME updated but the ownership state file $FLATPAK_STATE could not be written (previous url restored where possible)"
+      fi
       log "flatpak: remote $NAME updated (override)"
     else
-      fail 1 "flatpak remote-modify failed for $NAME"
+      fail 1 "flatpak remote-modify failed for $NAME (remote left unchanged)"
     fi
     return 0
   fi
+  local rc=0
   if [ -n "$EXTRA_ARGS" ]; then
     # extra_args word-splits by contract (flatpak remote filter flags)
     # shellcheck disable=SC2086
@@ -442,6 +837,13 @@ repo_flatpak() {
     tmo "$TIMEOUT_SECONDS" flatpak remote-add --if-not-exists "$NAME" "$URL" >/dev/null || rc=$?
   fi
   [ "$rc" -eq 0 ] || fail 1 "flatpak remote-add failed (exit $rc)"
+  if ! state_record "$NAME" "$URL"; then
+    # the state write failed: remove the freshly added remote so a failed
+    # run leaves no real change behind
+    tmo "$TIMEOUT_SECONDS" flatpak remote-delete "$NAME" >/dev/null \
+      || log "WARNING: could not remove the freshly added remote $NAME"
+    fail 1 "remote $NAME added but the ownership state file $FLATPAK_STATE could not be written (remote removed where possible)"
+  fi
   log "flatpak: remote $NAME registered"
 }
 

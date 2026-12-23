@@ -7,11 +7,31 @@
 # plus symlinks for the coreutils the script needs (python3 is REAL - the
 # JSON parsing must work), a temp log dir and temp target dirs (env
 # overrides PKG_LOG_DIR / PKG_APT_DIR / PKG_KEYRINGS_DIR / PKG_PACMAN_DIR /
-# PKG_DNF_DIR keep the run away from /etc and /usr/share). No root and no
-# real package manager required.
+# PKG_PACMAN_MAIN / PKG_DNF_DIR / PKG_STATE_DIR keep the run away from /etc,
+# /usr/share and /var/lib). No root and no real package manager required.
+#
+# Covered behavior (regression tests for the repo/installer hardening):
+#   - apt/pacman/dnf config writes are atomic and transactional: failure
+#     injection (key fetch, key import/verify, config write, Include
+#     update, cache refresh) proves the PREVIOUS working configuration
+#     survives
+#   - pacman maintains an idempotent "Include = <conf>" line in
+#     pacman.conf (pacman.d/*.conf is not auto-read) and NEVER runs
+#     "pacman -Sy" alone
+#   - pacman imports + locally signs + verifies the signing key BEFORE
+#     exposing any config
+#   - dnf emits gpgcheck=1 when key_url is configured
+#   - flatpak compares name+URL, tracks ownership in a state file, never
+#     modifies a same-name foreign remote and fails closed when ownership
+#     is ambiguous or the remote list cannot be enumerated
+#   - refresh failures (apt-get update / dnf makecache / flatpak
+#     remote-add|modify) are never reported as success
+#   - an unwritable log file cannot prevent commands (tmo uses fd 3)
+#   - client-side validation of url/key_url/suite/components
 #
 # repo-add.ps1 is checked as text (param block, winget commands, name
-# validation) and, when pwsh/powershell is available, syntax-checked and
+# validation, fail-closed list, tree kill, no untimed fallback, secure
+# logging) and, when pwsh/powershell is available, syntax-checked and
 # exercised functionally against a fake winget shim; without pwsh the
 # functional block prints an "ok ... skipped" line and counts as ok.
 #
@@ -32,10 +52,10 @@ ok()  { PASS=$((PASS + 1)); printf '  ok  - %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf 'FAIL  - %s\n' "$1"; }
 
 WORK="$(mktemp -d)" || exit 1
-trap 'rm -rf "$WORK"' EXIT
+trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 
 # tools the script needs inside the sandbox PATH (deliberately NO managers)
-COREUTILS="bash date mkdir cat tr awk grep sed sort head tail rm timeout python3 mktemp"
+COREUTILS="bash date mkdir cat tr awk grep sed sort head tail rm timeout python3 mktemp cp mv dirname touch sleep chmod"
 
 new_sandbox() { # $1 sandbox name -> sets SB BIN LOGS APTD KEYS PACD DNFD CALLS ERRF
   SB="$WORK/$1"
@@ -57,12 +77,14 @@ fake() { # fake <name>: create an executable shim from stdin
   chmod +x "$BIN/$name"
 }
 
-run_repo_add() { # run_repo_add <def-json-string>: runs repo-add.sh on it
-  printf '%s' "$1" > "$SB/def.json"
-  OUT="$(PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_APT_DIR="$APTD" \
+run_repo_add() { # run_repo_add <def-json-string> [EXTRA_ENV=val ...]
+  local def=$1; shift
+  printf '%s' "$def" > "$SB/def.json"
+  OUT="$(env PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_APT_DIR="$APTD" \
     PKG_KEYRINGS_DIR="$KEYS" PKG_PACMAN_DIR="$PACD" PKG_DNF_DIR="$DNFD" \
     PKG_APT_MAIN_LIST="$SB/apt-main.list" PKG_PACMAN_MAIN="$SB/pacman-main.conf" \
-    FAKE_STATE="$SB" bash "$REPO_ADD" "$SB/def.json" 2>"$ERRF")"
+    PKG_STATE_DIR="$SB/state" FAKE_STATE="$SB" "$@" \
+    bash "$REPO_ADD" "$SB/def.json" 2>"$ERRF")"
   RC=$?
 }
 
@@ -139,6 +161,15 @@ exit 0
 EOF
 }
 
+mk_apt_get_fail() {
+  fake apt-get <<'EOF'
+#!/bin/bash
+echo "apt-get $*" >> "$FAKE_STATE/calls.log"
+echo "apt-get: repo refresh failed" >&2
+exit 1
+EOF
+}
+
 mk_pacman() {
   fake pacman <<'EOF'
 #!/bin/bash
@@ -151,6 +182,12 @@ mk_pacman_key() {
   fake pacman-key <<'EOF'
 #!/bin/bash
 echo "pacman-key $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "--finger" ]; then
+  # echo the requested fingerprint back: the key is in the keyring
+  echo "pub   rsa4096 2024-01-01 [SC]"
+  echo "      $2"
+  exit 0
+fi
 exit 0
 EOF
 }
@@ -163,6 +200,17 @@ exit 0
 EOF
 }
 
+mk_dnf_fail() {
+  fake dnf <<'EOF'
+#!/bin/bash
+echo "dnf $*" >> "$FAKE_STATE/calls.log"
+echo "dnf: makecache failed" >&2
+exit 1
+EOF
+}
+
+# flatpak shim: remotes state stores "name<TAB>url" lines (like the real
+# `flatpak remotes --columns=name,url` output minus the header)
 mk_flatpak() {
   fake flatpak <<'EOF'
 #!/bin/bash
@@ -170,25 +218,61 @@ echo "flatpak $*" >> "$FAKE_STATE/calls.log"
 STATE="$FAKE_STATE/flatpak-remotes.state"
 case "$1" in
   remotes)
+    [ -n "${FAKE_FLATPAK_LIST_FAIL:-}" ] && exit 1
+    printf 'Name\tURL\n'
     [ -f "$STATE" ] && cat "$STATE"
     exit 0
     ;;
   remote-add)
-    name=""
-    for a in "${@:2}"; do
-      case "$a" in --*) ;; *) [ -z "$name" ] && name="$a" ;; esac
+    shift
+    name=""; url=""
+    for a in "$@"; do
+      case "$a" in
+        --*) ;;
+        *) if [ -z "$name" ]; then name="$a"; elif [ -z "$url" ]; then url="$a"; fi ;;
+      esac
     done
+    [ -n "${FAKE_FLATPAK_ADD_FAIL:-}" ] && exit 1
     touch "$STATE"
-    grep -qx "$name" "$STATE" 2>/dev/null || echo "$name" >> "$STATE"
+    awk -F'\t' -v n="$name" '$1!=n' "$STATE" > "$STATE.tmp" 2>/dev/null || true
+    printf '%s\t%s\n' "$name" "$url" >> "$STATE.tmp"
+    mv "$STATE.tmp" "$STATE"
     exit 0
     ;;
   remote-modify)
+    shift
+    url=""; name=""
+    for a in "$@"; do
+      case "$a" in
+        --url=*) url="${a#--url=}" ;;
+        --*) ;;
+        *) name="$a" ;;
+      esac
+    done
+    [ -n "${FAKE_FLATPAK_MODIFY_FAIL:-}" ] && exit 1
+    touch "$STATE"
+    awk -F'\t' -v n="$name" '$1!=n' "$STATE" > "$STATE.tmp" 2>/dev/null || true
+    printf '%s\t%s\n' "$name" "$url" >> "$STATE.tmp"
+    mv "$STATE.tmp" "$STATE"
+    exit 0
+    ;;
+  remote-delete)
+    shift
+    name=""
+    for a in "$@"; do
+      case "$a" in --*) ;; *) name="$a" ;; esac
+    done
+    touch "$STATE"
+    awk -F'\t' -v n="$name" '$1!=n' "$STATE" > "$STATE.tmp" 2>/dev/null || true
+    mv "$STATE.tmp" "$STATE"
     exit 0
     ;;
 esac
 exit 0
 EOF
 }
+
+FPR="ABCD1234EF567890ABCDEF0123456789ABCDEF01"
 
 # ---------------------------------------------------------------------- apt
 
@@ -222,6 +306,85 @@ assert_file_equals "$APTD/pkgmgr-norepo.list" \
   'apt without key_url writes the line without signed-by'
 if [ ! -e "$KEYS/pkgmgr-norepo.gpg" ]; then ok 'apt without key_url writes no keyring'; else bad 'apt without key_url wrote a keyring'; fi
 if called 'apt-get update'; then ok 'apt without key_url still runs apt-get update'; else bad 'apt without key_url skipped apt-get update'; fi
+
+echo '== 2b. apt with an unwritable log file: commands still run (fd 3) =='
+new_sandbox s2b
+mk_curl; mk_gpg; mk_apt_get
+touch "$SB/blocker"   # a regular file: $SB/blocker/...log can never be opened
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}' \
+  PKG_LOG_DIR="$SB/blocker"
+assert_exit 0 'apt with unwritable log still exits 0'
+assert_no_stdout 'apt with unwritable log: stdout stays empty'
+if called 'apt-get update'; then
+  ok 'apt with unwritable log: apt-get update still ran (tmo uses fd 3)'
+else
+  bad 'apt with unwritable log: apt-get update was prevented by the log failure'
+fi
+if [ -f "$APTD/pkgmgr-myrepo.list" ]; then ok 'apt with unwritable log: config still written'; else bad 'apt with unwritable log: config missing'; fi
+
+echo '== 2c. tmo watchdog: no coreutils timeout -> commands still bounded =='
+new_sandbox s2c
+rm -f "$BIN/timeout"   # force the bash watchdog fallback in tmo
+mk_curl; mk_gpg; mk_apt_get
+START=$(date +%s)
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}'
+ELAPSED=$(( $(date +%s) - START ))
+assert_exit 0 'apt without coreutils timeout still exits 0 (watchdog path)'
+if called 'apt-get update'; then
+  ok 'apt without coreutils timeout: apt-get update still ran'
+else
+  bad 'apt without coreutils timeout: apt-get update did not run'
+fi
+# regression: a leaked watchdog pipe would hang this fast run until the
+# 120s deadline (the watchdog sleep used to inherit the command-
+# substitution stdout)
+if [ "$ELAPSED" -lt 30 ]; then
+  ok "fast no-timeout run completed in ${ELAPSED}s (< 30s - no watchdog pipe leak)"
+else
+  bad "fast no-timeout run took ${ELAPSED}s - watchdog leaks the caller pipe"
+fi
+# a hanging command must be KILLED at the deadline, not run untimed
+new_sandbox s2c2
+rm -f "$BIN/timeout"
+fake apt-get <<'EOF'
+#!/bin/bash
+echo "apt-get $*" >> "$FAKE_STATE/calls.log"
+sleep 30
+exit 0
+EOF
+START=$(date +%s)
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}' \
+  PKG_TIMEOUT_SECONDS=2
+ELAPSED=$(( $(date +%s) - START ))
+assert_exit 1 'hanging apt-get is killed at the deadline (watchdog) - exit 1'
+if [ "$ELAPSED" -lt 25 ]; then
+  ok "watchdog killed the hanging command after ${ELAPSED}s (< 25s)"
+else
+  bad "watchdog did not kill the hanging command (took ${ELAPSED}s)"
+fi
+if [ ! -e "$APTD/pkgmgr-myrepo.list" ]; then
+  ok 'watchdog kill: config rolled back'
+else
+  bad 'watchdog kill: config left behind'
+fi
+# same with coreutils timeout present (kill-after path)
+new_sandbox s2c3
+fake apt-get <<'EOF'
+#!/bin/bash
+echo "apt-get $*" >> "$FAKE_STATE/calls.log"
+sleep 30
+exit 0
+EOF
+START=$(date +%s)
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}' \
+  PKG_TIMEOUT_SECONDS=2
+ELAPSED=$(( $(date +%s) - START ))
+assert_exit 1 'hanging apt-get is killed at the deadline (timeout -k) - exit 1'
+if [ "$ELAPSED" -lt 25 ]; then
+  ok "timeout -k killed the hanging command after ${ELAPSED}s (< 25s)"
+else
+  bad "timeout did not kill the hanging command (took ${ELAPSED}s)"
+fi
 
 echo '== 3. apt re-run: default leaves the file untouched, override rewrites =='
 new_sandbox s3
@@ -264,19 +427,93 @@ else
   bad 'apt foreign config: zabbix.list was modified'
 fi
 
-echo '== 4. apt key fetch failure exits 1 with a FAILURE log =='
+echo '== 4. apt key fetch failure exits 1 with a FAILURE log, nothing written =='
 new_sandbox s4
 mk_curl_fail; mk_gpg; mk_apt_get
 run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","key_url":"https://broken/key.asc","suite":"trixie","components":"main"}'
 assert_exit 1 'apt key fetch failure exits 1'
 assert_no_stdout 'apt key fetch failure: stdout stays empty'
 if grep -q 'FAILURE' "$ERRF"; then ok 'apt key fetch failure logs a FAILURE line'; else bad 'apt key fetch failure missing FAILURE log line'; fi
+if [ ! -e "$APTD/pkgmgr-myrepo.list" ] && [ ! -e "$KEYS/pkgmgr-myrepo.gpg" ]; then
+  ok 'apt key fetch failure: no list/keyring written'
+else
+  bad 'apt key fetch failure left files behind'
+fi
+
+echo '== 4b. apt refresh failure: exit 1 and rollback (fresh + override) =='
+new_sandbox s4b
+mk_curl; mk_gpg; mk_apt_get_fail
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}'
+assert_exit 1 'apt refresh failure (fresh) exits 1 - not reported as success'
+if [ ! -e "$APTD/pkgmgr-myrepo.list" ]; then
+  ok 'apt refresh failure (fresh): rolled back - no .list left behind'
+else
+  bad 'apt refresh failure (fresh): .list was left behind'
+fi
+if grep -q 'apt-get update failed' "$ERRF"; then ok 'apt refresh failure is logged'; else bad 'apt refresh failure not logged'; fi
+# override scenario: previous working config must survive
+new_sandbox s4b2
+mk_curl; mk_gpg; mk_apt_get
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}'
+assert_exit 0 'apt override-setup initial registration exits 0'
+mk_apt_get_fail
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://new.example.com/deb","suite":"trixie","components":"main","override":true}'
+assert_exit 1 'apt refresh failure (override) exits 1'
+if grep -q 'https://example.com/deb' "$APTD/pkgmgr-myrepo.list" 2>/dev/null \
+  && ! grep -q 'new.example.com' "$APTD/pkgmgr-myrepo.list" 2>/dev/null; then
+  ok 'apt refresh failure (override): previous working .list survives'
+else
+  bad "apt refresh failure (override): previous .list lost: $(cat "$APTD/pkgmgr-myrepo.list" 2>/dev/null)"
+fi
+
+echo '== 4d. rollback failure is reported HONESTLY (not logged as success) =='
+new_sandbox s4d
+mk_curl; mk_gpg; mk_apt_get
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main"}'
+assert_exit 0 'rollback-honesty setup: initial registration exits 0'
+# the refresh shim makes the restore impossible (read-only file + dir)
+fake apt-get <<'EOF'
+#!/bin/bash
+echo "apt-get $*" >> "$FAKE_STATE/calls.log"
+chmod 444 "$FAKE_STATE/apt-sources.d/pkgmgr-myrepo.list" 2>/dev/null
+chmod 555 "$FAKE_STATE/apt-sources.d" 2>/dev/null
+exit 1
+EOF
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://new.example.com/deb","suite":"trixie","components":"main","override":true}'
+assert_exit 1 'refresh failure with impossible restore exits 1'
+chmod -R u+w "$APTD" 2>/dev/null
+if grep -q 'rollback INCOMPLETE' "$ERRF"; then
+  ok 'rollback failure is reported as INCOMPLETE (honest), not as success'
+else
+  bad "rollback failure not reported honestly: $(tail -3 "$ERRF")"
+fi
+
+echo '== 4e. apt failed override preserves the previous key + config =='
+new_sandbox s4c
+mk_curl; mk_gpg; mk_apt_get
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","key_url":"https://example.com/key.asc","suite":"trixie","components":"main"}'
+assert_exit 0 'apt key-override-setup initial registration exits 0'
+cp "$KEYS/pkgmgr-myrepo.gpg" "$SB/old.key"; cp "$APTD/pkgmgr-myrepo.list" "$SB/old.list"
+mk_curl_fail   # the override's key fetch now fails
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://new.example.com/deb","key_url":"https://broken/key.asc","suite":"trixie","components":"main","override":true}'
+assert_exit 1 'apt override with failing key fetch exits 1'
+if diff -q "$SB/old.key" "$KEYS/pkgmgr-myrepo.gpg" >/dev/null 2>&1; then
+  ok 'apt failed override: previous keyring survives (atomic key writes)'
+else
+  bad 'apt failed override: keyring was modified'
+fi
+if diff -q "$SB/old.list" "$APTD/pkgmgr-myrepo.list" >/dev/null 2>&1; then
+  ok 'apt failed override: previous .list survives'
+else
+  bad 'apt failed override: .list was modified'
+fi
 
 # ------------------------------------------------------------------- pacman
 
-echo '== 5. pacman: conf, pacman-key add + lsign, pacman -Sy =='
+echo '== 5. pacman: conf + Include in pacman.conf, key import/verify, NO pacman -Sy =='
 new_sandbox s5
 mk_curl; mk_gpg; mk_pacman; mk_pacman_key
+printf '[options]\n' > "$SB/pacman-main.conf"   # an existing main config is REQUIRED
 run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman","key_url":"https://example.com/key.asc","extra_args":""}'
 assert_exit 0 'pacman happy path exits 0'
 assert_no_stdout 'pacman happy path: stdout stays empty'
@@ -284,15 +521,72 @@ assert_file_equals "$PACD/pkgmgr-myrepo.conf" \
   '[pkgmgr-myrepo]
 Server = https://example.com/pacman' \
   'pacman writes /etc/pacman.d/pkgmgr-myrepo.conf'
+assert_file_equals "$SB/pacman-main.conf" \
+  "[options]
+Include = $PACD/pkgmgr-myrepo.conf" \
+  'pacman maintains the Include line in pacman.conf (pacman.d is not auto-read)'
 if called 'pacman-key --add'; then ok 'pacman-key --add called with the key file'; else bad 'pacman-key --add not called'; fi
-if called 'pacman-key --lsign-key ABCD1234EF567890ABCDEF0123456789ABCDEF01'; then
+if called "pacman-key --lsign-key $FPR"; then
   ok 'pacman-key --lsign-key called with the derived fingerprint'
 else
   bad 'pacman-key --lsign-key not called with the derived fingerprint'
 fi
-if called 'pacman -Sy'; then ok 'pacman runs pacman -Sy'; else bad 'pacman did not run pacman -Sy'; fi
+if called 'pacman-key --finger'; then ok 'pacman verifies the imported key via pacman-key --finger'; else bad 'pacman key verification (--finger) not called'; fi
+if called 'pacman -Sy'; then
+  bad 'pacman -Sy must NEVER run on its own (partial-upgrade risk)'
+else
+  ok 'pacman -Sy is never run (sync left to explicit package operations)'
+fi
+if grep -q 'pacman -Syu' "$ERRF"; then
+  ok 'pacman log states the full-upgrade (pacman -Syu) precondition explicitly'
+else
+  bad 'pacman log does not state the full-upgrade precondition'
+fi
 
-echo '== 6. pacman lsign failure is non-fatal (warning only) =='
+echo '== 5b. pacman: pre-existing pacman.conf content is preserved =='
+new_sandbox s5b
+mk_curl; mk_gpg; mk_pacman; mk_pacman_key
+mkdir -p "$SB"
+printf '[options]\nHoldPkg = pacman glibc\n' > "$SB/pacman-main.conf"
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman"}'
+assert_exit 0 'pacman with pre-existing pacman.conf exits 0'
+if grep -qF 'HoldPkg = pacman glibc' "$SB/pacman-main.conf" \
+  && grep -qF "Include = $PACD/pkgmgr-myrepo.conf" "$SB/pacman-main.conf"; then
+  ok 'pacman: existing pacman.conf content preserved + Include appended'
+else
+  bad "pacman: pacman.conf wrong: $(cat "$SB/pacman-main.conf")"
+fi
+
+echo '== 5c. pacman: missing pacman.conf fails closed (no one-line replacement) =='
+new_sandbox s5c
+mk_curl; mk_gpg; mk_pacman; mk_pacman_key
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman"}'
+assert_exit 1 'pacman without an existing pacman.conf exits 1'
+if grep -q 'refusing to create a replacement' "$ERRF"; then
+  ok 'pacman missing pacman.conf: refusal is logged'
+else
+  bad 'pacman missing pacman.conf: refusal not logged'
+fi
+if [ ! -e "$PACD/pkgmgr-myrepo.conf" ] && [ ! -e "$SB/pacman-main.conf" ]; then
+  ok 'pacman missing pacman.conf: nothing written (rolled back)'
+else
+  bad 'pacman missing pacman.conf: files were left behind'
+fi
+
+echo '== 5d. pacman: a commented-out Include does NOT count as active =='
+new_sandbox s5d
+mk_curl; mk_gpg; mk_pacman; mk_pacman_key
+printf '#Include = %s\n' "$PACD/pkgmgr-myrepo.conf" > "$SB/pacman-main.conf"
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman"}'
+assert_exit 0 'pacman with commented-out Include exits 0'
+if [ "$(grep -c '^Include = ' "$SB/pacman-main.conf" 2>/dev/null)" -eq 1 ] \
+  && grep -q '^#Include = ' "$SB/pacman-main.conf"; then
+  ok 'pacman: active Include added alongside the comment (comment not treated as active)'
+else
+  bad "pacman: Include handling wrong: $(cat "$SB/pacman-main.conf")"
+fi
+
+echo '== 6. pacman lsign failure is FATAL and exposes no config =='
 new_sandbox s6
 mk_curl; mk_gpg; mk_pacman
 fake pacman-key <<'EOF'
@@ -305,20 +599,29 @@ fi
 exit 0
 EOF
 run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman","key_url":"https://example.com/key.asc"}'
-assert_exit 0 'pacman lsign failure still exits 0'
+assert_exit 1 'pacman lsign failure exits 1 (untrusted key must not expose a config)'
 assert_no_stdout 'pacman lsign failure: stdout stays empty'
 if grep -q 'lsign' "$ERRF"; then ok 'pacman lsign failure is logged'; else bad 'pacman lsign failure not logged'; fi
-if called 'pacman -Sy'; then ok 'pacman -Sy still runs after lsign failure'; else bad 'pacman -Sy skipped after lsign failure'; fi
+if [ ! -e "$PACD/pkgmgr-myrepo.conf" ] && [ ! -e "$SB/pacman-main.conf" ]; then
+  ok 'pacman lsign failure: no config exposed (key is imported/verified BEFORE config)'
+else
+  bad 'pacman lsign failure exposed a config'
+fi
 
-echo '== 6b. pacman re-run: default skips, override rewrites =='
+echo '== 6b. pacman re-run: default skips, override rewrites, Include stays idempotent =='
 new_sandbox s6b
-mk_curl; mk_gpg; mk_pacman
+mk_curl; mk_gpg; mk_pacman; mk_pacman_key
+printf '[options]\n' > "$SB/pacman-main.conf"
 DEF='{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman","extra_args":""}'
 run_repo_add "$DEF"
 run_repo_add "$DEF"
 assert_exit 0 'pacman re-run (default) exits 0'
 if grep -q 'already registered' "$ERRF"; then ok 'pacman re-run (default) skips with a log line'; else bad 'pacman re-run (default) missing already-registered log'; fi
-if [ "$(calls pacman)" -eq 1 ]; then ok 'pacman -Sy only on the first run'; else bad "pacman called $(calls pacman) times, expected 1"; fi
+if [ "$(grep -c '^Include = ' "$SB/pacman-main.conf" 2>/dev/null)" -eq 1 ]; then
+  ok 'pacman Include line appears exactly once after re-run (idempotent)'
+else
+  bad "pacman Include line count wrong: $(cat "$SB/pacman-main.conf" 2>/dev/null)"
+fi
 run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://new.example.com/pacman","extra_args":"","override":true}'
 assert_exit 0 'pacman re-run with override exits 0'
 if grep -q 'Server = https://new.example.com/pacman' "$PACD/pkgmgr-myrepo.conf"; then
@@ -326,10 +629,123 @@ if grep -q 'Server = https://new.example.com/pacman' "$PACD/pkgmgr-myrepo.conf";
 else
   bad 'pacman override did not rewrite the conf'
 fi
+if [ "$(grep -c '^Include = ' "$SB/pacman-main.conf" 2>/dev/null)" -eq 1 ]; then
+  ok 'pacman Include line still exactly once after override'
+else
+  bad 'pacman Include line duplicated by the override'
+fi
+if [ "$(calls pacman)" -eq 0 ]; then
+  ok 'pacman binary never invoked (no pacman -Sy anywhere)'
+else
+  bad "pacman was invoked $(calls pacman) times"
+fi
+
+echo '== 6c. pacman key import failure: exit 1, no config exposed =='
+new_sandbox s6c
+mk_curl; mk_gpg; mk_pacman
+fake pacman-key <<'EOF'
+#!/bin/bash
+echo "pacman-key $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "--add" ]; then
+  echo "pacman-key: add failed" >&2
+  exit 1
+fi
+exit 0
+EOF
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman","key_url":"https://example.com/key.asc"}'
+assert_exit 1 'pacman key import failure exits 1'
+if [ ! -e "$PACD/pkgmgr-myrepo.conf" ] && [ ! -e "$SB/pacman-main.conf" ]; then
+  ok 'pacman key import failure: no config exposed'
+else
+  bad 'pacman key import failure exposed a config'
+fi
+
+echo '== 6d. pacman key verification failure: exit 1, no config exposed =='
+new_sandbox s6d
+mk_curl; mk_gpg; mk_pacman
+fake pacman-key <<'EOF'
+#!/bin/bash
+echo "pacman-key $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "--finger" ]; then
+  echo "pub   rsa4096 2024-01-01 [SC]"
+  echo "      0000000000000000000000000000000000000000"
+  exit 0
+fi
+exit 0
+EOF
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman","key_url":"https://example.com/key.asc"}'
+assert_exit 1 'pacman key verification failure exits 1'
+if [ ! -e "$PACD/pkgmgr-myrepo.conf" ]; then
+  ok 'pacman key verification failure: no config exposed'
+else
+  bad 'pacman key verification failure exposed a config'
+fi
+
+echo '== 6e. pacman Include-update failure rolls back to the previous config =='
+new_sandbox s6e
+mk_curl; mk_gpg; mk_pacman; mk_pacman_key
+printf '[options]\n' > "$SB/pacman-main.conf"
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman"}'
+assert_exit 0 'pacman rollback-setup initial registration exits 0'
+cp "$PACD/pkgmgr-myrepo.conf" "$SB/old.conf"
+mkdir -p "$SB/ro"
+printf '[options]\n' > "$SB/ro/pacman.conf"
+chmod 555 "$SB/ro"   # read-only dir: temp file + rename impossible
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://new.example.com/pacman","override":true}' \
+  PKG_PACMAN_MAIN="$SB/ro/pacman.conf"
+assert_exit 1 'pacman Include-update failure exits 1'
+chmod 755 "$SB/ro"
+if diff -q "$SB/old.conf" "$PACD/pkgmgr-myrepo.conf" >/dev/null 2>&1; then
+  ok 'pacman Include-update failure: previous working conf survives (rollback)'
+else
+  bad "pacman Include-update failure: conf lost: $(cat "$PACD/pkgmgr-myrepo.conf" 2>/dev/null)"
+fi
+if [ "$(cat "$SB/ro/pacman.conf")" = '[options]' ]; then
+  ok 'pacman Include-update failure: pacman.conf in the read-only dir untouched'
+else
+  bad "pacman Include-update failure: pacman.conf changed: $(cat "$SB/ro/pacman.conf")"
+fi
+
+echo '== 6f. pacman failed override (key fetch) preserves previous key/config =='
+new_sandbox s6f
+mk_curl; mk_gpg; mk_pacman; mk_pacman_key
+printf '[options]\n' > "$SB/pacman-main.conf"
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman","key_url":"https://example.com/key.asc"}'
+assert_exit 0 'pacman key-override-setup initial registration exits 0'
+cp "$PACD/pkgmgr-myrepo.conf" "$SB/old.conf"; cp "$SB/pacman-main.conf" "$SB/old.main"
+mk_curl_fail
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://new.example.com/pacman","key_url":"https://broken/key.asc","override":true}'
+assert_exit 1 'pacman override with failing key fetch exits 1'
+if diff -q "$SB/old.conf" "$PACD/pkgmgr-myrepo.conf" >/dev/null 2>&1 \
+  && diff -q "$SB/old.main" "$SB/pacman-main.conf" >/dev/null 2>&1; then
+  ok 'pacman failed override: previous working key/config survives'
+else
+  bad 'pacman failed override: previous config was modified'
+fi
+
+echo '== 6g. pacman via the no-timeout watchdog: derive_fingerprint stdout preserved =='
+new_sandbox s6g
+rm -f "$BIN/timeout"   # watchdog path; derive_fingerprint pipes tmo into awk
+mk_curl; mk_gpg; mk_pacman; mk_pacman_key
+printf '[options]\n' > "$SB/pacman-main.conf"
+START=$(date +%s)
+run_repo_add '{"name":"myrepo","manager":"pacman","url":"https://example.com/pacman","key_url":"https://example.com/key.asc"}'
+ELAPSED=$(( $(date +%s) - START ))
+assert_exit 0 'pacman with key via watchdog exits 0'
+if called "pacman-key --lsign-key $FPR"; then
+  ok 'watchdog path: derive_fingerprint delivered the fingerprint (stdout preserved)'
+else
+  bad "watchdog path: fingerprint lost: $(grep '^pacman-key' "$CALLS")"
+fi
+if [ "$ELAPSED" -lt 30 ]; then
+  ok "watchdog pacman run completed in ${ELAPSED}s (< 30s - no pipe leak)"
+else
+  bad "watchdog pacman run took ${ELAPSED}s - pipe leak"
+fi
 
 # ---------------------------------------------------------------------- dnf
 
-echo '== 7. dnf: .repo with gpgkey, then dnf -q makecache =='
+echo '== 7. dnf: .repo with gpgcheck=1 + gpgkey, then dnf -q makecache =='
 new_sandbox s7
 mk_dnf
 run_repo_add '{"name":"myrepo","manager":"dnf","url":"https://example.com/rpms","key_url":"https://example.com/key.asc","extra_args":""}'
@@ -340,20 +756,23 @@ assert_file_equals "$DNFD/pkgmgr-myrepo.repo" \
 name=myrepo
 baseurl=https://example.com/rpms
 enabled=1
+gpgcheck=1
 gpgkey=https://example.com/key.asc' \
-  'dnf writes yum.repos.d/pkgmgr-myrepo.repo with gpgkey'
+  'dnf writes yum.repos.d/pkgmgr-myrepo.repo with gpgcheck=1 + gpgkey'
 if called 'dnf -q makecache'; then ok 'dnf runs dnf -q makecache'; else bad 'dnf did not run dnf -q makecache'; fi
 
-echo '== 8. dnf without key_url omits the gpgkey line =='
+echo '== 8. dnf without key_url omits the gpgcheck/gpgkey lines =='
 new_sandbox s8
 mk_dnf
-run_repo_add '{"name":"norepo","manager":"dnf","url":"https://example.com/rpms"}'
+run_repo_add '{"name":"norepo","manager":"dnf","url":"https://example.com/rpms","suite":"x"}'
 assert_exit 0 'dnf without key_url exits 0'
 assert_no_stdout 'dnf without key_url: stdout stays empty'
-if [ -f "$DNFD/pkgmgr-norepo.repo" ] && ! grep -q 'gpgkey' "$DNFD/pkgmgr-norepo.repo"; then
-  ok 'dnf without key_url omits gpgkey'
+if [ -f "$DNFD/pkgmgr-norepo.repo" ] \
+  && ! grep -q 'gpgkey' "$DNFD/pkgmgr-norepo.repo" \
+  && ! grep -q 'gpgcheck' "$DNFD/pkgmgr-norepo.repo"; then
+  ok 'dnf without key_url omits gpgcheck + gpgkey'
 else
-  bad 'dnf without key_url wrote a gpgkey line'
+  bad 'dnf without key_url wrote gpg lines'
 fi
 
 echo '== 8b. dnf re-run: default skips, override rewrites =='
@@ -373,9 +792,33 @@ else
   bad 'dnf override did not rewrite the .repo'
 fi
 
+echo '== 8c. dnf makecache failure: exit 1 and rollback =='
+new_sandbox s8c
+mk_dnf_fail
+run_repo_add '{"name":"myrepo","manager":"dnf","url":"https://example.com/rpms"}'
+assert_exit 1 'dnf makecache failure (fresh) exits 1 - not reported as success'
+if [ ! -e "$DNFD/pkgmgr-myrepo.repo" ]; then
+  ok 'dnf makecache failure (fresh): rolled back - no .repo left behind'
+else
+  bad 'dnf makecache failure (fresh): .repo was left behind'
+fi
+new_sandbox s8c2
+mk_dnf
+run_repo_add '{"name":"myrepo","manager":"dnf","url":"https://example.com/rpms"}'
+assert_exit 0 'dnf rollback-setup initial registration exits 0'
+mk_dnf_fail
+run_repo_add '{"name":"myrepo","manager":"dnf","url":"https://new.example.com/rpms","override":true}'
+assert_exit 1 'dnf makecache failure (override) exits 1'
+if grep -q 'baseurl=https://example.com/rpms' "$DNFD/pkgmgr-myrepo.repo" 2>/dev/null \
+  && ! grep -q 'new.example.com' "$DNFD/pkgmgr-myrepo.repo" 2>/dev/null; then
+  ok 'dnf makecache failure (override): previous working .repo survives'
+else
+  bad "dnf makecache failure (override): previous .repo lost: $(cat "$DNFD/pkgmgr-myrepo.repo" 2>/dev/null)"
+fi
+
 # ------------------------------------------------------------------ flatpak
 
-echo '== 9. flatpak: remote-add --if-not-exists with extra_args =='
+echo '== 9. flatpak: remote-add --if-not-exists with extra_args + ownership state =='
 new_sandbox s9
 mk_flatpak
 run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo","key_url":"","suite":"","components":"","extra_args":"--from=myrepo.flatpakrepo --if-exists"}'
@@ -386,8 +829,14 @@ if called 'flatpak remote-add --if-not-exists myrepo https://example.com/repo.fl
 else
   bad 'flatpak remote-add call wrong: '"$(grep '^flatpak ' "$CALLS")"
 fi
+if [ -f "$SB/state/flatpak-remotes.tsv" ] \
+  && grep -qF "myrepo	https://example.com/repo.flatpakrepo" "$SB/state/flatpak-remotes.tsv"; then
+  ok 'flatpak ownership state recorded (name + url)'
+else
+  bad "flatpak ownership state missing: $(cat "$SB/state/flatpak-remotes.tsv" 2>/dev/null)"
+fi
 
-echo '== 10. flatpak re-run: default skips, override re-points via remote-modify =='
+echo '== 10. flatpak re-run: default skips, override re-points an OWNED remote =='
 new_sandbox s10
 mk_flatpak
 DEF='{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo","extra_args":""}'
@@ -405,9 +854,103 @@ fi
 run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://new.example.com/repo.flatpakrepo","extra_args":"","override":true}'
 assert_exit 0 'flatpak override re-run exits 0'
 if grep -q '^flatpak remote-modify --url=https://new.example.com/repo.flatpakrepo myrepo' "$CALLS"; then
-  ok 'flatpak override runs remote-modify with the new url'
+  ok 'flatpak override runs remote-modify with the new url (owned remote)'
 else
   bad 'flatpak override remote-modify call wrong: '"$(grep '^flatpak remote-modify' "$CALLS")"
+fi
+if grep -qF "myrepo	https://new.example.com/repo.flatpakrepo" "$SB/state/flatpak-remotes.tsv" 2>/dev/null; then
+  ok 'flatpak ownership state updated to the new url'
+else
+  bad 'flatpak ownership state not updated'
+fi
+
+echo '== 10b. flatpak foreign same-name remote: never modified, fail closed =='
+new_sandbox s10b
+mk_flatpak
+mkdir -p "$SB"
+printf 'myrepo\thttps://foreign.example.com/repo\n' > "$SB/flatpak-remotes.state"
+# same url as the foreign remote: logged foreign, exit 0, untouched
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://foreign.example.com/repo"}'
+assert_exit 0 'flatpak foreign same-url exits 0'
+if grep -q 'foreign' "$ERRF"; then ok 'flatpak foreign same-url logged as foreign'; else bad 'flatpak foreign same-url not logged'; fi
+if ! called 'flatpak remote-modify' && ! called 'flatpak remote-add'; then
+  ok 'flatpak foreign same-url: no modification attempted'
+else
+  bad 'flatpak foreign same-url: remote was modified'
+fi
+# different url, no override: fail closed
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://other.example.com/repo"}'
+assert_exit 1 'flatpak foreign different-url fails closed (exit 1)'
+# different url WITH override: still fail closed - ownership is ambiguous
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://other.example.com/repo","override":true}'
+assert_exit 1 'flatpak foreign different-url with override still fails closed'
+if ! called 'flatpak remote-modify'; then
+  ok 'flatpak foreign remote was never remote-modified'
+else
+  bad 'flatpak foreign remote was remote-modified'
+fi
+if [ "$(cat "$SB/flatpak-remotes.state")" = "myrepo	https://foreign.example.com/repo" ]; then
+  ok 'flatpak foreign remote state untouched'
+else
+  bad "flatpak foreign remote state changed: $(cat "$SB/flatpak-remotes.state")"
+fi
+
+echo '== 10c. flatpak remote list failure fails closed =='
+new_sandbox s10c
+mk_flatpak
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo"}' \
+  FAKE_FLATPAK_LIST_FAIL=1
+assert_exit 1 'flatpak list failure exits 1 (never assumes absent)'
+if ! called 'flatpak remote-add'; then
+  ok 'flatpak list failure: no remote-add attempted'
+else
+  bad 'flatpak list failure: remote-add was attempted anyway'
+fi
+if grep -q 'failing closed' "$ERRF"; then ok 'flatpak list failure logged as failing closed'; else bad 'flatpak list failure not logged'; fi
+
+echo '== 10d. flatpak remote-add failure exits 1 =='
+new_sandbox s10d
+mk_flatpak
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo"}' \
+  FAKE_FLATPAK_ADD_FAIL=1
+assert_exit 1 'flatpak remote-add failure exits 1'
+
+echo '== 10e. flatpak state-write failure rolls back the freshly added remote =='
+new_sandbox s10e
+mk_flatpak
+touch "$SB/blocker"   # PKG_STATE_DIR pointing at a regular file: not writable as a dir
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo"}' \
+  PKG_STATE_DIR="$SB/blocker"
+assert_exit 1 'flatpak state-write failure exits 1'
+if called 'flatpak remote-delete myrepo'; then
+  ok 'flatpak state-write failure: freshly added remote rolled back (remote-delete)'
+else
+  bad "flatpak state-write failure: remote left behind: $(grep '^flatpak ' "$CALLS")"
+fi
+if ! grep -q 'myrepo' "$SB/flatpak-remotes.state" 2>/dev/null; then
+  ok 'flatpak state-write failure: no remote left in the flatpak state'
+else
+  bad 'flatpak state-write failure: remote still present'
+fi
+
+echo '== 10f. flatpak state-write failure on override restores the previous url =='
+new_sandbox s10f
+mk_flatpak
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://example.com/repo.flatpakrepo"}'
+assert_exit 0 'flatpak state-rollback setup: initial registration exits 0'
+chmod 555 "$SB/state"   # state file readable (ownership provable) but not writable
+run_repo_add '{"name":"myrepo","manager":"flatpak","url":"https://new.example.com/repo.flatpakrepo","override":true}'
+assert_exit 1 'flatpak override with unwritable state exits 1'
+chmod 755 "$SB/state"
+if [ "$(cat "$SB/flatpak-remotes.state")" = "myrepo	https://example.com/repo.flatpakrepo" ]; then
+  ok 'flatpak state-write failure on override: previous url restored'
+else
+  bad "flatpak state-write failure on override: url not restored: $(cat "$SB/flatpak-remotes.state")"
+fi
+if [ "$(grep -c '^flatpak remote-modify' "$CALLS" 2>/dev/null)" -eq 2 ]; then
+  ok 'flatpak state-write failure on override: modify + restore modify both ran'
+else
+  bad "flatpak restore modify missing: $(grep '^flatpak remote-modify' "$CALLS")"
 fi
 
 # ------------------------------------------------------------- error paths
@@ -455,10 +998,11 @@ assert_no_stdout 'unparsable definition: stdout stays empty'
 echo '== 15. missing definition file exits 2 =='
 new_sandbox s15
 mk_apt_get
-OUT="$(PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_APT_DIR="$APTD" \
+OUT="$(env PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_APT_DIR="$APTD" \
   PKG_KEYRINGS_DIR="$KEYS" PKG_PACMAN_DIR="$PACD" PKG_DNF_DIR="$DNFD" \
   PKG_APT_MAIN_LIST="$SB/apt-main.list" PKG_PACMAN_MAIN="$SB/pacman-main.conf" \
-  FAKE_STATE="$SB" bash "$REPO_ADD" "$SB/def.json" 2>"$ERRF")"
+  PKG_STATE_DIR="$SB/state" FAKE_STATE="$SB" \
+  bash "$REPO_ADD" "$SB/def.json" 2>"$ERRF")"
 RC=$?
 assert_exit 2 'missing definition file exits 2'
 assert_no_stdout 'missing definition file: stdout stays empty'
@@ -514,13 +1058,29 @@ else
   bad 'flatpak remote-add ran with unsafe extra_args'
 fi
 
-echo '== 16d. apt url containing whitespace exits 2 =='
+echo '== 16d. client-side url/key_url/suite/components validation =='
 new_sandbox s16d
 mk_apt_get
 run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/with space","suite":"trixie","components":"main"}'
-assert_exit 2 'apt url with whitespace exits 2'
-if grep -q 'whitespace' "$ERRF"; then ok 'apt whitespace url is logged'; else bad 'apt whitespace url log line missing'; fi
+assert_exit 2 'url with whitespace exits 2'
+if grep -q 'whitespace' "$ERRF"; then ok 'whitespace url is logged'; else bad 'whitespace url log line missing'; fi
 if [ ! -e "$APTD/pkgmgr-myrepo.list" ]; then ok 'no .list written for a whitespace url'; else bad '.list written for a whitespace url'; fi
+run_repo_add '{"name":"myrepo","manager":"apt","url":"ftp://example.com/deb","suite":"trixie"}'
+assert_exit 2 'non-http(s) url exits 2'
+if grep -q 'http(s)' "$ERRF"; then ok 'non-http(s) url is logged'; else bad 'non-http(s) url log line missing'; fi
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","key_url":"https://example.com/my key.asc","suite":"trixie"}'
+assert_exit 2 'key_url with whitespace exits 2'
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"tri xie"}'
+assert_exit 2 'suite with whitespace exits 2'
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb"}'
+assert_exit 2 'apt without suite exits 2'
+if grep -q 'suite is required' "$ERRF"; then ok 'missing apt suite is logged'; else bad 'missing apt suite log line missing'; fi
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/deb","suite":"trixie","components":"main\u000bcontrib"}'
+assert_exit 2 'components with a control character exits 2'
+if grep -q 'components contains control characters' "$ERRF"; then ok 'components control character is logged'; else bad 'components control character log line missing'; fi
+run_repo_add '{"name":"myrepo","manager":"apt","url":"https://example.com/\u0001deb","suite":"trixie"}'
+assert_exit 2 'url with a control character exits 2'
+if grep -q 'control characters' "$ERRF"; then ok 'url control character is logged'; else bad 'url control character log line missing'; fi
 
 # ------------------------------------------------------------ repo-add.ps1
 
@@ -567,13 +1127,69 @@ else
   bad 'repo-add.ps1: default skip for existing sources missing'
 fi
 
+echo '== 17b. repo-add.ps1 hardening: fail closed, aligned override, timeouts, logging =='
+if grep -qF 'winget source list failed' "$REPO_ADD_PS1" && grep -qF 'failing closed' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 fails closed when winget source list fails'
+else
+  bad 'repo-add.ps1: fail-closed source list handling missing'
+fi
+if grep -qF 're-register/override required' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 aligns same-name/different-URL behavior with Linux (exit 1 without override)'
+else
+  bad 'repo-add.ps1: different-URL refusal message missing'
+fi
+if grep -qF 'sources.json' "$REPO_ADD_PS1" && grep -q 'PKG_STATE_DIR' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 tracks source ownership in a state file'
+else
+  bad 'repo-add.ps1: ownership state file missing'
+fi
+if grep -qF 'foreign' "$REPO_ADD_PS1" && grep -qF 'cannot prove ownership' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 never modifies foreign/ambiguous sources'
+else
+  bad 'repo-add.ps1: foreign-source protection missing'
+fi
+if grep -q 'taskkill' "$REPO_ADD_PS1" && grep -q '/T' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 kills the process tree on timeout (taskkill /T)'
+else
+  bad 'repo-add.ps1: process-tree kill missing'
+fi
+if grep -qF 'direct invocation' "$REPO_ADD_PS1"; then
+  bad 'repo-add.ps1 still has the untimed direct-invocation fallback'
+else
+  ok 'repo-add.ps1 has no untimed direct-invocation fallback'
+fi
+if grep -q 'ReparsePoint' "$REPO_ADD_PS1" && grep -q 'icacls' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 secures logging (reparse-point refusal + ACL hardening)'
+else
+  bad 'repo-add.ps1: secure logging measures missing'
+fi
+if grep -qF 'https?://' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 validates the url scheme client-side'
+else
+  bad 'repo-add.ps1: url scheme validation missing'
+fi
+
+echo '== 17c. pacman full-upgrade precondition is explicit (script + rollout description) =='
+if grep -q 'pacman -Syu' "$REPO_ADD"; then
+  ok 'repo-add.sh states the pacman -Syu precondition'
+else
+  bad 'repo-add.sh: pacman -Syu precondition missing'
+fi
+SERVICES="$ROOT/pkgmgr/backend/pkgmgr/services.py"
+if grep -q 'pacman -Syu' "$SERVICES" && grep -q 'invisible to pacman -Si/-S' "$SERVICES"; then
+  ok 'services.py rollout package description states the full-upgrade precondition'
+else
+  bad 'services.py: rollout description lacks the pacman full-upgrade precondition'
+fi
+
 # ------------------------------------------------------------------- pwsh
 # functional checks under pwsh/powershell when available; skipped otherwise
 
 PSHELL=""
-for c in pwsh powershell; do
-  if command -v "$c" >/dev/null 2>&1; then PSHELL="$c"; break; fi
-done
+if [ -x /tmp/pwsh/pwsh ]; then PSHELL=/tmp/pwsh/pwsh
+elif command -v pwsh >/dev/null 2>&1; then PSHELL=pwsh
+elif command -v powershell >/dev/null 2>&1; then PSHELL=powershell
+fi
 
 if [ -z "$PSHELL" ]; then
   ok 'pwsh not available, skipped (repo-add.ps1 text checks only)'
@@ -594,27 +1210,79 @@ else
     bad 'repo-add.ps1 syntax errors: '"$(head -n 3 "$WORK/ps-syntax.out")"
   fi
 
-  echo '== 19. repo-add.ps1 functional: add, update, bad input =='
+  echo '== 19. repo-add.ps1 functional: add, override states, fail closed =='
   new_sandbox s19
   PWBIN="$SB/psbin"; WDEF="$SB/wdef.json"
   mkdir -p "$PWBIN"
   cat > "$PWBIN/winget.exe" <<'EOF'
 #!/bin/bash
 echo "winget $*" >> "$FAKE_STATE/calls.log"
+STATE="$FAKE_STATE/winget-sources.state"
 if [ "$1" = "source" ] && [ "$2" = "list" ]; then
+  [ -n "${FAKE_WINGET_LIST_FAIL:-}" ] && exit 1
   echo "Name    Arg"
-  if [ -f "$FAKE_STATE/winget-source-exists" ]; then
-    echo "myrepo https://example.com/source"
-  fi
+  echo "------  -------"
+  [ -f "$STATE" ] && cat "$STATE"
+  exit 0
+fi
+if [ "$1" = "source" ] && [ "$2" = "add" ]; then
+  name=""; arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="$2"; shift 2 ;;
+      --arg) arg="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  [ -n "${FAKE_WINGET_ADD_FAIL:-}" ] && exit 1
+  touch "$STATE"
+  grep -v -F "$name " "$STATE" > "$STATE.tmp" 2>/dev/null || true
+  echo "$name $arg" >> "$STATE.tmp"
+  mv "$STATE.tmp" "$STATE"
+  # transaction-fixture fault injection (lives in the FAKE only): after a
+  # successful mutation, replace the pkgmgr state DIRECTORY with a regular
+  # file so the ownership-state write fails although the preflight passed
+  [ -n "${FAKE_SABOTAGE_STATE:-}" ] && { rm -rf "${PKG_STATE_DIR:?}"; : > "${PKG_STATE_DIR:?}"; }
+  exit 0
+fi
+if [ "$1" = "source" ] && [ "$2" = "update" ]; then
+  name=""; arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="$2"; shift 2 ;;
+      --arg) arg="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  touch "$STATE"
+  grep -v -F "$name " "$STATE" > "$STATE.tmp" 2>/dev/null || true
+  echo "$name $arg" >> "$STATE.tmp"
+  mv "$STATE.tmp" "$STATE"
+  [ -n "${FAKE_SABOTAGE_STATE:-}" ] && { rm -rf "${PKG_STATE_DIR:?}"; : > "${PKG_STATE_DIR:?}"; }
+  exit 0
+fi
+if [ "$1" = "source" ] && [ "$2" = "remove" ]; then
+  name=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  [ -n "${FAKE_WINGET_REMOVE_FAIL:-}" ] && exit 1
+  grep -v -F "$name " "$STATE" > "$STATE.tmp" 2>/dev/null || true
+  mv "$STATE.tmp" "$STATE" 2>/dev/null || true
   exit 0
 fi
 exit 0
 EOF
   chmod +x "$PWBIN/winget.exe"
 
-  run_ps1() { # run_ps1 <def-json-string>: runs repo-add.ps1 on it
-    printf '%s' "$1" > "$WDEF"
-    PATH="$PWBIN:$PATH" PKG_LOG_DIR="$LOGS" FAKE_STATE="$SB" \
+  run_ps1() { # run_ps1 <def-json-string> [EXTRA_ENV=val ...]
+    local def=$1; shift
+    printf '%s' "$def" > "$WDEF"
+    env PATH="$PWBIN:$PATH" PKG_LOG_DIR="$LOGS" PKG_STATE_DIR="$SB/psstate" \
+      FAKE_STATE="$SB" "$@" \
       "$PSHELL" -NoProfile -File "$REPO_ADD_PS1" -DefFile "$WDEF" \
       >"$SB/psout" 2>"$ERRF"
     PSRC=$?
@@ -629,36 +1297,70 @@ EOF
   else
     bad 'ps1 source add call wrong: '"$(grep '^winget ' "$CALLS")"
   fi
-  if ls "$LOGS"/repo-add-*.log >/dev/null 2>&1; then ok 'ps1 writes a repo-add-<timestamp>.log'; else bad 'ps1 did not write a log file'; fi
-
-  touch "$SB/winget-source-exists"   # now winget source list reports it
-  run_ps1 "$WDEF_DEF"
-  if [ "$PSRC" -eq 0 ]; then ok 'ps1 existing source without override exits 0 (left untouched)'; else bad "ps1 existing source (default) exit $PSRC"; fi
-  if ! grep -qF 'winget source update' "$CALLS"; then
-    ok 'ps1 existing source without override runs no source update'
+  if ls "$LOGS"/repo-add-*.log >/dev/null 2>&1; then ok 'ps1 writes a repo-add-*.log'; else bad 'ps1 did not write a log file'; fi
+  if [ -f "$SB/psstate/sources.json" ] && grep -q 'myrepo' "$SB/psstate/sources.json"; then
+    ok 'ps1 records ownership in the state file'
   else
-    bad 'ps1 existing source without override unexpectedly updated the source'
+    bad 'ps1 ownership state file missing'
   fi
 
-  printf '%s' '{"name":"myrepo","manager":"winget","url":"https://example.com/source","extra_args":"--trust-level existing","override":true}' > "$WDEF"
-  run_ps1 "$(cat "$WDEF")"
-  if [ "$PSRC" -eq 0 ]; then ok 'ps1 existing source with override exits 0'; else bad "ps1 existing source exit $PSRC"; fi
-  if grep -qF 'winget source update --name myrepo --arg https://example.com/source' "$CALLS"; then
+  # same name + same url (owned): default run leaves it untouched
+  run_ps1 "$WDEF_DEF"
+  if [ "$PSRC" -eq 0 ]; then ok 'ps1 existing owned source without override exits 0'; else bad "ps1 existing owned source (default) exit $PSRC"; fi
+  if [ "$(grep -c '^winget source update' "$CALLS" 2>/dev/null)" -eq 0 ]; then
+    ok 'ps1 existing owned source without override runs no source update'
+  else
+    bad 'ps1 existing owned source without override unexpectedly updated the source'
+  fi
+
+  # same name + different url (owned) without override: exit 1
+  run_ps1 '{"name":"myrepo","manager":"winget","url":"https://new.example.com/source"}'
+  if [ "$PSRC" -eq 1 ]; then ok 'ps1 owned different-url without override exits 1'; else bad "ps1 owned different-url (no override) exit $PSRC (expected 1)"; fi
+
+  # same name + different url (owned) with override: source update
+  run_ps1 '{"name":"myrepo","manager":"winget","url":"https://new.example.com/source","override":true}'
+  if [ "$PSRC" -eq 0 ]; then ok 'ps1 owned different-url with override exits 0'; else bad "ps1 owned override exit $PSRC"; fi
+  if grep -qF 'winget source update --name myrepo --arg https://new.example.com/source' "$CALLS"; then
     ok 'ps1 runs winget source update with the url alone as the arg'
   else
     bad 'ps1 source update call wrong: '"$(grep '^winget ' "$CALLS")"
   fi
-  if grep -qF 'winget source update --name myrepo --arg https://example.com/source --trust-level existing' "$CALLS"; then
-    bad 'ps1 must NOT append extra_args to the winget arg (injection channel)'
+
+  # foreign source (not in the state file): same url -> exit 0 untouched;
+  # different url -> fail closed even with override
+  new_sandbox s19b
+  PWBIN="$SB/psbin"; WDEF="$SB/wdef.json"
+  mkdir -p "$PWBIN"
+  cp "$WORK/s19/psbin/winget.exe" "$PWBIN/winget.exe" 2>/dev/null || true
+  printf 'myrepo https://foreign.example.com/source\n' > "$SB/winget-sources.state"
+  run_ps1 '{"name":"myrepo","manager":"winget","url":"https://foreign.example.com/source"}'
+  if [ "$PSRC" -eq 0 ]; then ok 'ps1 foreign same-url exits 0'; else bad "ps1 foreign same-url exit $PSRC"; fi
+  run_ps1 '{"name":"myrepo","manager":"winget","url":"https://other.example.com/source","override":true}'
+  if [ "$PSRC" -eq 1 ]; then ok 'ps1 foreign different-url with override fails closed (exit 1)'; else bad "ps1 foreign different-url exit $PSRC (expected 1)"; fi
+  if ! grep -q '^winget source update' "$CALLS" 2>/dev/null; then
+    ok 'ps1 never modified the foreign source'
   else
-    ok 'ps1 does not append extra_args to the winget arg'
-  fi
-  if grep -q 'extra_args ignored for winget' "$ERRF" || grep -rq 'extra_args ignored for winget' "$LOGS"; then
-    ok 'ps1 logs that extra_args is ignored for winget'
-  else
-    bad 'ps1 missing the extra_args-ignored log line'
+    bad 'ps1 modified the foreign source'
   fi
 
+  # source list failure: fail closed
+  new_sandbox s19c
+  PWBIN="$SB/psbin"; WDEF="$SB/wdef.json"
+  mkdir -p "$PWBIN"
+  cp "$WORK/s19/psbin/winget.exe" "$PWBIN/winget.exe" 2>/dev/null || true
+  run_ps1 "$WDEF_DEF" FAKE_WINGET_LIST_FAIL=1
+  if [ "$PSRC" -eq 1 ]; then ok 'ps1 source list failure fails closed (exit 1)'; else bad "ps1 list failure exit $PSRC (expected 1)"; fi
+  if ! grep -q '^winget source add' "$CALLS" 2>/dev/null; then
+    ok 'ps1 list failure: no source add attempted'
+  else
+    bad 'ps1 list failure: source add was attempted anyway'
+  fi
+
+  # bad input
+  new_sandbox s19d
+  PWBIN="$SB/psbin"; WDEF="$SB/wdef.json"
+  mkdir -p "$PWBIN"
+  cp "$WORK/s19/psbin/winget.exe" "$PWBIN/winget.exe" 2>/dev/null || true
   run_ps1 '{"name":"bad repo","manager":"winget","url":"https://example.com/source"}'
   if [ "$PSRC" -eq 2 ]; then ok 'ps1 unsafe name exits 2'; else bad "ps1 unsafe name exit $PSRC (expected 2)"; fi
 
@@ -668,6 +1370,8 @@ EOF
   if [ "$PSRC" -eq 2 ]; then ok 'ps1 unsafe url (leading dash) exits 2'; else bad "ps1 unsafe url leading dash exit $PSRC (expected 2)"; fi
   run_ps1 "{\"name\":\"myrepo\",\"manager\":\"winget\",\"url\":\"https://example.com/\\\"inj\",\"override\":true}"
   if [ "$PSRC" -eq 2 ]; then ok 'ps1 unsafe url (quote) exits 2'; else bad "ps1 unsafe url quote exit $PSRC (expected 2)"; fi
+  run_ps1 '{"name":"myrepo","manager":"winget","url":"ftp://example.com/source"}'
+  if [ "$PSRC" -eq 2 ]; then ok 'ps1 non-http(s) url exits 2'; else bad "ps1 non-http(s) url exit $PSRC (expected 2)"; fi
 
   run_ps1 '{"name":"myrepo","manager":"apt","url":"https://example.com/deb"}'
   if [ "$PSRC" -eq 2 ]; then ok 'ps1 non-winget manager exits 2'; else bad "ps1 non-winget manager exit $PSRC (expected 2)"; fi
@@ -675,11 +1379,94 @@ EOF
   run_ps1 '{"name": broken'
   if [ "$PSRC" -eq 2 ]; then ok 'ps1 bad JSON exits 2'; else bad "ps1 bad JSON exit $PSRC (expected 2)"; fi
 
-  PATH="$PWBIN:$PATH" PKG_LOG_DIR="$LOGS" FAKE_STATE="$SB" \
+  env PATH="$PWBIN:$PATH" PKG_LOG_DIR="$LOGS" PKG_STATE_DIR="$SB/psstate" FAKE_STATE="$SB" \
     "$PSHELL" -NoProfile -File "$REPO_ADD_PS1" -DefFile "$SB/missing.json" \
     >"$SB/psout" 2>"$ERRF"
   PSRC=$?
   if [ "$PSRC" -eq 2 ]; then ok 'ps1 missing definition file exits 2'; else bad "ps1 missing def file exit $PSRC (expected 2)"; fi
+
+  # ---- ownership-state transaction: preflight + post-mutation rollback ----
+  # s19e: unwritable state path -> preflight refuses BEFORE any mutation
+  new_sandbox s19e
+  PWBIN="$SB/psbin"; WDEF="$SB/wdef.json"
+  mkdir -p "$PWBIN"
+  cp "$WORK/s19/psbin/winget.exe" "$PWBIN/winget.exe" 2>/dev/null || true
+  : > "$SB/psblocker"   # state path is a regular FILE, not a directory
+  run_ps1 "$WDEF_DEF" PKG_STATE_DIR="$SB/psblocker"
+  if [ "$PSRC" -eq 1 ]; then ok 'ps1 unwritable state path exits 1 (preflight)'; else bad "ps1 preflight exit $PSRC (expected 1)"; fi
+  if ! grep -q '^winget source add' "$CALLS" 2>/dev/null && ! grep -q '^winget source update' "$CALLS" 2>/dev/null; then
+    ok 'ps1 preflight failure: no source mutation attempted'
+  else
+    bad 'ps1 preflight failure: a source mutation was attempted anyway'
+  fi
+  if cat "$LOGS"/repo-add-*.log 2>/dev/null | grep -qF 'nothing was changed'; then
+    ok 'ps1 preflight failure reported before any change'
+  else
+    bad 'ps1 preflight failure message missing'
+  fi
+
+  # s19f: add succeeds, state write fails -> rollback removes the new source
+  new_sandbox s19f
+  PWBIN="$SB/psbin"; WDEF="$SB/wdef.json"
+  mkdir -p "$PWBIN"
+  cp "$WORK/s19/psbin/winget.exe" "$PWBIN/winget.exe" 2>/dev/null || true
+  run_ps1 "$WDEF_DEF" FAKE_SABOTAGE_STATE=1
+  if [ "$PSRC" -eq 1 ]; then ok 'ps1 add + state-write failure exits 1'; else bad "ps1 add+state-fail exit $PSRC (expected 1)"; fi
+  if grep -qF 'winget source add --name myrepo' "$CALLS" && grep -qF 'winget source remove --name myrepo' "$CALLS"; then
+    ok 'ps1 add + state-write failure: rollback removed the newly added source'
+  else
+    bad 'ps1 add+state-fail rollback call missing: '"$(grep '^winget ' "$CALLS")"
+  fi
+  if ! grep -q '^myrepo ' "$SB/winget-sources.state" 2>/dev/null; then
+    ok 'ps1 add + state-write failure: no unrecorded source left in winget'
+  else
+    bad 'ps1 add+state-fail: source left registered without ownership record'
+  fi
+  if cat "$LOGS"/repo-add-*.log 2>/dev/null | grep -qF 'rollback completed'; then
+    ok 'ps1 add + state-write failure: rollback completion reported'
+  else
+    bad 'ps1 add+state-fail: rollback completion not reported'
+  fi
+
+  # s19g: owned update succeeds, state write fails -> previous URL restored
+  new_sandbox s19g
+  PWBIN="$SB/psbin"; WDEF="$SB/wdef.json"
+  mkdir -p "$PWBIN"
+  cp "$WORK/s19/psbin/winget.exe" "$PWBIN/winget.exe" 2>/dev/null || true
+  mkdir -p "$SB/psstate"
+  printf '{"myrepo":"https://old.example.com/source"}' > "$SB/psstate/sources.json"
+  printf 'myrepo https://old.example.com/source\n' > "$SB/winget-sources.state"
+  run_ps1 '{"name":"myrepo","manager":"winget","url":"https://new.example.com/source","override":true}' FAKE_SABOTAGE_STATE=1
+  if [ "$PSRC" -eq 1 ]; then ok 'ps1 update + state-write failure exits 1'; else bad "ps1 update+state-fail exit $PSRC (expected 1)"; fi
+  if grep -qF 'winget source update --name myrepo --arg https://new.example.com/source' "$CALLS" &&
+     grep -qF 'winget source update --name myrepo --arg https://old.example.com/source' "$CALLS"; then
+    ok 'ps1 update + state-write failure: rollback restored the previous URL'
+  else
+    bad 'ps1 update+state-fail rollback calls wrong: '"$(grep '^winget ' "$CALLS")"
+  fi
+  if grep -qF 'myrepo https://old.example.com/source' "$SB/winget-sources.state" 2>/dev/null; then
+    ok 'ps1 update + state-write failure: winget source is back at the previous URL'
+  else
+    bad 'ps1 update+state-fail: previous URL not restored'
+  fi
+
+  # s19h: add + state-write failure + rollback failure -> honest report
+  new_sandbox s19h
+  PWBIN="$SB/psbin"; WDEF="$SB/wdef.json"
+  mkdir -p "$PWBIN"
+  cp "$WORK/s19/psbin/winget.exe" "$PWBIN/winget.exe" 2>/dev/null || true
+  run_ps1 "$WDEF_DEF" FAKE_SABOTAGE_STATE=1 FAKE_WINGET_REMOVE_FAIL=1
+  if [ "$PSRC" -eq 1 ]; then ok 'ps1 add + state-fail + rollback-fail exits 1'; else bad "ps1 rollback-fail exit $PSRC (expected 1)"; fi
+  if cat "$LOGS"/repo-add-*.log 2>/dev/null | grep -qF 'MANUAL INSPECTION REQUIRED'; then
+    ok 'ps1 failed rollback reported as MANUAL INSPECTION REQUIRED'
+  else
+    bad 'ps1 failed rollback not reported honestly'
+  fi
+  if cat "$LOGS"/repo-add-*.log 2>/dev/null | grep -qF 'rollback completed'; then
+    bad 'ps1 claimed rollback success although the rollback failed'
+  else
+    ok 'ps1 never claims rollback success when the rollback failed'
+  fi
 fi
 
 # -------------------------------------------------------------------- summary

@@ -614,6 +614,13 @@ def build_repository_rollout(repos, asset_ids, override=False):
                 + (" Override: re-registers an existing configuration."
                    if override else
                    " Leaves an already-registered repository untouched.")
+                + (" PRECONDITION: this package never runs 'pacman -Sy' "
+                   "alone (partial-upgrade risk). Until a FULL upgrade "
+                   "(pacman -Syu) runs on the target, the sync databases "
+                   "stay stale and packages from this repo remain "
+                   "invisible to pacman -Si/-S - run that full upgrade "
+                   "explicitly after this package succeeds."
+                   if repo.manager == "pacman" else "")
             ),
             target_os=os_key,
         )

@@ -170,10 +170,16 @@ python manage.py pkgmgr_rollout --url https://ocs.example.com --username agent-s
 
 Produces a self-contained `pkgmgr-rollout/` bundle: the official agent
 MSI (Windows) and deb tarball (Linux), all provider collector/runner
-scripts, one-shot installers (silent `msiexec` with `OCS_*` properties /
-`install-linux.sh`; the password is read from the `OCS_AGENT_PW`
-environment variable at deploy time, never stored in the bundle) and a
-`README-ROLLOUT.md` with GPO / Intune / Ansible instructions.
+scripts, one-shot installers (`install-windows.ps1` - silent `msiexec`
+with `OCS_*` properties, /qn, reboot-3010 handling; `install-linux.sh`;
+the password is read from the `OCS_AGENT_PW` environment variable at
+deploy time, never stored in the bundle), `SHA256SUMS` +
+`MANIFEST.json` (per-archive verification status) and a
+`README-ROLLOUT.md`. Downloads are verified against the publisher digest
+from the GitHub release API; local archives (`--msi` / `--linux-archive`)
+need a sibling `.sha256` or an explicit `--*-sha256` digest. macOS gets
+provider scripts only (brew, beta, untested) - no macOS agent archive and
+no Ansible playbook are generated.
 
 ## Package retention / cleanup
 
