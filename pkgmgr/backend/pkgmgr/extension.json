@@ -1,0 +1,7 @@
+{
+    "name": "PkgMgr",
+    "version": "0.1.0",
+    "author": "OCS PkgMgr Extension Team",
+    "description": "Unified package manager (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew) inventory, deployment, update management and automation for OCS Inventory 3.x.",
+    "django_app": "pkgmgr"
+}

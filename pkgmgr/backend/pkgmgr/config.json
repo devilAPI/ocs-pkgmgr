@@ -1,0 +1,13 @@
+{
+    "template_section_name": "PkgMgr",
+    "win_collector_local_path": "C:\\ProgramData\\OCSInventory\\pkgmgr\\winget-collector.ps1",
+    "win_runner_local_path": "C:\\ProgramData\\OCSInventory\\pkgmgr\\winget-runner.ps1",
+    "win_stage_dir": "C:\\ProgramData\\OCSInventory\\pkgmgr",
+    "linux_collector_local_path": "/usr/local/lib/ocs-pkgmgr/collector.sh",
+    "linux_runner_local_path": "/usr/local/lib/ocs-pkgmgr/runner.sh",
+    "linux_stage_dir": "/usr/local/lib/ocs-pkgmgr",
+    "default_grace_period_seconds": 30,
+    "mac_collector_local_path": "/usr/local/lib/ocs-pkgmgr/brew-collector.sh",
+    "mac_runner_local_path": "/usr/local/lib/ocs-pkgmgr/brew-runner.sh",
+    "mac_stage_dir": "/usr/local/lib/ocs-pkgmgr"
+}

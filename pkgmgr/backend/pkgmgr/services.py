@@ -1,0 +1,335 @@
+"""pkgmgr job orchestration: target resolution and deployment package creation.
+
+Creates packages through the v3 deployment engine models (the same tables
+the `/api/deployment/packages/` endpoint writes).
+
+Multi-OS design (differs from the single-OS winget extension):
+- resolved targets are grouped by OS (Windows / Linux) using the reported
+  package-manager state first and the inventory `osname` as fallback;
+- one deployment package is created per OS present in the target set
+  (WIN: powershell winget runner; LIN: bash runner handling apt, pacman,
+  flatpak, snap, dnf, pkg), each with its own STORE + EXEC actions and one
+  Result row per target asset;
+- the job links all its packages via a M2M; status aggregation reads the
+  Results of every linked package.
+
+Package layout (verified live against the v3 agent):
+- Action 1 (STORE): downloads the runner into the directory named by the
+  action's `command` field (the directory must exist - the collector
+  bootstrap/template create it).
+- Action 2 (EXEC): runs the runner from its absolute path. The agent's EXEC
+  working directory is the agent install dir, so absolute paths are required.
+"""
+
+import logging
+import re
+
+from asset.asset_group.models import AssetGroup
+from asset.inventory_base.models import InventoryBase
+from deployment.action.models import DeploymentAction
+from deployment.package.models import Package
+from deployment.result.models import Result
+from django.db import transaction
+from django.utils import timezone
+
+from .models import PkgJob, PkgMachineState, PkgPackage
+
+logger = logging.getLogger("extensions.pkgmgr")
+
+# default of the runner log-retention params; only passed when the settings
+# differ, to stay inside the 200-char command budget
+DEFAULT_LOG_RETENTION_DAYS = 30
+
+# values interpolated into the agent-executed command line must be plain
+# tokens: no whitespace, quotes or shell metacharacters (breaks the EXEC
+# argument list and would allow injection). + and : appear in some Linux
+# package names/versions but are safe as single tokens.
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+:~-]+$")
+
+WIN_RUNNER_PATH = r"C:\ProgramData\OCSInventory\pkgmgr\winget-runner.ps1"
+WIN_STAGE_DIR = r"C:\ProgramData\OCSInventory\pkgmgr"
+LIN_RUNNER_PATH = "/usr/local/lib/ocs-pkgmgr/runner.sh"
+LIN_STAGE_DIR = "/usr/local/lib/ocs-pkgmgr"
+MAC_RUNNER_PATH = "/usr/local/lib/ocs-pkgmgr/brew-runner.sh"
+MAC_STAGE_DIR = "/usr/local/lib/ocs-pkgmgr"
+
+OS_WIN = "WIN"
+OS_LIN = "LIN"
+OS_MAC = "MAC"
+
+
+def validate_command_token(value, what):
+    """Raise ValueError unless `value` is a safe single token."""
+    if not value or not SAFE_TOKEN_RE.match(value):
+        raise ValueError(
+            f"unsafe {what}: {value!r} "
+            "(allowed: letters, digits and . _ + : ~ - only)"
+        )
+
+
+def resolve_target_assets(job):
+    """Snapshot the target machine set at trigger time.
+
+    machine: target_ids = [asset_id]
+    tag:     target_ids = [asset_group_id]
+    multi_tag: target_ids = [asset_group_id, ...] -> union, deduplicated.
+    """
+    ids = []
+    if job.target_type == "machine":
+        ids = [int(i) for i in job.target_ids]
+    else:
+        groups = AssetGroup.objects.filter(id__in=job.target_ids).prefetch_related(
+            "assets"
+        )
+        seen = set()
+        for group in groups:
+            for asset in group.assets.all():
+                if asset.id not in seen:
+                    seen.add(asset.id)
+                    ids.append(asset.id)
+    existing = set(
+        InventoryBase.objects.filter(id__in=ids).values_list("id", flat=True)
+    )
+    return [i for i in dict.fromkeys(ids) if i in existing]
+
+
+def group_assets_by_os(asset_ids):
+    """Split asset ids into {WIN: [...], LIN: [...]}.
+
+    The reported manager (PkgMachineState) wins; the inventory osname is the
+    fallback for machines that never ran a scan. Machines with an unknown OS
+    land in LIN (Linux runner exits 2 harmlessly on unsupported systems).
+    """
+    win_ids, lin_ids, mac_ids = [], [], []
+    known = {
+        s.asset_id: (s.manager or "").lower()
+        for s in PkgMachineState.objects.filter(asset_id__in=asset_ids)
+    }
+    assets = {
+        a.id: (a.osname or "").lower()
+        for a in InventoryBase.objects.filter(id__in=asset_ids)
+    }
+    for aid in asset_ids:
+        manager = known.get(aid, "")
+        if manager == "winget" or "windows" in assets.get(aid, ""):
+            win_ids.append(aid)
+        elif manager in ("apt", "pacman", "flatpak", "snap", "dnf", "pkg"):
+            lin_ids.append(aid)
+        elif "linux" in assets.get(aid, "") or "debian" in assets.get(aid, "") \
+                or "ubuntu" in assets.get(aid, "") or "arch" in assets.get(aid, ""):
+            lin_ids.append(aid)
+        elif "freebsd" in assets.get(aid, ""):
+            lin_ids.append(aid)
+        elif "mac" in assets.get(aid, "") or "darwin" in assets.get(aid, ""):
+            mac_ids.append(aid)
+        else:
+            lin_ids.append(aid)
+    return {OS_WIN: win_ids, OS_LIN: lin_ids, OS_MAC: mac_ids}
+
+
+def _close_processes_for(job):
+    """List of process/service names that will be stopped for this job."""
+    if job.type in ("install", "upgrade"):
+        pkgs = PkgPackage.objects.filter(package_id=job.package_id)
+        if pkgs and pkgs[0].close_before_install:
+            return pkgs[0].process_names()
+        return []
+    # upgrade_all: the runner decides per machine; pass the global flagged
+    # list so the confirmation modal can name them.
+    names = []
+    for pkg in PkgPackage.objects.filter(close_before_install=True):
+        for p in pkg.process_names():
+            if p not in names:
+                names.append(p)
+    return names
+
+
+def runner_command(job, os_key):
+    """Build the EXEC command line for the runner (max 200 chars in core).
+
+    Raises ValueError for unsafe tokens or an over-long command; callers
+    must catch it and mark the job failed instead of leaving it pending.
+    """
+    if job.type in ("install", "upgrade"):
+        validate_command_token(job.package_id, "package id")
+    mode = {"install": "Install", "upgrade": "Upgrade", "upgrade_all": "UpgradeAll"}[
+        job.type
+    ]
+    if os_key == OS_WIN:
+        parts = [
+            "powershell",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            WIN_RUNNER_PATH,
+            "-Mode",
+            mode,
+        ]
+        stop_flag = "-CloseProcesses"
+    else:
+        runner = MAC_RUNNER_PATH if os_key == OS_MAC else LIN_RUNNER_PATH
+        parts = ["/bin/bash", runner, "-Mode", mode]
+        stop_flag = "-StopServices"
+    if job.type in ("install", "upgrade"):
+        parts.append("-PackageId")
+        parts.append(job.package_id)
+    close = _close_processes_for(job)
+    if close:
+        for name in close:
+            validate_command_token(name, "process/service name")
+        parts.append(stop_flag)
+        parts.append(",".join(close))
+    try:
+        from .models import PkgSettings
+
+        retention = PkgSettings.load().log_retention_days
+        if retention and retention != DEFAULT_LOG_RETENTION_DAYS:
+            validate_command_token(str(retention), "log retention days")
+            parts.append("-LogRetentionDays")
+            parts.append(str(retention))
+    except Exception:
+        logger.debug("pkgmgr: could not read log retention setting", exc_info=True)
+    command = " ".join(parts)
+    if len(command) > 200:
+        raise ValueError(
+            f"runner command exceeds the 200-char core limit ({len(command)} chars); "
+            "shorten the package id or the stop-service list"
+        )
+    return command
+
+
+OS_RUNNER_FILES = {
+    OS_WIN: "winget-runner.ps1",
+    OS_LIN: "linux/runner.sh",
+    OS_MAC: "macos/brew-runner.sh",
+}
+
+
+@transaction.atomic
+def build_deployment_packages(job, file_entries):
+    """Create one deployment package per target OS.
+
+    `file_entries` maps os_key -> FileManager row holding that OS's runner
+    script (skipped OS keys are not built).
+    """
+    asset_ids = job.asset_ids or resolve_target_assets(job)
+    job.asset_ids = asset_ids
+    groups = group_assets_by_os(asset_ids)
+
+    packages = []
+    for os_key, os_asset_ids in groups.items():
+        if not os_asset_ids or os_key not in file_entries:
+            continue
+        runner_file_name = OS_RUNNER_FILES[os_key]
+        file_entry = file_entries[os_key]
+
+        package = Package.objects.create(
+            name=f"PkgMgr {job.type} {job.package_id or 'all'} #{job.id} [{os_key}]",
+            description=(
+                f"Generated by the pkgmgr extension (job #{job.id}). "
+                f"Type: {job.type}, target: {job.target_type} {job.target_ids}, "
+                f"os: {os_key}"
+            ),
+            target_os=os_key,
+        )
+        DeploymentAction.objects.create(
+            package=package,
+            name=f"Store {os_key} runner",
+            priority=1,
+            action_type="STORE",
+            command=(
+                WIN_STAGE_DIR
+                if os_key == OS_WIN
+                else (MAC_STAGE_DIR if os_key == OS_MAC else LIN_STAGE_DIR)
+            ),
+            file=file_entry,
+            original_file_name=runner_file_name,
+        )
+        DeploymentAction.objects.create(
+            package=package,
+            name=f"Run {os_key} action",
+            priority=2,
+            action_type="EXEC",
+            command=runner_command(job, os_key),
+            file=None,
+            original_file_name=None,
+        )
+        for asset in InventoryBase.objects.filter(id__in=os_asset_ids):
+            Result.objects.create(
+                package=package,
+                asset=asset,
+                name=f"PkgMgr {job.type} {job.package_id or 'all'}",
+                status=1,  # waiting notification
+                comment="",
+            )
+        packages.append(package)
+
+    if not packages:
+        raise ValueError("no buildable target OS for this job")
+
+    job.deployment_packages.set(packages)
+    job.status = "assigned"
+    job.close_processes = _close_processes_for(job)
+    job.result_summary = {
+        "targets": len(asset_ids),
+        "packages": [p.id for p in packages],
+        "package_created": timezone.now().isoformat(),
+    }
+    job.save()
+    logger.info(
+        "pkgmgr job %s created deployment packages %s", job.id, [p.id for p in packages]
+    )
+    return packages
+
+
+# backwards-compatible alias for single-call sites
+def build_deployment_package(job, file_entry, runner_file_name=None):
+    """Single-OS convenience wrapper (kept for the winget-style call sites)."""
+    return build_deployment_packages(job, {OS_WIN: file_entry})[0]
+
+
+def create_job(type_, package_id, target_type, target_ids, user=None, automated=False):
+    job = PkgJob.objects.create(
+        type=type_,
+        package_id=package_id or "",
+        target_type=target_type,
+        target_ids=[int(t) for t in target_ids],
+        created_by=user,
+        automated=automated,
+        status="pending",
+    )
+    job.asset_ids = resolve_target_assets(job)
+    job.save(update_fields=["asset_ids"])
+    return job
+
+
+def refresh_job_status(job):
+    """Aggregate deployment Results across all of the job's packages."""
+    package_ids = list(job.deployment_packages.values_list("id", flat=True))
+    if not package_ids:
+        return job.status
+    results = Result.objects.filter(package_id__in=package_ids)
+    total = results.count()
+    if not total:
+        return job.status
+    success = results.filter(status=0).count()
+    errors = results.filter(status=3).count()
+    pending = total - success - errors
+    if errors and success:
+        status = "partial"
+    elif errors:
+        status = "failed"
+    elif pending:
+        status = "assigned"
+    else:
+        status = "done"
+    job.status = status
+    job.result_summary = {
+        **(job.result_summary or {}),
+        "success": success,
+        "errors": errors,
+        "pending": pending,
+        "total": total,
+    }
+    job.save(update_fields=["status", "result_summary", "updated_at"])
+    return status

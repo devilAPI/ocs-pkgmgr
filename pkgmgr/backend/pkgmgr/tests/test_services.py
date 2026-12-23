@@ -1,0 +1,370 @@
+"""Unit tests for the pkgmgr extension backend.
+
+Run inside the OCS v3 backend test environment (pytest, see vendor repo
+conftest.py): copy the extension into EXTENSIONS_DIR, install+enable it,
+then:  pytest extensions/pkgmgr
+"""
+
+import json
+
+import pytest
+from django.contrib.auth.models import User
+
+from extensions.pkgmgr.ingestion import ingest_asset
+from extensions.pkgmgr.models import (
+    PkgInstalled,
+    PkgMachineState,
+    PkgPackage,
+    PkgSettings,
+)
+from extensions.pkgmgr.services import (
+    create_job,
+    refresh_job_status,
+    resolve_target_assets,
+    runner_command,
+)
+
+
+@pytest.fixture
+def user(db):
+    return User.objects.create_user("wingettester")
+
+
+@pytest.fixture
+def assets(db, django_db_setup):
+    from asset.inventory_base.models import InventoryBase
+
+    a1 = InventoryBase.objects.create(name="PC-001", uuid="uuid-pc-001")
+    a2 = InventoryBase.objects.create(name="PC-002", uuid="uuid-pc-002")
+    a3 = InventoryBase.objects.create(name="PC-003", uuid="uuid-pc-003")
+    return [a1, a2, a3]
+
+
+@pytest.fixture
+def groups(assets, user):
+    from asset.asset_group.models import AssetGroup
+
+    g1 = AssetGroup.objects.create(name="laptops", user=user)
+    g1.assets.set([assets[0], assets[1]])
+    g2 = AssetGroup.objects.create(name="sales", user=user)
+    g2.assets.set([assets[1], assets[2]])
+    return [g1, g2]
+
+
+# row list format produced by the collector / template section
+ROWS = [
+    {
+        "id": "7zip.7zip",
+        "name": "7-Zip",
+        "version": "24.08",
+        "available_version": "",
+        "is_upgradable": False,
+        "source": "winget",
+        "manager": "winget",
+        "scope": "machine",
+        "pm_available": "True",
+        "pm_version": "1.7.0",
+        "error": "",
+    },
+    {
+        "id": "PDF24.PDF24Creator",
+        "name": "PDF24 Creator",
+        "version": "11.15.1",
+        "available_version": "11.20.0",
+        "is_upgradable": True,
+        "source": "winget",
+        "manager": "winget",
+        "scope": "user",
+        "pm_available": "True",
+        "pm_version": "1.7.0",
+        "error": "",
+    },
+]
+
+
+class TestIngestion:
+    def test_ingest_populates_state_and_rows(self, assets):
+        state = ingest_asset(assets[0], rows=ROWS)
+        assert state.pm_available is True
+        assert state.pm_version == "1.7.0"
+        assert state.manager == "winget"
+        assert state.pending_upgrade_count == 1
+        assert PkgInstalled.objects.filter(asset=assets[0]).count() == 2
+        pdf = PkgInstalled.objects.get(
+            asset=assets[0], manager="winget", package_identifier="PDF24.PDF24Creator"
+        )
+        assert pdf.is_upgradable is True
+        assert pdf.available_version == "11.20.0"
+        assert pdf.user_scope_only is True
+
+    def test_ingest_linux_manager_rows(self, assets):
+        rows = [
+            {
+                "id": "vim",
+                "name": "vim",
+                "version": "2:9.1.1230-2",
+                "available_version": "2:9.1.1300-1",
+                "is_upgradable": True,
+                "source": "repo",
+                "manager": "apt",
+                "scope": "machine",
+                "pm_available": "True",
+                "pm_version": "3.0.4",
+                "error": "",
+            }
+        ]
+        state = ingest_asset(assets[1], rows=rows)
+        assert state.manager == "apt"
+        assert state.pm_version == "3.0.4"
+        assert state.pending_upgrade_count == 1
+        assert PkgInstalled.objects.filter(
+            asset=assets[1], manager="apt", package_identifier="vim"
+        ).exists()
+
+    def test_catalog_autodiscovery(self, assets):
+        ingest_asset(assets[0], rows=ROWS)
+        assert PkgPackage.objects.filter(manager="winget", package_id="7zip.7zip").exists()
+        assert PkgPackage.objects.filter(
+            manager="winget", package_id="PDF24.PDF24Creator"
+        ).exists()
+
+    def test_prune_on_rescan(self, assets):
+        ingest_asset(assets[0], rows=ROWS)
+        smaller = [ROWS[0]]
+        ingest_asset(assets[0], rows=smaller)
+        assert PkgInstalled.objects.filter(asset=assets[0]).count() == 1
+
+    def test_unavailable_machine(self, assets):
+        state = ingest_asset(
+            assets[0],
+            rows=[
+                {
+                    "id": "",
+                    "pm_available": "False",
+                    "pm_version": "",
+                    "manager": "apt",
+                    "error": "no supported package manager available",
+                }
+            ],
+        )
+        assert state.pm_available is False
+        assert state.pending_upgrade_count == 0
+
+
+class TestTargetResolution:
+    def test_machine(self, assets):
+        job = create_job("upgrade_all", "", "machine", [assets[0].id, assets[0].id])
+        assert job.asset_ids == [assets[0].id]
+
+    def test_tag(self, assets, groups):
+        job = create_job("upgrade_all", "", "tag", [groups[0].id])
+        assert sorted(job.asset_ids) == sorted([assets[0].id, assets[1].id])
+
+    def test_multi_tag_union_dedup(self, assets, groups):
+        job = create_job(
+            "upgrade_all", "", "multi_tag", [groups[0].id, groups[1].id]
+        )
+        assert sorted(job.asset_ids) == sorted(
+            [a.id for a in assets]
+        )
+        # deduplicated: PC-002 is in both groups
+        assert len(job.asset_ids) == 3
+
+
+class TestRunnerCommand:
+    def test_upgrade_all_command_fits_limit(self, assets):
+        job = create_job("upgrade_all", "", "machine", [assets[0].id])
+        cmd = runner_command(job, "WIN")
+        assert "UpgradeAll" in cmd
+        assert "winget-runner.ps1" in cmd
+        assert len(cmd) <= 200
+        lin_cmd = runner_command(job, "LIN")
+        assert "runner.sh -Mode UpgradeAll" in lin_cmd
+        assert len(lin_cmd) <= 200
+        mac_cmd = runner_command(job, "MAC")
+        assert "brew-runner.sh" in mac_cmd
+        assert len(mac_cmd) <= 200
+
+    def test_close_processes_included(self, assets, db):
+        PkgPackage.objects.create(
+            package_id="PDF24.PDF24Creator",
+            close_before_install=True,
+            process_list="PDF24, pdf24-Printer",
+        )
+        job = create_job("upgrade", "PDF24.PDF24Creator", "machine", [assets[0].id])
+        cmd = runner_command(job, "WIN")
+        assert "-CloseProcesses" in cmd
+        assert "PDF24,pdf24-Printer" in cmd
+        assert len(cmd) <= 200
+
+
+class TestJobPackages:
+    def test_job_creates_package_actions_and_results(self, assets, user):
+        from deployment.action.models import DeploymentAction
+        from deployment.result.models import Result
+        from extensions.pkgmgr.services import build_deployment_packages
+
+        job = create_job(
+            "install", "7zip.7zip", "machine", [assets[0].id, assets[1].id], user=user
+        )
+        # assets carry no osname -> grouped as LIN (documented fallback)
+        packages = build_deployment_packages(job, {"LIN": None})
+        assert len(packages) == 1
+        package = packages[0]
+        assert package.target_os == "LIN"
+        actions = DeploymentAction.objects.filter(package=package).order_by("priority")
+        assert [a.action_type for a in actions] == ["STORE", "EXEC"]
+        # STORE points at the runner destination dir, EXEC at the absolute path
+        assert actions[0].command.endswith("ocs-pkgmgr")
+        assert "runner.sh" in actions[1].command
+        assert "7zip.7zip" in actions[1].command
+        results = Result.objects.filter(package=package)
+        assert results.count() == 2
+        assert all(r.status == 1 for r in results)
+        assert job.status == "assigned"
+        assert package in job.deployment_packages.all()
+
+    def test_multi_os_job_builds_package_per_os(self, assets, user):
+        from asset.inventory_base.models import InventoryBase
+        from deployment.action.models import DeploymentAction
+        from extensions.pkgmgr.services import build_deployment_packages, group_assets_by_os
+
+        # a Windows machine and a Linux machine
+        win = InventoryBase.objects.create(
+            name="PC-WIN", uuid="uuid-pc-win", osname="Microsoft Windows 11 Pro"
+        )
+        lin = InventoryBase.objects.create(
+            name="PC-LIN", uuid="uuid-pc-lin", osname="Debian GNU/Linux"
+        )
+        groups = group_assets_by_os([win.id, lin.id])
+        assert groups["WIN"] == [win.id]
+        assert groups["LIN"] == [lin.id]
+
+        job = create_job(
+            "upgrade_all", "", "machine", [win.id, lin.id], user=user
+        )
+        packages = build_deployment_packages(job, {"WIN": None, "LIN": None})
+        assert sorted(p.target_os for p in packages) == ["LIN", "WIN"]
+        assert job.deployment_packages.count() == 2
+        # each package runs its own OS runner
+        cmds = {
+            p.target_os: DeploymentAction.objects.filter(
+                package=p, action_type="EXEC"
+            ).first().command
+            for p in packages
+        }
+        assert "winget-runner.ps1" in cmds["WIN"]
+        assert "runner.sh" in cmds["LIN"]
+
+    def test_status_aggregation(self, assets, db):
+        job = create_job("upgrade_all", "", "machine", [assets[0].id, assets[1].id])
+        from deployment.result.models import Result
+        from extensions.pkgmgr.services import build_deployment_packages
+
+        packages = build_deployment_packages(job, {"LIN": None})
+        package = packages[0]
+        results = list(Result.objects.filter(package=package))
+        results[0].status = 0  # success
+        results[0].save()
+        assert refresh_job_status(job) == "assigned"  # one still pending
+        results[1].status = 3  # error
+        results[1].save()
+        assert refresh_job_status(job) == "partial"
+
+
+class TestSettings:
+    def test_singleton(self, db):
+        s1 = PkgSettings.load()
+        s2 = PkgSettings.load()
+        assert s1.pk == s2.pk == 1
+
+    def test_scheduler_sync(self, db):
+        from automation.scheduler.models import Scheduler
+        from extensions.pkgmgr.automation_task import TASK_NAME, sync_scheduler_row
+
+        settings = PkgSettings.load()
+        settings.auto_upgrade_enabled = True
+        settings.save()
+        sync_scheduler_row(settings)
+        row = Scheduler.objects.get(name=TASK_NAME)
+        assert row.active is True
+        assert row.is_protected is True
+
+        settings.auto_upgrade_enabled = False
+        settings.save()
+        sync_scheduler_row(settings)
+        row.refresh_from_db()
+        assert row.active is False
+
+
+class TestCleanup:
+    def test_cleanup_removes_stale_terminal_jobs_keeps_fresh(self, db, user, assets):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from deployment.package.models import Package
+        from extensions.pkgmgr.cleanup import cleanup_packages
+        from extensions.pkgmgr.models import PkgJob
+        from extensions.pkgmgr.services import build_deployment_packages
+        from extensions.pkgmgr.views import RUNNER_FILES, _store_script
+
+        def _mk_job(status, age):
+            # build the package first (that sets status="assigned"), then
+            # age the job and put it into the requested terminal state
+            job = PkgJob.objects.create(
+                type="upgrade_all",
+                target_type="machine",
+                target_ids=[assets[0].id],
+                created_by=user,
+                status="pending",
+            )
+            build_deployment_packages(
+                job, {"LIN": _store_script(RUNNER_FILES["LIN"])}
+            )
+            PkgJob.objects.filter(id=job.id).update(
+                status=status,
+                created_at=timezone.now() - timedelta(days=age),
+            )
+            job.refresh_from_db()
+            return job
+
+        # stale done job with package -> cleaned
+        stale = _mk_job("done", 30)
+        stale_pkg_ids = list(
+            stale.deployment_packages.values_list("id", flat=True)
+        )
+        # fresh pending job with package -> kept
+        fresh = _mk_job("assigned", 0)
+        fresh_pkg_ids = list(
+            fresh.deployment_packages.values_list("id", flat=True)
+        )
+        # stale non-terminal job -> kept (still running)
+        running = _mk_job("assigned", 30)
+
+        stats = cleanup_packages(retention_days=14)
+
+        assert not PkgJob.objects.filter(id=stale.id).exists()
+        assert not Package.objects.filter(id__in=stale_pkg_ids).exists()
+        assert PkgJob.objects.filter(id=fresh.id).exists()
+        assert Package.objects.filter(id__in=fresh_pkg_ids).exists()
+        assert PkgJob.objects.filter(id=running.id).exists()
+        assert stats["jobs_deleted"] == 1
+
+    def test_cleanup_never_touches_foreign_packages(self, db, user):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from deployment.package.models import Package
+        from extensions.pkgmgr.cleanup import cleanup_packages
+        from extensions.pkgmgr.models import PkgJob
+
+        foreign = Package.objects.create(
+            name="Not winget", description="manual", target_os="WIN"
+        )
+        Package.objects.filter(id=foreign.id).update(
+            date_created=timezone.now() - timedelta(days=400)
+        )
+        cleanup_packages(retention_days=14)
+        assert Package.objects.filter(id=foreign.id).exists()

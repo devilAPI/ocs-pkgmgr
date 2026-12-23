@@ -1,0 +1,596 @@
+#!/bin/bash
+# tests/test-pkgmgr-linux.sh - fixture tests for the pkgmgr Linux scripts.
+#
+# Runs the real collector.sh / runner.sh against a hermetic fake environment:
+# a temp bin dir with fake package-manager shims plus symlinks for the
+# coreutils the scripts need, a temp cache dir and a temp log dir (env
+# overrides PKG_CACHE_DIR / PKG_LOG_DIR). No root and no real package manager
+# required - the scripts resolve binaries via `command -v`, so the restricted
+# PATH is enough.
+#
+# Run:  bash tests/test-pkgmgr-linux.sh   (from the repo root)
+# Exits non-zero if any check fails.
+
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+COLLECTOR="$ROOT/pkgmgr/backend/pkgmgr/scripts/linux/collector.sh"
+RUNNER="$ROOT/pkgmgr/backend/pkgmgr/scripts/linux/runner.sh"
+
+[ -f "$COLLECTOR" ] || { echo "missing $COLLECTOR" >&2; exit 1; }
+[ -f "$RUNNER" ] || { echo "missing $RUNNER" >&2; exit 1; }
+
+PASS=0 FAIL=0
+ok()  { PASS=$((PASS + 1)); printf '  ok  - %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf 'FAIL  - %s\n' "$1"; }
+
+WORK="$(mktemp -d)" || exit 1
+trap 'rm -rf "$WORK"' EXIT
+
+# tools the scripts need inside the sandbox PATH (deliberately NO managers)
+COREUTILS="bash date find mkdir cat tr awk grep sed sort head tail sleep rm id runuser timeout python3"
+
+new_sandbox() { # $1 sandbox name -> sets SB BIN CACHE LOGS STATE ERRF
+  SB="$WORK/$1"
+  BIN="$SB/bin"; CACHE="$SB/cache"; LOGS="$SB/logs"; STATE="$SB/state"; ERRF="$SB/stderr"
+  mkdir -p "$BIN" "$CACHE" "$LOGS" "$STATE"
+  local t p
+  for t in $COREUTILS; do
+    p="$(command -v "$t" 2>/dev/null)"
+    [ -n "$p" ] && ln -sf "$p" "$BIN/$t"
+  done
+}
+
+fake() { # fake <name>: create an executable shim from stdin
+  local name=$1
+  cat > "$BIN/$name"
+  chmod +x "$BIN/$name"
+}
+
+BUILD_USER=""
+run_collector() {
+  OUT="$(PATH="$BIN" PKG_CACHE_DIR="$CACHE" PKG_LOG_DIR="$LOGS" \
+    PKG_REBOOT_REQUIRED_FILE="$SB/no-reboot" FAKE_STATE="$STATE" \
+    OCS_PKGMGR_BUILD_USER="$BUILD_USER" bash "$COLLECTOR" "$@" 2>"$ERRF")"
+  RC=$?
+}
+
+run_runner() {
+  OUT="$(PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_REBOOT_REQUIRED_FILE="$SB/no-reboot" \
+    FAKE_STATE="$STATE" OCS_PKGMGR_BUILD_USER="$BUILD_USER" bash "$RUNNER" "$@" 2>>"$ERRF")"
+  RC=$?
+}
+
+# assert helpers ------------------------------------------------------------
+pyassert() { # pyassert <python expression over `rows`> <description>
+  local code=$1 desc=$2
+  if printf '%s' "$OUT" | python3 -c "
+import json, sys
+rows = json.load(sys.stdin)
+assert $code
+" 2>/dev/null; then
+    ok "$desc"
+  else
+    bad "$desc"
+  fi
+}
+
+is_single_line_json() { # $1 = output: non-empty, one line, a JSON array
+  [ -n "$1" ] || return 1
+  [ "$(printf '%s\n' "$1" | wc -l)" -eq 1 ] || return 1
+  printf '%s' "$1" | python3 -c 'import json,sys; sys.exit(0 if isinstance(json.load(sys.stdin), list) else 1)' 2>/dev/null
+}
+
+contains() { case "$OUT" in *"$1"*) return 0 ;; esac; return 1; }
+
+calls() { # number of recorded shim invocations for $1
+  local n
+  n=$(grep -c "^$1 " "$STATE/calls.log" 2>/dev/null)
+  echo "${n:-0}"
+}
+
+called() { grep -qF "$1" "$STATE/calls.log" 2>/dev/null; }
+
+# ---------------------------------------------------------------- fake shims
+
+mk_dpkg() {
+  fake dpkg <<'EOF'
+#!/bin/bash
+# fake dpkg: detection target + --compare-versions emulation
+if [ "$1" = "--compare-versions" ]; then
+  a=$2; op=$3; b=$4
+  lt=0; eq=0
+  if [ "$a" = "$b" ]; then eq=1
+  elif [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | sed -n '1p')" = "$a" ]; then lt=1
+  fi
+  if [ "$op" = "lt" ] || [ "$op" = "<<" ]; then [ $lt -eq 1 ] && exit 0; exit 1; fi
+  if [ "$op" = "le" ] || [ "$op" = "<=" ]; then if [ $lt -eq 1 ] || [ $eq -eq 1 ]; then exit 0; fi; exit 1; fi
+  if [ "$op" = "eq" ] || [ "$op" = "=" ]; then [ $eq -eq 1 ] && exit 0; exit 1; fi
+  if [ "$op" = "gt" ] || [ "$op" = ">>" ]; then if [ $lt -eq 0 ] && [ $eq -eq 0 ]; then exit 0; fi; exit 1; fi
+  if [ "$op" = "ge" ] || [ "$op" = ">=" ]; then [ $lt -eq 0 ] && exit 0; exit 1; fi
+  exit 1
+fi
+exit 0
+EOF
+}
+
+mk_dpkg_query() {
+  fake dpkg-query <<'EOF'
+#!/bin/bash
+echo "dpkg-query $*" >> "$FAKE_STATE/calls.log"
+last="${!#}"
+if [ -n "$last" ] && [ "${last:0:1}" != "-" ]; then
+  case "$last" in
+    7zip)    echo "24.08" ;;
+    bash)    echo "5.2.15" ;;
+    firefox) echo "125.0.1" ;;
+    heldpkg) echo "1.0" ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+printf '7zip\t24.08\nbash\t5.2.15\nfirefox\t125.0.1\nheldpkg\t1.0\n'
+exit 0
+EOF
+}
+
+mk_apt_pending() {
+  fake apt <<'EOF'
+#!/bin/bash
+echo "apt $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "list" ]; then
+  echo "Listing..."
+  echo "firefox/jammy-updates 126.0.1 [upgradable from: 125.0.1]"
+  echo "heldpkg/jammy 2.0 [upgradable from: 1.0]"
+  exit 0
+fi
+exit 0
+EOF
+}
+
+mk_apt_none() {
+  fake apt <<'EOF'
+#!/bin/bash
+echo "apt $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "list" ]; then
+  echo "Listing..."
+  exit 0
+fi
+exit 0
+EOF
+}
+
+mk_apt_mark() {
+  fake apt-mark <<'EOF'
+#!/bin/bash
+[ "$1" = "showhold" ] && echo "heldpkg"
+exit 0
+EOF
+}
+
+mk_apt_get() {
+  fake apt-get <<'EOF'
+#!/bin/bash
+echo "apt-get $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "--version" ]; then
+  echo "apt 2.7.14 (amd64)"
+  exit 0
+fi
+echo "Reading package lists... Done"
+echo "Setting up packages ... Done"
+exit 0
+EOF
+}
+
+mk_apt_cache() {
+  fake apt-cache <<'EOF'
+#!/bin/bash
+echo "apt-cache $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "policy" ]; then
+  case "$2" in
+    7zip)    echo "7zip:"; echo "  Installed: 24.08"; echo "  Candidate: 24.09" ;;
+    bash)    echo "bash:"; echo "  Installed: 5.2.15"; echo "  Candidate: 5.2.15" ;;
+    firefox) echo "firefox:"; echo "  Candidate: 126.0.1" ;;
+    heldpkg) echo "heldpkg:"; echo "  Candidate: 2.0" ;;
+    *) echo "N: Unable to locate package $2" >&2; exit 100 ;;
+  esac
+  exit 0
+fi
+exit 1
+EOF
+}
+
+apt_set() { # standard fake apt family (with pending upgrades)
+  mk_dpkg; mk_dpkg_query; mk_apt_pending; mk_apt_mark; mk_apt_get; mk_apt_cache
+}
+
+mk_pacman_basic() {
+  fake pacman <<'EOF'
+#!/bin/bash
+echo "pacman $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  -Qm) exit 0 ;;
+  -Q)  printf 'linux 6.6.0\nfirefox 125.0-1\n'; exit 0 ;;
+  -Q*) printf 'Name : x\nVersion : 125.0-1\n'; exit 0 ;;
+  -Si) case "$2" in
+         firefox) printf 'Repository : core\nVersion : 126.0-1\n'; exit 0 ;;
+         *) echo "error: target not found: $2" >&2; exit 1 ;;
+       esac ;;
+  -S)  echo "error: target not found: ${!#}" >&2; exit 1 ;;
+  --version) echo "Pacman v6.1.0 - libalpm v13.0.0"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_pacman_aur() { # with a foreign (AUR) package "yay-thing"
+  fake pacman <<'EOF'
+#!/bin/bash
+echo "pacman $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  -Qm) printf 'yay-thing 1.0\n'; exit 0 ;;
+  -Q)  printf 'linux 6.6.0\nfirefox 125.0-1\nyay-thing 1.0\n'; exit 0 ;;
+  -Q*) printf 'Name : x\nVersion : 1.0\n'; exit 0 ;;
+  -Si) case "$2" in
+         firefox) printf 'Repository : core\nVersion : 126.0-1\n'; exit 0 ;;
+         *) echo "error: target not found: $2" >&2; exit 1 ;;
+       esac ;;
+  -S)  echo "error: target not found: ${!#}" >&2; exit 1 ;;
+  --version) echo "Pacman v6.1.0 - libalpm v13.0.0"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_checkupdates() {
+  fake checkupdates <<'EOF'
+#!/bin/bash
+echo "checkupdates $*" >> "$FAKE_STATE/calls.log"
+echo "firefox 125.0-1 -> 126.0-1"
+exit 0
+EOF
+}
+
+mk_yay() {
+  fake yay <<'EOF'
+#!/bin/bash
+echo "yay $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  -Qua) echo "yay-thing 1.0 -> 1.1"; exit 0 ;;
+  -Ss)  echo "aur/yay-thing 1.1-1 (+0|-1)"; exit 0 ;;
+  -S)   echo "resolving dependencies..."; echo "Installing yay-thing 1.1-1"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_flatpak() {
+  fake flatpak <<'EOF'
+#!/bin/bash
+echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Flatpak 1.14.7"; exit 0 ;;
+  list)
+    case " $* " in
+      *' --user '*)
+        # the duplicate firefox here must be skipped (system wins)
+        printf 'org.mozilla.firefox\tFirefox\t125.0.1\tflathub\norg.gnome.Calculator\tCalculator\t46.0\tflathub\n'
+        ;;
+      *) printf 'org.mozilla.firefox\tFirefox\t125.0.1\tflathub\n' ;;
+    esac
+    exit 0 ;;
+  update)
+    case " $* " in
+      *' --dry-run '*)
+        printf '\tID\tArch\tBranch\tRemote\tDownload\n'
+        printf '\t1.)\torg.mozilla.firefox\tx86_64\tstable\tflathub\t< 141.5 MB\n'
+        ;;
+      *) echo "Updating org.mozilla.firefox" ;;
+    esac
+    exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_flatpak_weird() { # app name containing double quotes (manual escaping)
+  fake flatpak <<'EOF'
+#!/bin/bash
+echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Flatpak 1.14.7"; exit 0 ;;
+  list)
+    case " $* " in *' --user '*) exit 0 ;; esac
+    printf 'org.example.Weird\tWeird "Quotes" App\t1.0\tflathub\n'
+    exit 0 ;;
+  update) exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_snap() {
+  fake snap <<'EOF'
+#!/bin/bash
+echo "snap $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  version) echo "snap    2.62.0"; exit 0 ;;
+  list)
+    if [ "$#" -gt 1 ]; then
+      case "$2" in
+        firefox) printf 'Name    Version   Rev  Tracking       Publisher   Notes\nfirefox 125.0.1   4032 latest/stable  mozilla+    -\n' ;;
+        *) exit 1 ;;
+      esac
+      exit 0
+    fi
+    cat <<'SNAPLIST'
+Name           Version    Rev   Tracking       Publisher   Notes
+firefox        125.0.1    4032  latest/stable  mozilla+    -
+core20         20240408   2105  latest/stable  canonical+  -
+snapd          2.62       2141  latest/stable  snapd+       snapd
+bare           1.0        5     latest/stable  canonical+  base
+gnome-42-2208  0.1        123   latest/stable  canonical+  -
+SNAPLIST
+    exit 0 ;;
+  refresh)
+    if [ "$2" = "--list" ]; then
+      printf 'Name     Version  Rev   Publisher  Notes\nfirefox  126.0    4032  mozilla+   -\n'
+      exit 0
+    fi
+    echo "snap refresh: downloading firefox 126.0"
+    exec sleep 300 ;;
+  info)
+    case "$2" in firefox) echo "name: firefox"; exit 0 ;; esac
+    exit 1 ;;
+  install) echo "snap install: done"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_rpm() {
+  fake rpm <<'EOF'
+#!/bin/bash
+echo "rpm $*" >> "$FAKE_STATE/calls.log"
+if [ "$1" = "-qa" ]; then
+  printf 'firefox\t126.0-1.fc40\n'
+  exit 0
+fi
+if [ "$1" = "-q" ]; then
+  case "${!#}" in firefox) echo "125.0-1.fc40"; exit 0 ;; esac
+  exit 1
+fi
+exit 0
+EOF
+}
+
+mk_dnf() {
+  fake dnf <<'EOF'
+#!/bin/bash
+echo "dnf $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "4.18.1"; exit 0 ;;
+  -q) printf 'firefox.x86_64 127.0-1.fc40 updates\n'; exit 100 ;;
+  info)
+    case "$2" in
+      firefox) echo "Version      : 127.0-1.fc40"; exit 0 ;;
+    esac
+    exit 1 ;;
+  -y) echo "upgrading..."; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_pkg() {
+  fake pkg <<'EOF'
+#!/bin/bash
+echo "pkg $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "1.21.3"; exit 0 ;;
+  query)
+    case "$*" in *%n*) printf 'pkgapp\t1.0\n' ;; *) echo "1.0" ;; esac
+    exit 0 ;;
+  rquery) echo "1.1"; exit 0 ;;
+  upgrade) printf 'The following 1 package(s) will be affected:\nInstalled packages to be UPGRADED:\n\tpkgapp: 1.0 -> 1.1\n'; exit 0 ;;
+  info)
+    case "$2" in pkgapp) exit 0 ;; esac
+    exit 1 ;;
+  install) echo "Installing pkgapp-1.1"; exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_systemctl() {
+  fake systemctl <<'EOF'
+#!/bin/bash
+echo "systemctl $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  is-active) exit 3 ;;   # inactive (also for nonexistent services)
+  stop|kill)
+    case "$2" in svc-a|svc-b) exit 0 ;; esac
+    exit 5   # nonexistent service - must never be an error for the runner
+    ;;
+esac
+exit 0
+EOF
+}
+
+# -------------------------------------------------------------------- checks
+
+echo '== 0. script syntax =='
+if bash -n "$COLLECTOR"; then ok 'collector.sh passes bash -n'; else bad 'collector.sh bash -n'; fi
+if bash -n "$RUNNER"; then ok 'runner.sh passes bash -n'; else bad 'runner.sh bash -n'; fi
+if bash -n "$0"; then ok 'test script passes bash -n'; else bad 'test script bash -n'; fi
+
+echo '== 1. no managers: one state-only row =='
+new_sandbox c1
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if [ ! -s "$ERRF" ]; then ok 'collector writes nothing to stderr'; else bad 'collector wrote to stderr'; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert 'len(rows) == 1' 'one state-only row'
+pyassert "rows[0]['id'] == '' and rows[0]['name'] == '' and rows[0]['version'] == '' and rows[0]['available_version'] == ''" 'state-only row has empty id/name/version/available_version'
+pyassert "rows[0]['pm_available'] is False and rows[0]['is_upgradable'] is False" 'state-only row: pm_available=false, is_upgradable=false'
+pyassert "sorted(rows[0].keys()) == sorted(['id','name','version','available_version','is_upgradable','source','manager','scope','pm_available','pm_version','error'])" 'row has exactly the 11 schema keys'
+
+echo '== 2. fake apt: rows, upgradable version, held package =='
+new_sandbox c2
+apt_set
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert 'len(rows) == 4' 'four dpkg packages reported'
+pyassert "all(r['manager'] == 'apt' and r['source'] == 'repo' and r['scope'] == 'machine' for r in rows)" 'all rows have manager=apt source=repo'
+pyassert "len([r for r in rows if r['id'] == 'firefox']) == 1 and [r for r in rows if r['id'] == 'firefox'][0]['available_version'] == '126.0.1' and [r for r in rows if r['id'] == 'firefox'][0]['is_upgradable'] is True" 'firefox row: upgradable with available_version 126.0.1'
+pyassert "len([r for r in rows if r['id'] == 'heldpkg']) == 1 and [r for r in rows if r['id'] == 'heldpkg'][0]['is_upgradable'] is False and [r for r in rows if r['id'] == 'heldpkg'][0]['available_version'] == ''" 'held package NOT upgradable'
+pyassert "rows[0]['pm_available'] is True and rows[0]['pm_version'] == '2.7.14'" 'pm_available=true, pm_version from primary manager (apt)'
+pyassert "list(rows[0].keys()) == ['id','name','version','available_version','is_upgradable','source','manager','scope','pm_available','pm_version','error']" 'row keys in exact schema order'
+
+echo '== 3. pacman + flatpak + snap together =='
+new_sandbox c3
+mk_pacman_basic; mk_checkupdates; mk_flatpak; mk_snap
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert "any(r['id'] == 'firefox' and r['manager'] == 'pacman' and r['source'] == 'repo' and r['is_upgradable'] is True and r['available_version'] == '126.0-1' for r in rows)" 'pacman row with manager=pacman source=repo and new version'
+pyassert "any(r['id'] == 'org.mozilla.firefox' and r['manager'] == 'flatpak' and r['source'] == 'flathub' and r['scope'] == 'machine' and r['is_upgradable'] is True for r in rows)" 'flatpak system row with source=flathub, upgradable'
+pyassert "sum(1 for r in rows if r['id'] == 'org.mozilla.firefox') == 1" 'duplicate user-install flatpak skipped (one row)'
+pyassert "any(r['id'] == 'org.gnome.Calculator' and r['manager'] == 'flatpak' and r['scope'] == 'user' for r in rows)" 'flatpak user install tagged scope=user'
+pyassert "any(r['id'] == 'firefox' and r['manager'] == 'snap' and r['source'] == 'snap' and r['available_version'] == '126.0' and r['is_upgradable'] is True for r in rows)" 'snap row with manager=snap source=snap and new version'
+pyassert "not any(r['id'] in ('core20', 'snapd', 'bare', 'gnome-42-2208') for r in rows)" 'snapd infrastructure snaps skipped'
+pyassert "rows[0]['pm_available'] is True and rows[0]['pm_version'] == '6.1.0'" 'pm_version from pacman (highest priority present)'
+pyassert "not any(r['manager'] == 'apt' for r in rows)" 'no apt rows without apt'
+
+echo '== 4. pacman AUR pending (yay + OCS_PKGMGR_BUILD_USER) =='
+new_sandbox c4
+mk_pacman_aur; mk_checkupdates; mk_yay
+BUILD_USER=builder
+run_collector
+BUILD_USER=""
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+pyassert "any(r['id'] == 'yay-thing' and r['source'] == 'aur' and r['is_upgradable'] is True and r['available_version'] == '1.1' for r in rows)" 'AUR row with source=aur and pending version'
+if called 'yay -Qua'; then ok 'yay -Qua invoked for AUR detection'; else bad 'yay -Qua invoked for AUR detection'; fi
+new_sandbox c4b
+mk_pacman_aur; mk_checkupdates; mk_yay
+run_collector
+pyassert "any(r['id'] == 'yay-thing' and r['source'] == 'aur' and r['is_upgradable'] is False for r in rows)" 'without build user: AUR package not upgradable'
+pyassert "rows[0]['error'] == ''" 'no error when OCS_PKGMGR_BUILD_USER is unset'
+if ! called 'yay'; then ok 'yay NOT invoked without OCS_PKGMGR_BUILD_USER'; else bad 'yay NOT invoked without OCS_PKGMGR_BUILD_USER'; fi
+
+echo '== 5. cache: identical output, no re-scan =='
+new_sandbox c5
+apt_set
+run_collector
+OUT1="$OUT"
+if [ $RC -eq 0 ]; then ok 'first scan exits 0'; else bad "first scan exit $RC"; fi
+if [ "$(calls dpkg-query)" -eq 1 ]; then ok 'first scan invoked dpkg-query once'; else bad "first scan dpkg-query call count $(calls dpkg-query)"; fi
+if [ -f "$CACHE/last-scan.json" ]; then ok 'scan cached to last-scan.json'; else bad 'scan cached to last-scan.json'; fi
+run_collector
+if [ "$OUT" = "$OUT1" ]; then ok 'second run returns identical output'; else bad 'second run returns identical output'; fi
+if [ "$(calls dpkg-query)" -eq 1 ]; then ok 'cache hit: dpkg-query NOT invoked again'; else bad "cache hit: dpkg-query called $(calls dpkg-query) times"; fi
+
+echo '== 6. runner Install with fake apt =='
+new_sandbox c6
+apt_set
+run_runner -Mode Install -PackageId 7zip
+if [ $RC -eq 0 ]; then ok 'Install exits 0'; else bad "Install exit $RC"; fi
+if contains 'SUCCESS'; then ok 'Install prints SUCCESS'; else bad "Install output: $OUT"; fi
+if called 'apt-get -y install 7zip'; then ok 'apt-get called with -y install <id>'; else bad 'apt-get called with -y install <id>'; fi
+if [ ! -s "$ERRF" ]; then ok 'runner writes nothing to stdout but the summary'; else bad 'unexpected runner output'; fi
+
+echo '== 7. runner UpgradeAll with no pending updates =='
+new_sandbox c7
+mk_dpkg; mk_dpkg_query; mk_apt_none; mk_apt_mark; mk_apt_get; mk_apt_cache
+run_runner -Mode UpgradeAll
+if [ $RC -eq 0 ]; then ok 'UpgradeAll exits 0'; else bad "UpgradeAll exit $RC"; fi
+if [ "$OUT" = "ALREADY-UP-TO-DATE" ]; then ok 'prints ALREADY-UP-TO-DATE'; else bad "UpgradeAll output: $OUT"; fi
+if ! called 'dist-upgrade'; then ok 'no upgrade performed'; else bad 'dist-upgrade performed despite no pending updates'; fi
+
+echo '== 8. runner with unknown package id =='
+new_sandbox c8
+apt_set
+run_runner -Mode Install -PackageId no-such-package
+if [ $RC -eq 1 ]; then ok 'unknown package exits 1'; else bad "unknown package exit $RC"; fi
+if contains 'FAILURE exit=1'; then ok 'prints FAILURE exit=1'; else bad "unknown package output: $OUT"; fi
+
+echo '== 9. runner with no managers at all =='
+new_sandbox c9
+run_runner -Mode UpgradeAll
+if [ $RC -eq 2 ]; then ok 'no managers exits 2'; else bad "no managers exit $RC"; fi
+if contains 'FAILURE exit=2'; then ok 'prints FAILURE exit=2'; else bad "no managers output: $OUT"; fi
+
+echo '== 10. timeout kills a hung refresh =='
+new_sandbox c10
+mk_snap
+T0=$(date +%s)
+run_runner -Mode UpgradeAll -Manager snap -TimeoutSeconds 2
+T1=$(date +%s)
+if [ $RC -eq 1 ]; then ok 'hung refresh exits 1'; else bad "hung refresh exit $RC"; fi
+if contains 'FAILURE exit=124'; then ok 'prints FAILURE exit=124 (timeout)'; else bad "hung refresh output: $OUT"; fi
+if [ $((T1 - T0)) -le 5 ]; then ok "finished within 5s wall clock (took $((T1 - T0))s)"; else bad "timeout not enforced, took $((T1 - T0))s"; fi
+
+echo '== 11. runner -StopServices (nonexistent service never an error) =='
+new_sandbox c11
+apt_set
+mk_systemctl
+run_runner -Mode Install -PackageId 7zip -StopServices svc-a,does-not-exist
+if [ $RC -eq 0 ]; then ok 'Install with StopServices exits 0'; else bad "Install with StopServices exit $RC"; fi
+if contains 'SUCCESS'; then ok 'prints SUCCESS despite nonexistent service'; else bad "StopServices output: $OUT"; fi
+if called 'systemctl stop svc-a' && called 'systemctl stop does-not-exist' && called 'systemctl kill svc-a'; then
+  ok 'both services stopped+killed'
+else
+  bad 'both services stopped+killed'
+fi
+
+echo '== 12. dnf + pkg rows (beta managers) =='
+new_sandbox c12
+mk_rpm; mk_dnf; mk_pkg
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+pyassert "any(r['id'] == 'firefox' and r['manager'] == 'dnf' and r['source'] == 'repo' and r['available_version'] == '127.0-1.fc40' and r['is_upgradable'] is True for r in rows)" 'dnf row with pending version'
+pyassert "any(r['id'] == 'pkgapp' and r['manager'] == 'pkg' and r['available_version'] == '1.1' and r['is_upgradable'] is True for r in rows)" 'pkg row with pending version'
+pyassert "rows[0]['pm_version'] == '4.18.1'" 'pm_version from dnf (beats pkg)'
+
+echo '== 13. runner AUR install via yay =='
+new_sandbox c13
+mk_pacman_aur; mk_checkupdates; mk_yay
+BUILD_USER=builder
+run_runner -Mode Install -PackageId yay-thing
+BUILD_USER=""
+if [ $RC -eq 0 ]; then ok 'AUR install exits 0'; else bad "AUR install exit $RC"; fi
+if contains 'SUCCESS'; then ok 'prints SUCCESS'; else bad "AUR install output: $OUT"; fi
+if called 'yay -S --noconfirm --needed yay-thing'; then ok 'install retried via yay'; else bad 'install retried via yay'; fi
+new_sandbox c13b
+mk_pacman_aur; mk_checkupdates
+run_runner -Mode Install -PackageId yay-thing
+if [ $RC -eq 1 ]; then ok 'AUR install without build user exits 1'; else bad "AUR install without build user exit $RC"; fi
+if contains 'FAILURE'; then ok 'prints FAILURE'; else bad "AUR without build user output: $OUT"; fi
+
+echo '== 14. manual JSON escaping without python3 =='
+new_sandbox c14
+mk_flatpak_weird
+rm -f "$BIN/python3"
+run_collector
+if [ $RC -eq 0 ]; then ok 'collector exits 0 without python3'; else bad "collector exit $RC without python3"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON (manual escaping)'; else bad 'output is single-line JSON (manual escaping)'; fi
+pyassert "any(r['id'] == 'org.example.Weird' and r['name'] == 'Weird \"Quotes\" App' for r in rows)" 'quoted app name round-trips through manual escaping'
+
+echo '== 15. runner idempotency and log retention =='
+new_sandbox c15
+apt_set
+run_runner -Mode Upgrade -PackageId bash
+if [ $RC -eq 0 ]; then ok 'Upgrade of satisfied package exits 0'; else bad "Upgrade of satisfied package exit $RC"; fi
+if [ "$OUT" = "ALREADY-SATISFIED: bash" ]; then ok 'prints ALREADY-SATISFIED: bash'; else bad "idempotent upgrade output: $OUT"; fi
+if ! called 'apt-get install -y --only-upgrade bash'; then ok 'no apt-get upgrade performed'; else bad 'apt-get upgrade performed on satisfied package'; fi
+touch "$LOGS/pkgmgr-action-20200101-000000.log"
+touch -d '40 days ago' "$LOGS/pkgmgr-action-20200101-000000.log"
+run_runner -Mode Install -PackageId 7zip
+if [ ! -e "$LOGS/pkgmgr-action-20200101-000000.log" ]; then ok 'old action log purged'; else bad 'old action log purged'; fi
+if ls "$LOGS"/pkgmgr-action-*.log >/dev/null 2>&1; then ok 'fresh action log written'; else bad 'fresh action log written'; fi
+
+# -------------------------------------------------------------------- summary
+echo
+echo "$PASS passed, $FAIL failed"
+[ $FAIL -eq 0 ]
