@@ -1,13 +1,13 @@
-"""Ingestion of the agent's Winget template section into winget tables.
+"""Ingestion of the agent's PkgMgr template sections into pkgmgr tables.
 
-The Dart agent runs the Template section "Winget" (a PowerShell command with
-JSON output) and PUTs the rows as `template_inventory` data; the server
-creates one asset.InventorySection row per package with one InventoryField
-per template field (PACKAGE_ID, NAME, VERSION, AVAILABLE_VERSION,
-IS_UPGRADABLE, SCOPE, WINGET_AVAILABLE, WINGET_VERSION, ERROR). Machine-level
-state is repeated on every row by the collector (see
-Invoke-WingetInventory.ps1). This module turns those rows into
-PkgMachineState + PkgInstalled entries.
+The Dart agent runs the Template sections "PkgMgr WIN" (PowerShell),
+"PkgMgr LIN" / "PkgMgr MAC" (bash) - JSON output - and PUTs the rows as
+`template_inventory` data; the server creates one asset.InventorySection
+row per package with one InventoryField per template field (PACKAGE_ID,
+NAME, VERSION, AVAILABLE_VERSION, IS_UPGRADABLE, SOURCE, MANAGER, SCOPE,
+PM_AVAILABLE, PM_VERSION, ERROR). Machine-level state is repeated on
+every row by the collectors (scripts/win, scripts/linux, scripts/macos).
+This module turns those rows into PkgMachineState + PkgInstalled entries.
 """
 
 import logging
