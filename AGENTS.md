@@ -1,42 +1,33 @@
 # AGENTS.md — working on the pkgmgr OCS v3 extension
 
-You are one of **two AI agents** sharing this repository and the same OCS test
-installation (the rig). Read this fully before touching anything. Most rules
-below exist so the two of you do not overwrite each other's work.
-
-## What this repo is
-
-The `pkgmgr/` folder is a self-contained OCS Inventory v3 **extension**
-(Django backend + Vue frontend) providing multi-provider package management:
+This repo contains **one** OCS Inventory v3 extension: `pkgmgr/`
+(Django backend + Vue frontend), providing multi-provider package management:
 winget / apt / pacman+yay / flatpak / snap (stable), dnf / pkg / brew (beta).
 Never modify OCS core — everything is extension code.
 
-- `pkgmgr/backend/pkgmgr/` — Django app (models, views, services, migrations,
-  scripts: collector/runner/repo-add per OS)
+**A second agent works on a DIFFERENT extension (windows-update) in its own
+repo against the same test rig.** The shared-rig rules that keep the two
+extensions from stepping on each other live in `/home/felix/ocs-test/RIG.md`
+— read that file too. Short version: stay inside the pkgmgr namespace
+(`extensions/pkgmgr/`, `public/extensions/pkgmgr/`, `PkgMgr ...` package
+names, `pkgmgr` client folders, `pkgmgr_*` DB tables), never touch the other
+extension's files or rows, and expect an agent run to execute the other
+extension's pending packages as well.
+
+## Repo layout
+
+- `pkgmgr/backend/pkgmgr/` — Django app (models, views, services,
+  migrations, scripts: collector/runner/repo-add per OS)
 - `pkgmgr/frontend/pkgmgr/` — Vue module (components, locales en/fr/de)
-- `tests/` — fixture-based suites (run them from the repo root, no root/VM
-  needed)
-
-## The rig (shared test installation — TREAT AS PRODUCTION)
-
-| Target | Access | Notes |
-|---|---|---|
-| OCS server (Debian LXC `ocs-debian`) | `ssh root@192.168.122.50` (key auth) | backend source `/opt/ocs-backend`, venv `/opt/venv`, `source /root/env.sh` before any manage.py/pytest command |
-| Deployed extension on the server | `/opt/ocs-backend/extensions/pkgmgr/` | mirror of `pkgmgr/backend/pkgmgr/` (plus `scripts/`) |
-| API | `http://192.168.122.50:8000`, token in `/home/felix/ocs-test/token.txt` | `Authorization: Token <token>` |
-| Django dev server | `:8000`, started as `nohup /opt/venv/bin/python [m]anage.py runserver 0.0.0.0:8000 >/var/log/ocs-runserver.log 2>&1 &` from `/opt/ocs-backend` | auto-reloads on file change; if you must restart, kill and start in SEPARATE ssh invocations |
-| Console UI (vite dev) | `http://localhost:5173/ocsreports/`, <console credentials> | MUST run with `npm run dev -- --port 5173` from `vendor/OCSInventory-Server-Frontend-Rework/` (default port 3000 breaks everything that points at 5173) |
-| Frontend deploy | copy changed `components/*.js` + `locales/*.json` to `vendor/OCSInventory-Server-Frontend-Rework/public/extensions/pkgmgr/{components,locales}/` | the browser loads extensions from there, NOT from `pkgmgr/frontend/` |
-| Win11 VM `felix-vm` (asset 3) | `ssh felix@192.168.122.49`, non-interactive auth via `SSH_ASKPASS=/home/felix/ocs-test/askpass.sh SSH_ASKPASS_REQUIRE=force` | winget collector/runner live in `C:\ProgramData\OCSInventory\pkgmgr\`, agent: `"C:\Program Files\OCS Inventory Agent\ocsinventory-agent.exe"` |
-| This host (CachyOS, asset 5) | you are on it | agent `ocsinventory-cli`, scripts in `/usr/local/lib/ocs-pkgmgr/` (needs sudo, password in the askpass script above) |
-| LXC agent (asset 4) | on the LXC: `ocsinventory-cli`, config `/etc/ocsinventory-agent/config.json` | apt + snap + flatpak test machine |
+- `tests/` — fixture-based suites (run from the repo root, no root/VM needed)
+- `AGENTS.md` — this file
 
 ## Verify before you say something works
 
 ```bash
 bash tests/test-pkgmgr-linux.sh        # provider scripts (225 checks)
 bash tests/test-pkgmgr-repos.sh       # repo registration (103; pwsh adds win checks)
-bash tests/test-pkgmgr-macos.sh        # brew/macos runner (108)
+bash tests/test-pkgmgr-macos.sh       # brew/macos runner (108)
 bash tests/test-pkgmgr-win.ps1         # winget runner (74; needs pwsh)
 # backend, on the rig:
 ssh root@192.168.122.50 "source /root/env.sh && cd /opt/ocs-backend && /opt/venv/bin/python -m pytest extensions/pkgmgr -q"
@@ -53,67 +44,13 @@ Conventions that matter:
 - Custom DRF action paths must be registered before `path("", include(...))`
   in urls.py, or the router detail route swallows them.
 - Job statuses only refresh via `POST /pkgmgr/jobs/<id>/refresh/`.
+- The frontend save path uses `generic.patch` (the core generic client has
+  no `put`).
 
-## ⚠️ Two-agent coordination protocol
+## ⚠️ Working tree discipline (within this repo)
 
-You are not alone. Another agent is actively working in this repo and on the
-rig. Breaking the following rules WILL destroy the other agent's work.
-
-### 1. Git: never share a working tree
-
-- Work in your **own git worktree or clone**, never in another agent's
-  checkout. Create it with:
-  `git worktree add ../ocs-pkgmgr-<yourname> -b <yourname>/<topic>`
-- One branch per agent. Merge to master only with clean, compiling,
-  tested commits — re-read `git log --oneline -5` and rebase onto master
-  first if the other agent landed commits.
-- **Before every commit, run `git status` and `git diff --stat`.** Add only
-  the files YOU changed (`git add <paths>`), never `git add -A` in a tree
-  that may contain someone else's in-progress edits.
-- Commit early and often — uncommitted work sitting in a shared tree is the
-  #1 way to get clobbered.
-
-### 2. Deploy to the rig: commit first, then deploy, and announce it
-
-`/opt/ocs-backend/extensions/pkgmgr/` and the vite `public/extensions/pkgmgr/`
-folder are **shared mutable state**. Both agents deploy there.
-
-- Deploy only files that are **committed** (so the other agent can see what
-  changed and re-deploy if needed).
-- Before deploying, `ssh root@192.168.122.50 "ls -la --time-style=+%H:%M /opt/ocs-backend/extensions/pkgmgr/*.py"` — if a file's mtime is newer than
-  your last deploy, the other agent deployed something; make sure you have
-  their committed version locally (`git pull`) or you will roll them back.
-- After a backend deploy, give the dev server ~5s to autoreload; only restart
-  it (kill + start, separate invocations) if a url-table module changed —
-  and know that a restart interrupts the other agent's in-flight request.
-
-### 3. Shared resources: check before you mutate
-
-- **The OCS database** (assets, jobs, deployment packages, settings): never
-  bulk-delete or "clean up" rows that you did not create yourself. Test
-  jobs/results are used as regression evidence.
-- **Settings singleton** (`/pkgmgr/settings/`): if you change defaults for
-  testing (e.g. grace period, disabled providers), restore them after.
-- **Index files** (`media/pkgmgr/winget-index.json`, `brew-index.json`):
-  regenerating is fine, but it takes ~10s and hammers the disk — don't do it
-  in a loop.
-- **The vite dev server**: if it's down, restart it exactly as described
-  above (port 5173). If it's running, leave it alone — the other agent's
-  Playwright tests point at it.
-- **Migrations**: coordinate — generate, deploy, and commit a migration as
-  one atomic step; never leave the rig's migrations dir ahead of git.
-
-### 4. Division of labor
-
-Touch only what your task needs. The other agent is likely working on
-adjacent areas (`services.py`, `views.py`, dashboard/settings/search
-components are the hot files — if your task and theirs meet there, work
-sequentially: pull their commit, then build on it). When in doubt, smaller
-diffs win.
-
-### 5. Leave traces
-
-- Every deploy or rig mutation should be followed by a git commit whose
-  message says what was deployed and how it was verified.
-- If you hit a broken state you cannot fix (server down, migration mess),
-  say so in your final report instead of silently patching around it.
+If more than one agent ever works in THIS repo, each uses its own git
+worktree/branch (`git worktree add ../ocs-pkgmgr-<name> -b <name>/<topic>`),
+adds only files it changed (check `git status` / `git diff --stat` before
+every commit — never blind `git add -A` in a possibly dirty tree), commits
+before deploying to the rig, and rebases onto master before merging.
