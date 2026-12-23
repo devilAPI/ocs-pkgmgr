@@ -101,6 +101,7 @@ def _bulk_create_results(rows):
 # drifting command-line regex in this module.
 
 WIN_RUNNER_PATH = r"C:\ProgramData\OCSInventory\pkgmgr\winget-runner.ps1"
+WIN_BREW_RUNNER_PATH = r"C:\ProgramData\OCSInventory\pkgmgr\brew-runner.ps1"
 WIN_STAGE_DIR = r"C:\ProgramData\OCSInventory\pkgmgr"
 LIN_RUNNER_PATH = "/usr/local/lib/ocs-pkgmgr/runner.sh"
 LIN_STAGE_DIR = "/usr/local/lib/ocs-pkgmgr"
@@ -274,12 +275,10 @@ def group_assets_by_os(asset_ids):
         osname = (assets[asset_id].osname or "").lower()
         asset_managers = managers.get(asset_id, set())
         if "windows" in osname:
-            if "brew" in asset_managers:
-                raise UnknownOSError(
-                    f"brew on Windows is unsupported for asset {asset_id}; "
-                    "no Windows brew runner exists"
-                )
-            if asset_managers - {"winget"}:
+            # Homebrew on Windows is provided explicitly through WSL2.  The
+            # collector reports it only when the per-user distro is usable;
+            # blank-manager Windows jobs remain winget-only.
+            if asset_managers - {"winget", "brew"}:
                 raise UnknownOSError(
                     f"unsupported provider/OS combination for Windows asset {asset_id}"
                 )
@@ -321,8 +320,8 @@ def _ensure_manager_os_compatible(manager, os_key):
         return
     if manager == "winget" and os_key != OS_WIN:
         raise ValueError(f"{manager} on {os_key} is an unsupported provider/OS combination")
-    if manager == "brew" and os_key == OS_WIN:
-        raise ValueError("brew on Windows is unsupported (no Windows brew runner)")
+    # brew is supported on Linux/macOS and on Windows through the explicit
+    # WSL2 runner.  Other providers remain Linux-only.
     if manager not in ("winget", "brew") and os_key != OS_LIN:
         raise ValueError(f"{manager} on {os_key} is an unsupported provider/OS combination")
 
@@ -487,20 +486,22 @@ def _runner_command(job, os_key, close, settings_obj):
         "reinstall": "Reinstall",
     }[job.type]
     if os_key == OS_WIN:
+        if job.manager not in ("", "winget", "brew"):
+            raise ValueError("Windows jobs require winget or explicit WSL2 brew")
+        # Blank-manager Windows jobs intentionally retain the original
+        # winget-only behavior.  Brew must be explicit so its per-user WSL2
+        # runner is never selected accidentally for a winget package.
+        runner = WIN_BREW_RUNNER_PATH if job.manager == "brew" else WIN_RUNNER_PATH
         parts = [
             "powershell",
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            WIN_RUNNER_PATH,
+            runner,
             "-Mode",
             mode,
         ]
         stop_flag = "-CloseProcesses"
-        if job.manager == "brew":
-            raise ValueError("brew on Windows is unsupported (no Windows brew runner)")
-        if job.manager and job.manager != "winget":
-            raise ValueError("Windows jobs require the winget manager")
     else:
         runner = MAC_RUNNER_PATH if os_key == OS_MAC else LIN_RUNNER_PATH
         parts = ["/bin/bash", runner, "-Mode", mode]
@@ -561,6 +562,20 @@ RUNNER_FILES = {
     OS_LIN: "linux/runner.sh",
     OS_MAC: "macos/brew-runner.sh",
 }
+WIN_BREW_RUNNER_FILE = "win/brew-runner.ps1"
+
+
+def runner_file_for_manager(manager, os_key):
+    """Return the staged runner for an explicit manager and target OS."""
+    if os_key not in RUNNER_FILES:
+        raise ValueError("unknown runner OS")
+    if os_key == OS_WIN and manager == "brew":
+        return WIN_BREW_RUNNER_FILE
+    return RUNNER_FILES[os_key]
+
+
+def runner_file_for(job, os_key):
+    return runner_file_for_manager(job.manager, os_key)
 
 
 def prepare_job_build(
@@ -621,13 +636,13 @@ def prepare_job_build(
     }
 
 
-def runner_entries_for(asset_ids):
+def runner_entries_for(asset_ids, manager=""):
     """Store only the runner files needed by the validated OS groups."""
 
     groups = group_assets_by_os(asset_ids)
     return {
-        os_key: _store_script(file_name)
-        for os_key, file_name in RUNNER_FILES.items()
+        os_key: _store_script(runner_file_for_manager(manager, os_key))
+        for os_key in RUNNER_FILES
         if groups.get(os_key)
     }
 
@@ -659,7 +674,7 @@ def build_deployment_packages(
     for os_key, os_asset_ids in groups.items():
         if not os_asset_ids:
             continue
-        runner_file_name = OS_RUNNER_FILES[os_key]
+        runner_file_name = runner_file_for(job, os_key)
         file_entry = file_entries[os_key]
         # Core Package.name and Result.name are both VARCHAR(128).  Do not
         # put an arbitrary-length package id in either field.

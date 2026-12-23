@@ -205,7 +205,7 @@ def _run_auto_upgrade_locked(settings, asset_ids=None):
                 # Preflight every command before storing scripts or inserting
                 # packages.  The same reviewed close map is passed to build.
                 context = prepare_job_build(job)
-                files = runner_entries_for(job.asset_ids)
+                files = runner_entries_for(job.asset_ids, manager=job.manager)
                 build_deployment_packages(
                     job,
                     files,

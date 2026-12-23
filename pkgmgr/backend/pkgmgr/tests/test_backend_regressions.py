@@ -488,7 +488,7 @@ def test_machine_scope_automation_creates_only_scoped_per_manager_job(assets, mo
         )
     monkeypatch.setattr(ingestion, "ingest_all_stale", lambda *args, **kwargs: 0)
     monkeypatch.setattr(ingestion, "prune_stale", lambda *args, **kwargs: 0)
-    monkeypatch.setattr(services, "runner_entries_for", lambda ids: {"LIN": None})
+    monkeypatch.setattr(services, "runner_entries_for", lambda ids, manager="": {"LIN": None})
     monkeypatch.setattr(
         cleanup,
         "cleanup_packages",
@@ -792,15 +792,46 @@ def test_arch_rollout_description_and_response_require_full_syu(assets, user, ap
     assert "partial upgrade" in package.description
 
 
-def test_brew_windows_is_explicitly_unsupported(db):
-    from extensions.pkgmgr.services import group_assets_by_os
+def test_brew_windows_uses_only_the_explicit_wsl_runner(db):
+    from extensions.pkgmgr.services import (
+        OS_WIN,
+        group_assets_by_os,
+        runner_command,
+        runner_file_for_manager,
+    )
 
     asset = InventoryBase.objects.create(
         name="windows-brew", uuid="windows-brew", osname="Microsoft Windows 11"
     )
     PkgMachineState.objects.create(asset=asset, manager="brew", pm_available=True)
-    with pytest.raises(ValueError, match="unsupported"):
-        group_assets_by_os([asset.id])
+    assert group_assets_by_os([asset.id])[OS_WIN] == [asset.id]
+    assert runner_file_for_manager("brew", OS_WIN) == "win/brew-runner.ps1"
+
+    settings = PkgSettings.load()
+    brew_job = PkgJob(
+        type="install",
+        package_id="vim",
+        manager="brew",
+        target_type="machine",
+        target_ids=[asset.id],
+        asset_ids=[asset.id],
+    )
+    assert "brew-runner.ps1" in runner_command(
+        brew_job, OS_WIN, close_processes=[], settings_obj=settings
+    )
+    winget_job = PkgJob(
+        type="upgrade_all",
+        package_id="",
+        manager="",
+        target_type="machine",
+        target_ids=[asset.id],
+        asset_ids=[asset.id],
+    )
+    command = runner_command(
+        winget_job, OS_WIN, close_processes=[], settings_obj=settings
+    )
+    assert "winget-runner.ps1" in command
+    assert "brew-runner.ps1" not in command
 
 
 def test_upstream_cache_and_concrete_user_throttle(monkeypatch, api_rf, user):

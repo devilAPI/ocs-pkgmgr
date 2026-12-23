@@ -797,7 +797,7 @@ def test_scheduled_automation_still_chunks_501_targets_and_batches_results(
     )
     monkeypatch.setattr(ingestion, "ingest_all_stale", lambda *args, **kwargs: 0)
     monkeypatch.setattr(ingestion, "prune_stale", lambda *args, **kwargs: 0)
-    monkeypatch.setattr(services, "runner_entries_for", lambda ids: {"LIN": None})
+    monkeypatch.setattr(services, "runner_entries_for", lambda ids, manager="": {"LIN": None})
     monkeypatch.setattr(
         cleanup, "cleanup_packages", lambda *args, **kwargs: {"packages_deleted": 0}
     )

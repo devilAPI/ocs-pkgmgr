@@ -83,10 +83,10 @@ CONFIRMATION_FIELDS = (
 )
 
 
-def _runner_entries_for(asset_ids):
+def _runner_entries_for(asset_ids, manager=""):
     """Compatibility wrapper; storage lives outside the view layer."""
 
-    return runner_entries_for(asset_ids)
+    return runner_entries_for(asset_ids, manager=manager)
 
 
 def _fail_job(job, message, status_code=400):
@@ -114,7 +114,7 @@ def _build_and_assign(job, request, context=None):
                 settings_obj=context["settings"],
                 expected_asset_ids=context["asset_ids"],
             )
-        files = _runner_entries_for(job.asset_ids)
+        files = _runner_entries_for(job.asset_ids, manager=job.manager)
         from .services import build_deployment_packages
 
         build_deployment_packages(

@@ -1,12 +1,15 @@
 """One-time setup: create the PkgMgr template sections + automation row.
 
-- Windows Template section "PkgMgr WIN": runs the winget collector
-  (PowerShell) from its staged path.
+- Windows Template section "PkgMgr WIN": runs the combined winget + WSL2
+  brew collector (PowerShell) from its staged path.
 - Linux Template section "PkgMgr LIN": runs the multi-manager collector
   (bash) from its staged path.
-- Optional bootstrap packages per OS storing the collector + runner into
-  their staged directories (assign to a group with --assign-to-group).
-- Syncs the automation Scheduler row for the auto-upgrade task.
+- Reconciled bootstrap packages per OS store collectors + runners into their
+  staged directories (assign with --assign-to-group). Changed content re-arms
+  affected Results; unchanged successful Results are never reset.
+- --bootstrap-only stages scripts without changing templates/schedulers so a
+  rollout can verify deployment Results before switching the template.
+- Syncs the automation Scheduler rows for inventory ingestion/auto-upgrade.
 
 Row schema (both collectors, identical keys):
   id, name, version, available_version, is_upgradable, source, manager,
@@ -74,9 +77,21 @@ class Command(BaseCommand):
             default=None,
             help="AssetGroup id to assign the collector bootstrap packages to",
         )
+        parser.add_argument(
+            "--bootstrap-only",
+            action="store_true",
+            help="Reconcile/assign bootstrap scripts without changing templates or schedulers",
+        )
 
     def handle(self, *args, **options):
         config = load_config()
+        # Stage updated scripts before pointing templates at them.  With
+        # --bootstrap-only, wait for successful deployment Results before a
+        # second normal setup run changes the template command.
+        self._assign_bootstrap_packages(options.get("assign_to_group"))
+        if options.get("bootstrap_only"):
+            self.stdout.write(self.style.SUCCESS("pkgmgr bootstrap reconciliation done."))
+            return
         self._heal_orphan_templates()
         self._ensure_section(
             WIN_SECTION_NAME,
@@ -97,8 +112,6 @@ class Command(BaseCommand):
             command=f"/bin/bash {config['mac_collector_local_path']}",
         )
         self._ensure_scheduler_row()
-        if options.get("assign_to_group"):
-            self._assign_bootstrap_packages(options["assign_to_group"])
         self.stdout.write(self.style.SUCCESS("pkgmgr setup done."))
 
     def _heal_orphan_templates(self):
@@ -201,22 +214,30 @@ class Command(BaseCommand):
         self.stdout.write("inventory + automation scheduler rows synced")
 
     def _assign_bootstrap_packages(self, group_id):
-        """Create one-time packages staging the collectors + runners per OS."""
+        """Reconcile bootstrap actions/files and assign them when requested.
+
+        Existing successful Results are left untouched when script content is
+        unchanged.  A real action/file change re-arms only this package's
+        Results, so agents receive the new scripts without resetting every
+        successful deployment on each setup run.
+        """
+        import hashlib
+
         from asset.asset_group.models import AssetGroup
         from deployment.action.models import DeploymentAction
         from deployment.package.models import Package
         from deployment.result.models import Result
-        from extensions.pkgmgr.storage import store_script as _store_script
+        from extensions.pkgmgr.storage import package_dir, store_script
 
         config = load_config()
-        group = AssetGroup.objects.filter(id=group_id).first()
-        if not group:
-            self.stdout.write(self.style.ERROR(f"asset group {group_id} not found"))
-            return
+        group = None
+        if group_id is not None:
+            group = AssetGroup.objects.filter(id=group_id).first()
+            if not group:
+                self.stdout.write(self.style.ERROR(f"asset group {group_id} not found"))
+                return
 
-        # EXEC that creates the stage dir before the STORE actions run:
-        # the agent's STORE requires an existing target directory
-        MKDIR_COMMANDS = {
+        mkdir_commands = {
             "WIN": (
                 "powershell -NoProfile -Command "
                 "New-Item -ItemType Directory -Force "
@@ -225,89 +246,219 @@ class Command(BaseCommand):
             "LIN": "/bin/mkdir -p /usr/local/lib/ocs-pkgmgr",
             "MAC": "/bin/mkdir -p /usr/local/lib/ocs-pkgmgr",
         }
-        # which assets a bootstrap may target (osname fallback; machines
-        # without a scan yet report no manager)
+
         def _matches(asset, os_key):
             osname = (asset.osname or "").lower()
             if os_key == "WIN":
                 return "windows" in osname
             if os_key == "MAC":
                 return "mac" in osname or "darwin" in osname
-            return "windows" not in osname and "mac" not in osname \
+            return (
+                "windows" not in osname
+                and "mac" not in osname
                 and "darwin" not in osname
-
-        bootstrap_specs = [
-            ("PkgMgr collector bootstrap [WIN]", "WIN", "win/winget-collector.ps1",
-             config["win_stage_dir"]),
-            ("PkgMgr collector bootstrap [LIN]", "LIN", "linux/collector.sh",
-             config["linux_stage_dir"]),
-            ("PkgMgr collector bootstrap [MAC]", "MAC", "macos/brew-collector.sh",
-             config["mac_stage_dir"]),
-        ]
-        for name, os_key, script, dest_dir in bootstrap_specs:
-            # two STORE actions: collector + runner for this OS
-            package = Package.objects.filter(name=name).first()
-            if not package:
-                package = Package.objects.create(
-                    name=name,
-                    description=(
-                        "Stages the pkgmgr collector + runner so the template "
-                        "section can invoke them. Generated by the pkgmgr "
-                        "extension (pkgmgr_setup)."
-                    ),
-                    target_os=os_key,
-                )
-                runner = {
-                    "WIN": "win/winget-runner.ps1",
-                    "LIN": "linux/runner.sh",
-                    "MAC": "macos/brew-runner.sh",
-                }[os_key]
-                DeploymentAction.objects.create(
-                    package=package,
-                    name=f"Create stage dir {os_key}",
-                    priority=1,
-                    action_type="EXEC",
-                    command=MKDIR_COMMANDS[os_key],
-                    file=None,
-                    original_file_name=None,
-                )
-                for script_name in ([script, runner]):
-                    file_entry = _store_script(script_name)
-                    DeploymentAction.objects.create(
-                        package=package,
-                        name=f"Store {script_name}",
-                        priority=2 if script_name == script else 3,
-                        action_type="STORE",
-                        command=dest_dir,
-                        file=file_entry,
-                        original_file_name=Path(script_name).name,
-                    )
-                self.stdout.write(f"bootstrap package {package.id} created")
-            # one Result per matching target asset: the agent only sees
-            # Results matching its own asset id (group-only rows are never
-            # fetched), and an asset never gets another OS's bootstrap
-            for asset in group.assets.all():
-                if not _matches(asset, os_key):
-                    continue
-                _, created = Result.objects.update_or_create(
-                    package=package,
-                    asset=asset,
-                    defaults={"group": group, "name": name, "status": 1},
-                )
-                if created:
-                    self.stdout.write(
-                        f"assigned {package.name} to asset {asset.name}"
-                    )
-            # drop assignments the OS filter no longer covers (and the
-            # group-only rows from older versions, which were never fetched)
-            keep_ids = [
-                a.id for a in group.assets.all() if _matches(a, os_key)
-            ]
-            stale = Result.objects.filter(package=package).exclude(
-                asset_id__in=keep_ids
             )
-            for row in stale:
-                row.delete()
-                self.stdout.write(
-                    f"removed stale result row (asset {row.asset_id})"
+
+        def _shipped_digest(script_name):
+            return hashlib.sha256(
+                (package_dir() / "scripts" / script_name).read_bytes()
+            ).hexdigest()
+
+        def _stored_digest(file_entry):
+            if not file_entry or not getattr(file_entry, "file", None):
+                return None
+            try:
+                digest = hashlib.sha256()
+                with file_entry.file.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(65536), b""):
+                        digest.update(chunk)
+                return digest.hexdigest()
+            except (OSError, ValueError):
+                return None
+
+        # Dependencies are stored before the combined Windows wrapper.  The
+        # wrapper needs both provider collectors in the same directory.
+        bootstrap_specs = [
+            (
+                "PkgMgr collector bootstrap [WIN]",
+                "WIN",
+                [
+                    "win/winget-collector.ps1",
+                    "win/brew-collector.ps1",
+                    "win/winget-runner.ps1",
+                    "win/brew-runner.ps1",
+                    "win/pkgmgr-collector.ps1",
+                ],
+                config["win_stage_dir"],
+            ),
+            (
+                "PkgMgr collector bootstrap [LIN]",
+                "LIN",
+                ["linux/collector.sh", "linux/runner.sh"],
+                config["linux_stage_dir"],
+            ),
+            (
+                "PkgMgr collector bootstrap [MAC]",
+                "MAC",
+                ["macos/brew-collector.sh", "macos/brew-runner.sh"],
+                config["mac_stage_dir"],
+            ),
+        ]
+        description = (
+            "Stages the pkgmgr collectors + runners so template sections can "
+            "invoke them. Generated by pkgmgr_setup; unchanged Results are "
+            "not reset and changed content is re-armed."
+        )
+
+        for name, os_key, scripts, dest_dir in bootstrap_specs:
+            package = Package.objects.filter(name=name).first()
+            if package is None and group is None:
+                # A no-group setup reconciles existing bootstraps only; it
+                # must not create unassigned packages as a side effect.
+                continue
+            changed = package is None
+            if package is None:
+                package = Package.objects.create(
+                    name=name, description=description, target_os=os_key
                 )
+                self.stdout.write(f"bootstrap package {package.id} created")
+            else:
+                updates = {}
+                if package.description != description:
+                    package.description = description
+                    updates["description"] = description
+                if package.target_os != os_key:
+                    package.target_os = os_key
+                    updates["target_os"] = os_key
+                    changed = True
+                if updates:
+                    package.save(update_fields=list(updates))
+
+            desired = [
+                {
+                    "name": f"Create stage dir {os_key}",
+                    "priority": 1,
+                    "action_type": "EXEC",
+                    "command": mkdir_commands[os_key],
+                    "file": None,
+                    "original_file_name": None,
+                    "script": None,
+                }
+            ]
+            for index, script_name in enumerate(scripts, start=2):
+                desired.append(
+                    {
+                        "name": f"Store {script_name}",
+                        "priority": index,
+                        "action_type": "STORE",
+                        "command": dest_dir,
+                        "file": None,
+                        "original_file_name": Path(script_name).name,
+                        "script": script_name,
+                    }
+                )
+
+            used_action_ids = set()
+            for spec in desired:
+                action = (
+                    DeploymentAction.objects.filter(
+                        package=package, name=spec["name"]
+                    )
+                    .order_by("id")
+                    .first()
+                )
+                script_name = spec["script"]
+                file_entry = None
+                if script_name:
+                    if action is not None:
+                        file_entry = action.file
+                        if _stored_digest(file_entry) != _shipped_digest(script_name):
+                            file_entry = store_script(script_name)
+                            changed = True
+                    else:
+                        file_entry = store_script(script_name)
+                if action is None:
+                    created_action = DeploymentAction.objects.create(
+                        package=package,
+                        name=spec["name"],
+                        priority=spec["priority"],
+                        action_type=spec["action_type"],
+                        command=spec["command"],
+                        file=file_entry,
+                        original_file_name=spec["original_file_name"],
+                    )
+                    used_action_ids.add(created_action.id)
+                    changed = True
+                    continue
+                used_action_ids.add(action.id)
+                updates = {}
+                for field in (
+                    "priority",
+                    "action_type",
+                    "command",
+                    "original_file_name",
+                ):
+                    value = spec[field]
+                    if getattr(action, field) != value:
+                        setattr(action, field, value)
+                        updates[field] = value
+                        changed = True
+                if action.file_id != (file_entry.id if file_entry else None):
+                    action.file = file_entry
+                    updates["file"] = file_entry
+                    changed = True
+                if updates:
+                    action.save(update_fields=list(updates))
+
+            stale_actions = DeploymentAction.objects.filter(package=package).exclude(
+                id__in=used_action_ids
+            )
+            stale_count = stale_actions.count()
+            if stale_count:
+                stale_actions.delete()
+                changed = True
+
+            keep_ids = None
+            if group is not None:
+                keep_ids = [
+                    asset.id for asset in group.assets.all() if _matches(asset, os_key)
+                ]
+                for asset in group.assets.filter(id__in=keep_ids):
+                    row, created = Result.objects.get_or_create(
+                        package=package,
+                        asset=asset,
+                        defaults={"group": group, "name": name, "status": 1},
+                    )
+                    if created:
+                        self.stdout.write(
+                            f"assigned {package.name} to asset {asset.name}"
+                        )
+                    else:
+                        metadata = {}
+                        if row.group_id != group.id:
+                            row.group = group
+                            metadata["group"] = group
+                        if row.name != name:
+                            row.name = name
+                            metadata["name"] = name
+                        if metadata:
+                            # Deliberately preserve row.status here.
+                            row.save(update_fields=list(metadata))
+                stale_results = Result.objects.filter(package=package).exclude(
+                    asset_id__in=keep_ids
+                )
+                stale_results.delete()
+
+            if changed:
+                # Only a real package/action/file change re-arms deployments.
+                # New Result rows are already pending; existing successful or
+                # failed rows for unchanged packages were never touched above.
+                results = Result.objects.filter(package=package)
+                if keep_ids is not None:
+                    results = results.filter(asset_id__in=keep_ids)
+                results.update(status=1, comment="")
+                self.stdout.write(
+                    f"bootstrap package {package.id} changed; affected Results re-armed"
+                )
+            else:
+                self.stdout.write(f"bootstrap package {package.id} unchanged")
