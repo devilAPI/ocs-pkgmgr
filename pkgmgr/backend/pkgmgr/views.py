@@ -55,6 +55,18 @@ RUNNER_FILES = {
 }
 COLLECTOR_FILE = "linux/collector.sh"
 
+# fixed tab order for the providers shown in the console
+MANAGER_ORDER = (
+    "winget",
+    "apt",
+    "pacman",
+    "flatpak",
+    "snap",
+    "dnf",
+    "pkg",
+    "brew",
+)
+
 
 def _package_dir():
     return Path(__file__).resolve().parent
@@ -168,6 +180,9 @@ class PkgInstalledViewSet(viewsets.ReadOnlyModelViewSet):
         upgradable = params.get("upgradable")
         if upgradable is not None:
             queryset = queryset.filter(is_upgradable=(upgradable == "true"))
+        manager = params.get("manager")
+        if manager:
+            queryset = queryset.filter(manager=manager)
         return queryset
 
 
@@ -286,6 +301,12 @@ class PkgmgrDashboardView(APIView):
         missing = [m for m in machines if m.pm_available and m.pending_upgrade_count > 0]
         up_to_date = [m for m in machines if m.pm_available and m.pending_upgrade_count == 0]
         unavailable = [m for m in machines if not m.pm_available]
+
+        # providers with data (rows and/or machine states), in a fixed order
+        present = set(PkgInstalled.objects.values_list("manager", flat=True))
+        present.update(machines.values_list("manager", flat=True))
+        present.discard("")
+        managers = [m for m in MANAGER_ORDER if m in present]
         by_manager = {}
         for m in machines:
             key = m.manager or ("unknown" if m.pm_available else "none")
@@ -344,6 +365,7 @@ class PkgmgrDashboardView(APIView):
                 },
                 "top_packages": list(top),
                 "by_manager": by_manager,
+                "managers": managers,
                 "automation": automation,
                 "missing_detail": [
                     {

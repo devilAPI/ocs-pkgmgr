@@ -45,6 +45,10 @@ rollout and Settings.
   pie and top-10 pending packages; clicking the "updates missing" slice
   drills down to the affected machines with per-machine pending-upgrade
   counts and an "Upgrade all" button.
+- **Per-provider tabs** — every package manager that reported data gets
+  its own tab (winget, apt, pacman/yay, flatpak, snap, dnf, pkg,
+  Homebrew) with its installed-packages table; providers without data
+  don't clutter the tab bar.
 - **Process handling** — per-package `close_before_install` flag +
   `process_list` (e.g. `PDF24`, `ms-teams`); jobs covering flagged
   packages stop those processes/services first and the confirmation

@@ -15,9 +15,8 @@ export async function createComponent(api) {
 	const SettingsMod = await api.importModule("/extensions/pkgmgr/components/PkgSettingsPanel.js")
 	const PkgSettingsPanel = await SettingsMod.createComponent(api)
 
-	const TABS = [
+	const BASE_TABS = [
 		{ key: "dashboard", label: "pkgmgr.tab_dashboard" },
-		{ key: "installed", label: "pkgmgr.tab_installed" },
 		{ key: "deploy", label: "pkgmgr.tab_deploy" },
 		{ key: "jobs", label: "pkgmgr.tab_jobs" },
 		{ key: "schedule", label: "pkgmgr.tab_schedule" },
@@ -41,20 +40,52 @@ export async function createComponent(api) {
 		data() {
 			return {
 				activeTab: "dashboard",
-				tabs: TABS,
+				managers: [],
 				errored: false,
 				errormsg: null,
 			}
 		},
 
+		computed: {
+			// one tab per provider that actually reported data
+			managerTabs() {
+				return this.managers.map((m) => ({
+					key: `mgr-${m}`,
+					label: `pkgmgr.manager_${m}`,
+					manager: m,
+				}))
+			},
+			tabs() {
+				return [BASE_TABS[0], ...this.managerTabs, ...BASE_TABS.slice(1)]
+			},
+			tabKeys() {
+				return this.tabs.map((t) => t.key)
+			},
+		},
+
 		created() {
-			if (this.$route.query.tab && TABS.some((t) => t.key === this.$route.query.tab)) {
+			if (this.$route.query.tab && this.tabKeys.includes(this.$route.query.tab)) {
 				this.activeTab = this.$route.query.tab
 			}
 			this.checkPermissions()
+			this.loadManagers()
 		},
 
 		methods: {
+			async loadManagers() {
+				try {
+					const stats = await api.http.get("pkgmgr/dashboard/")
+					this.managers = stats?.data?.managers || []
+					// keep a valid active tab if the requested one vanished
+					if (this.$route.query.tab && !this.tabKeys.includes(this.$route.query.tab)) {
+						this.activeTab = "dashboard"
+					}
+				} catch (e) {
+					// the dashboard tab shows its own error; empty provider tabs
+					// are acceptable in that case
+				}
+			},
+
 			// The permission gate must not rely solely on the localStorage
 			// cache: it is only refreshed by the core at login / app boot,
 			// so a session opened before the extension's permissions were
@@ -102,7 +133,12 @@ export async function createComponent(api) {
 							</li>
 						</ul>
 						<PkgDashboard v-show="activeTab === 'dashboard'" />
-						<PkgInstalledTable v-show="activeTab === 'installed'" />
+						<PkgInstalledTable
+							v-for="mtab in managerTabs"
+							:key="mtab.key"
+							v-show="activeTab === mtab.key"
+							:manager="mtab.manager"
+						/>
 						<PkgSearch v-show="activeTab === 'deploy'" />
 						<PkgJobs v-show="activeTab === 'jobs'" />
 						<PkgSchedule v-show="activeTab === 'schedule'" />

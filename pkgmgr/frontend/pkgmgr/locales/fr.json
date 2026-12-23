@@ -2,7 +2,6 @@
   "pkgmgr": {
     "menu_title": "PkgMgr",
     "tab_dashboard": "Tableau de bord",
-    "tab_installed": "Paquets installés",
     "tab_deploy": "Rechercher et déployer",
     "tab_jobs": "Tâches",
     "tab_settings": "Paramètres",
@@ -136,6 +135,14 @@
     "pm_available": "Gestionnaire de paquets",
     "pm_version": "Version",
     "manager": "Gestionnaire",
-    "dashboard_by_manager": "Machines par gestionnaire de paquets"
+    "dashboard_by_manager": "Machines par gestionnaire de paquets",
+    "manager_winget": "winget",
+    "manager_apt": "apt",
+    "manager_pacman": "pacman / yay",
+    "manager_flatpak": "Flatpak",
+    "manager_snap": "Snap",
+    "manager_dnf": "DNF",
+    "manager_pkg": "pkg",
+    "manager_brew": "Homebrew"
   }
 }

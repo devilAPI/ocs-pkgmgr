@@ -11,6 +11,11 @@ export async function createComponent(api) {
 
 		components: { Alert, Loader, Datatable, PkgJobModal },
 
+		props: {
+			// provider filter: when set, only this manager's packages load
+			manager: { type: String, default: "" },
+		},
+
 		data() {
 			return {
 				loading: false,
@@ -44,6 +49,7 @@ export async function createComponent(api) {
 					const query = { limit: 500 }
 					if (this.upgradableOnly) query.upgradable = "true"
 					if (this.assetFilter) query.asset = this.assetFilter
+					if (this.manager) query.manager = this.manager
 					const res = await this.$api.generic.get("/pkgmgr/installed/", query)
 					const results = res?.results ?? res ?? []
 					this.rowdata = results.map((row) => ({
