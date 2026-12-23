@@ -74,8 +74,23 @@ extension lifecycle. **No core file is modified.**
 
 ## Installation
 
-Build the release tarball and copy the extension into your OCS server
-(backend app into the extensions dir, frontend module into the console):
+The easy way — one failsafe script that discovers everything (backend root,
+venv, `EXTENSIONS_DIR` from the live settings, console folder), validates
+before it writes, backs up, and rolls back on failure:
+
+```bash
+git clone https://github.com/devilAPI/ocs-pkgmgr.git && cd ocs-pkgmgr
+sudo ./install.sh                 # or: ./install.sh --dry-run first
+```
+
+`install.sh` also upgrades in place (idempotent), supports `--uninstall`,
+`--env-file` for servers that keep their DB config in a service
+EnvironmentFile, and degrades gracefully when parts of the layout are
+non-standard (`--backend`, `--console`, `--python` to help it).
+
+The manual way — build the release tarball and copy the extension into your
+OCS server (backend app into the extensions dir, frontend module into the
+console):
 
 ```bash
 git clone https://github.com/devilAPI/ocs-pkgmgr.git

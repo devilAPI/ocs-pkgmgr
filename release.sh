@@ -18,6 +18,7 @@ build() {
         "${name}/README.md" \
         "${name}/backend" \
         "${name}/frontend" \
+        install.sh \
         "$@"
     echo "built $out"
     tar tzf "$out" | head -5 || true
