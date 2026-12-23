@@ -11,6 +11,7 @@
 Row schema (both collectors, identical keys):
   id, name, version, available_version, is_upgradable, source, manager,
   scope, pm_available, pm_version, error
+Optional rolling-upgrade keys: manager_available, manager_version, manager_error.
 """
 
 import json
@@ -52,6 +53,11 @@ FIELD_SPECS = [
     ("PM_AVAILABLE", "pm_available", 9),
     ("PM_VERSION", "pm_version", 10),
     ("ERROR", "error", 11),
+    # Optional rolling-upgrade fields.  They must exist as core template
+    # fields or InventoryField rows can never deliver them to ingestion.
+    ("MANAGER_AVAILABLE", "manager_available", 12),
+    ("MANAGER_VERSION", "manager_version", 13),
+    ("MANAGER_ERROR", "manager_error", 14),
 ]
 
 
@@ -192,7 +198,7 @@ class Command(BaseCommand):
 
         settings = PkgSettings.load()
         sync_scheduler_row(settings)
-        self.stdout.write("automation scheduler row synced")
+        self.stdout.write("inventory + automation scheduler rows synced")
 
     def _assign_bootstrap_packages(self, group_id):
         """Create one-time packages staging the collectors + runners per OS."""
@@ -200,7 +206,7 @@ class Command(BaseCommand):
         from deployment.action.models import DeploymentAction
         from deployment.package.models import Package
         from deployment.result.models import Result
-        from extensions.pkgmgr.views import _store_script
+        from extensions.pkgmgr.storage import store_script as _store_script
 
         config = load_config()
         group = AssetGroup.objects.filter(id=group_id).first()

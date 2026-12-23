@@ -2,19 +2,22 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .views import (
-    PkgmgrAutomationRunView,
-    PkgmgrDashboardView,
-    PkgmgrIngestView,
-    PkgmgrRepoRolloutView,
     PkgInstalledViewSet,
     PkgJobViewSet,
     PkgMachineStateViewSet,
     PkgPackageViewSet,
-    PkgmgrPruneView,
-    PkgmgrRefreshIndexView,
     PkgRepositoryViewSet,
-    PkgmgrSearchView,
     PkgSettingsView,
+    PkgmgrAutomationRunView,
+    PkgmgrAutomationView,
+    PkgmgrDashboardMachinesView,
+    PkgmgrDashboardView,
+    PkgmgrIngestView,
+    PkgmgrPruneView,
+    PkgmgrProvidersView,
+    PkgmgrRefreshIndexView,
+    PkgmgrRepoRolloutView,
+    PkgmgrSearchView,
 )
 
 router = DefaultRouter()
@@ -24,14 +27,19 @@ router.register(r"installed", PkgInstalledViewSet, basename="pkginstalled")
 router.register(r"jobs", PkgJobViewSet, basename="pkgjob")
 router.register(r"repositories", PkgRepositoryViewSet, basename="pkgrepository")
 
+# Custom paths precede the router include so detail routes cannot swallow
+# dashboard/automation/action endpoints.
 urlpatterns = [
     path("repositories/rollout/", PkgmgrRepoRolloutView.as_view(), name="winget-repo-rollout"),
-    path("", include(router.urls)),
     path("settings/", PkgSettingsView.as_view(), name="winget-settings"),
     path("automation/run/", PkgmgrAutomationRunView.as_view(), name="winget-automation-run"),
+    path("automation/", PkgmgrAutomationView.as_view(), name="pkgmgr-automation"),
+    path("dashboard/machines/", PkgmgrDashboardMachinesView.as_view(), name="pkgmgr-dashboard-machines"),
     path("dashboard/", PkgmgrDashboardView.as_view(), name="winget-dashboard"),
+    path("providers/", PkgmgrProvidersView.as_view(), name="pkgmgr-providers"),
     path("refresh_index/", PkgmgrRefreshIndexView.as_view(), name="winget-refresh-index"),
     path("search/", PkgmgrSearchView.as_view(), name="winget-search"),
     path("ingest/", PkgmgrIngestView.as_view(), name="winget-ingest"),
     path("prune/", PkgmgrPruneView.as_view(), name="winget-prune"),
+    path("", include(router.urls)),
 ]

@@ -1,42 +1,29 @@
-"""Retention cleanup for winget-generated deployment packages.
+"""Retention cleanup for pkgmgr-generated deployment packages.
 
-Every winget job creates one deployment package (one Result row per target
-machine) so each job's status can be aggregated independently - but without
-cleanup the OCS installation accumulates packages forever. This module
-removes winget-generated packages (and their jobs) older than the
-configured retention, plus orphaned script file entries.
-
-Safe by construction:
-- only packages whose job is in a terminal state (done/failed/partial) are
-  removed, or winget-named packages with no job at all;
-- each package owns its script file entry (no sharing), so the core's
-  delete cascade cannot affect other packages;
-- never touches packages the deployment UI created manually.
+No package is deleted while any of its core Result rows is pending.  This is
+checked both during candidate selection and again under a row lock immediately
+before deletion, including jobless repository rollout packages.
 """
 
-import logging
 from datetime import timedelta
+import logging
 
+from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import PkgJob, PkgSettings
+from .storage import PKGMGR_FILE_LINKED_MODEL
 
 logger = logging.getLogger("extensions.pkgmgr")
 
-# winget-generated package names all start with this prefix (services.py)
 PACKAGE_NAME_PREFIX = "PkgMgr "
-# persistent bootstrap packages (pkgmgr_setup) must NEVER be deleted:
-# new machines receive the collector through them
 BOOTSTRAP_PACKAGE_NAMES = (
     "PkgMgr collector bootstrap [WIN]",
     "PkgMgr collector bootstrap [LIN]",
     "PkgMgr collector bootstrap [MAC]",
 )
 TERMINAL_JOB_STATES = ("done", "failed", "partial")
-
-# script/definition file names exactly as _store_script/_store_content
-# store them (WITH the per-OS subfolder prefix); repository definition
-# files are "pkgmgr-repo-<name>.json"
 SCRIPT_FILE_NAMES = (
     "win/winget-runner.ps1",
     "linux/runner.sh",
@@ -47,92 +34,191 @@ SCRIPT_FILE_NAMES = (
 REPO_DEF_PREFIX = "pkgmgr-repo-"
 
 
-def cleanup_packages(retention_days=None, dry_run=False):
-    """Delete winget packages/jobs older than the retention.
+def _pending_q():
+    # Result.status is normally non-null; the explicit null arm keeps the
+    # safety rule fail-closed if a legacy/corrupt row contains NULL.
+    return Q(status__isnull=True) | ~Q(status__in=(0, 3))
 
-    Returns a dict with the deletion counts.
+
+def _has_pending_results(package_id):
+    from deployment.result.models import Result
+
+    return Result.objects.filter(package_id=package_id).filter(_pending_q()).exists()
+
+
+def _stats(retention_days, dry_run):
+    return {
+        "retention_days": retention_days,
+        "dry_run": bool(dry_run),
+        "packages_deleted": 0,
+        "jobs_deleted": 0,
+        "file_entries_deleted": 0,
+        "packages_skipped_pending": 0,
+        "jobs_skipped_pending": 0,
+        "refreshed_jobs": 0,
+        "refresh_failed": False,
+    }
+
+
+def _job_in_scope(job, scope):
+    if scope is None:
+        return True
+    assets = set(job.asset_ids or [])
+    return bool(assets) and assets.issubset(scope)
+
+
+def _package_in_scope(package, scope):
+    if scope is None:
+        return True
+    from deployment.result.models import Result
+
+    assets = set(
+        Result.objects.filter(package=package)
+        .exclude(asset__isnull=True)
+        .values_list("asset_id", flat=True)
+    )
+    # No Results or group-only Results cannot prove that a jobless package is
+    # inside the operator's scope, so fail closed and retain it.
+    return bool(assets) and assets.issubset(scope)
+
+
+def cleanup_packages(retention_days=None, dry_run=False, asset_ids=None):
+    """Delete eligible old pkgmgr packages/jobs and owned orphan files.
+
+    Dry-run is side-effect free and reports the same eligible counts in the
+    existing ``*_deleted`` keys (they mean "would delete" in that mode).
+    ``asset_ids`` restricts all package/job writes to a wholly contained
+    scope; global orphan-file GC is only performed for the unscoped trusted
+    cleanup path.
     """
+
     from deployment.action.models import DeploymentAction
     from deployment.package.models import Package
     from filemanager.models import FileManager
 
     if retention_days is None:
         retention_days = PkgSettings.load().package_retention_days
+    if (
+        not isinstance(retention_days, int)
+        or isinstance(retention_days, bool)
+        or retention_days < 1
+    ):
+        raise ValueError("retention_days must be a positive integer")
+    stats = _stats(retention_days, dry_run)
+    scope = None if asset_ids is None else set(asset_ids)
+    if scope is not None and not scope:
+        return stats
     cutoff = timezone.now() - timedelta(days=retention_days)
 
-    stats = {
-        "retention_days": retention_days,
-        "packages_deleted": 0,
-        "jobs_deleted": 0,
-        "file_entries_deleted": 0,
-    }
+    if not dry_run:
+        # Refresh before selecting terminal jobs.  If this fails, do not fall
+        # back to stale status labels and delete potentially active packages.
+        try:
+            from .services import refresh_nonterminal_jobs
 
-    # 1. jobs in a terminal state older than the cutoff: delete their
-    #    package, then the (now audit-only) job row itself
-    stale_jobs = PkgJob.objects.filter(
-        created_at__lt=cutoff, status__in=TERMINAL_JOB_STATES
-    ).prefetch_related("deployment_packages")
-    for job in stale_jobs:
-        pkgs = list(job.deployment_packages.all())
+            stats["refreshed_jobs"] = refresh_nonterminal_jobs(asset_ids=scope)
+        except Exception:
+            stats["refresh_failed"] = True
+            logger.exception("pkgmgr cleanup: status refresh failed; nothing deleted")
+            return stats
+
+    stale_jobs = (
+        PkgJob.objects.filter(created_at__lt=cutoff, status__in=TERMINAL_JOB_STATES)
+        .prefetch_related("deployment_packages")
+        .order_by("id")
+    )
+    for candidate in stale_jobs:
+        if not _job_in_scope(candidate, scope):
+            continue
+        packages = list(candidate.deployment_packages.all())
+        pending_packages = [
+            package for package in packages if _has_pending_results(package.id)
+        ]
+        if pending_packages:
+            stats["jobs_skipped_pending"] += 1
+            stats["packages_skipped_pending"] += len(pending_packages)
+            continue
         if dry_run:
-            logger.info("pkgmgr cleanup: would delete job %s (%s)", job.id, [p.id for p in pkgs])
-        else:
-            for package in pkgs:
+            stats["packages_deleted"] += len(packages)
+            stats["jobs_deleted"] += 1
+            continue
+        with transaction.atomic():
+            job = PkgJob.objects.select_for_update().get(pk=candidate.pk)
+            if not _job_in_scope(job, scope):
+                continue
+            package_ids = list(job.deployment_packages.values_list("id", flat=True))
+            locked_packages = list(
+                Package.objects.select_for_update().filter(id__in=package_ids)
+            )
+            pending_ids = [
+                package.id
+                for package in locked_packages
+                if _has_pending_results(package.id)
+            ]
+            if pending_ids:
+                # No package or job in this candidate is touched when any one
+                # of its Results is pending.
+                stats["jobs_skipped_pending"] += 1
+                stats["packages_skipped_pending"] += len(pending_ids)
+                continue
+            for package in locked_packages:
                 package.delete()
                 stats["packages_deleted"] += 1
             job.delete()
             stats["jobs_deleted"] += 1
-        if dry_run:
-            stats["packages_deleted"] += len(pkgs)
 
-    # 2. pkgmgr-named packages without any job row (orphans from older
-    #    installations or manual deletion of jobs); the persistent
-    #    collector bootstrap packages are excluded - deleting them would
-    #    silently stop new machines from receiving the collector
     referenced = set(
-        PkgJob.objects.values_list("deployment_packages__id", flat=True)
+        PkgJob.objects.exclude(deployment_packages__isnull=True).values_list(
+            "deployment_packages__id", flat=True
+        )
     )
+    referenced.discard(None)
     jobless = (
         Package.objects.filter(name__startswith=PACKAGE_NAME_PREFIX)
         .exclude(name__in=BOOTSTRAP_PACKAGE_NAMES)
         .exclude(id__in=referenced)
+        .order_by("id")
     )
-    for package in jobless:
-        # the core stores date_created on packages; a package with no
-        # usable date is NEVER deleted (skip + log) - deleting on a
-        # missing date would remove fresh packages
-        created = getattr(package, "date_created", None)
+    for candidate in jobless:
+        created = getattr(candidate, "date_created", None)
         if not created:
-            logger.warning(
-                "pkgmgr cleanup: package %s (%s) has no date_created, "
-                "skipping retention deletion",
-                package.id,
-                package.name,
-            )
+            logger.warning("pkgmgr cleanup: package %s has no date_created; skipping", candidate.id)
             continue
         if created >= cutoff:
             continue
-        if not dry_run:
+        if not _package_in_scope(candidate, scope):
+            continue
+        if _has_pending_results(candidate.id):
+            stats["packages_skipped_pending"] += 1
+            continue
+        if dry_run:
+            stats["packages_deleted"] += 1
+            continue
+        with transaction.atomic():
+            package = Package.objects.select_for_update().get(pk=candidate.pk)
+            if not _package_in_scope(package, scope):
+                continue
+            if _has_pending_results(package.id):
+                stats["packages_skipped_pending"] += 1
+                continue
             package.delete()
-        stats["packages_deleted"] += 1
+            stats["packages_deleted"] += 1
 
-    # 3. orphaned script file entries (not referenced by any action, older
-    #    than 1h so in-flight transactions are never touched): match the
-    #    exact stored names (with subfolder prefix) plus every repo
-    #    definition file ("pkgmgr-repo-<name>.json")
-    from django.db.models import Q
-
-    orphan_cutoff = timezone.now() - timedelta(hours=1)
-    orphans = FileManager.objects.filter(
-        Q(name__in=SCRIPT_FILE_NAMES) | Q(name__startswith=REPO_DEF_PREFIX),
-        created_at__lt=orphan_cutoff,
-    ).exclude(id__in=DeploymentAction.objects.values_list("file_id", flat=True))
-    if dry_run:
-        stats["file_entries_deleted"] = orphans.count()
-    else:
-        deleted, _ = orphans.delete()
-        stats["file_entries_deleted"] = deleted
+    if scope is None:
+        # Only files carrying our explicit ownership marker are eligible.
+        # Legacy/generic rows and scoped automation never enter this GC path.
+        orphan_cutoff = timezone.now() - timedelta(hours=1)
+        orphans = FileManager.objects.filter(
+            Q(name__in=SCRIPT_FILE_NAMES) | Q(name__startswith=REPO_DEF_PREFIX),
+            linked_model=PKGMGR_FILE_LINKED_MODEL,
+            created_at__lt=orphan_cutoff,
+        ).exclude(id__in=DeploymentAction.objects.values_list("file_id", flat=True))
+        if dry_run:
+            stats["file_entries_deleted"] = orphans.count()
+        else:
+            deleted, _ = orphans.delete()
+            stats["file_entries_deleted"] = deleted
 
     if stats["packages_deleted"] or stats["file_entries_deleted"]:
-        logger.info("winget cleanup: %s", stats)
+        logger.info("pkgmgr cleanup: %s", stats)
     return stats

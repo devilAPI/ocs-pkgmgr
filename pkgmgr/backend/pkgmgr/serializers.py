@@ -15,13 +15,37 @@ from .models import (
     PkgRepository,
     PkgSettings,
 )
+from .validation import SAFE_TOKEN_RE, is_safe_process_name, is_safe_token
 
-# package ids / process names end up in an agent-executed command line:
-# only plain tokens are accepted (no whitespace, quotes or metacharacters)
-SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+# Backwards-compatible import for callers which used the old module constant.
+# The shared expression also allows the shell-safe @, +, : and ~ characters.
 
 
-class PkgInstalledSerializer(serializers.ModelSerializer):
+class StrictPackageIDSerializerMixin:
+    """Reject non-string JSON ids before DRF's CharField coerces them."""
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict) and "package_id" in data:
+            value = data.get("package_id")
+            if value is not None and not isinstance(value, str):
+                raise serializers.ValidationError(
+                    {"package_id": ["must be a string"]}
+                )
+        return super().to_internal_value(data)
+
+    def validate_package_id(self, value):
+        # Job upgrade_all legitimately has an empty package id.  Other
+        # serializers override this method when empty is not allowed.
+        if value and not is_safe_token(value):
+            raise serializers.ValidationError(
+                "must be an ordinary safe token or exactly one @scope/package "
+                "form (255 chars max); paths and leading -, ~, / or @ "
+                "are rejected for ordinary IDs"
+            )
+        return value
+
+
+class PkgInstalledSerializer(StrictPackageIDSerializerMixin, serializers.ModelSerializer):
     asset_name = serializers.CharField(source="asset.name", read_only=True)
     # the model field is package_identifier (the 'package' FK owns package_id);
     # keep the API field name stable for the frontend
@@ -59,31 +83,45 @@ class PkgInstalledSerializer(serializers.ModelSerializer):
         return obj.package.process_list if obj.package else ""
 
 
-class PkgPackageSerializer(serializers.ModelSerializer):
+class PkgPackageSerializer(StrictPackageIDSerializerMixin, serializers.ModelSerializer):
     def validate_package_id(self, value):
-        if not SAFE_TOKEN_RE.match(value or ""):
+        if not is_safe_token(value):
             raise serializers.ValidationError(
-                "only letters, digits and . _ - are allowed in a package id"
+                "must be a non-empty ordinary safe token or exactly one "
+                "@scope/package form (255 chars max); paths and leading "
+                "-, ~, / or @ are rejected for ordinary IDs"
             )
         return value
 
     def validate_process_list(self, value):
+        if value is not None and not isinstance(value, str):
+            raise serializers.ValidationError("must be a comma-separated string")
         for name in (value or "").split(","):
             name = name.strip()
-            if name and not SAFE_TOKEN_RE.match(name):
+            if name and not is_safe_process_name(name):
                 raise serializers.ValidationError(
                     f"unsafe process name: {name!r} "
-                    "(only letters, digits and . _ - are allowed)"
+                    "(only letters, digits and . _ - are allowed, with no "
+                    "leading -, ~ or .; package-id characters @ + : ~ / are "
+                    "not process-name characters)"
                 )
         return value
+
+    def create(self, validated_data):
+        if "close_before_install" not in validated_data:
+            validated_data["close_before_install"] = bool(
+                PkgSettings.load().close_before_install_default
+            )
+        return super().create(validated_data)
 
     class Meta:
         model = PkgPackage
         fields = [
             "id",
             "package_id",
+            # manager is a real catalog field and must remain writable/readable;
+            # only the nonexistent source field was removed.
             "manager",
-            "source",
             "name",
             "publisher",
             "close_before_install",
@@ -109,17 +147,20 @@ class PkgMachineStateSerializer(serializers.ModelSerializer):
             "last_scan",
             "pending_upgrade_count",
             "last_error",
+            "last_inventory_id",
         ]
 
 
-class PkgJobSerializer(serializers.ModelSerializer):
+class PkgJobSerializer(StrictPackageIDSerializerMixin, serializers.ModelSerializer):
     created_by_name = serializers.CharField(
         source="created_by.username", read_only=True, default=""
     )
     deployment_packages = serializers.SerializerMethodField()
 
     def get_deployment_packages(self, obj):
-        return list(obj.deployment_packages.values_list("id", flat=True))
+        # Iterate the related manager, not values_list(): the latter issues a
+        # fresh query per job even when the view prefetched deployment_packages.
+        return [package.id for package in obj.deployment_packages.all()]
     targets = serializers.SerializerMethodField()
 
     class Meta:
@@ -156,13 +197,17 @@ class PkgJobSerializer(serializers.ModelSerializer):
 
 class PkgSettingsSerializer(serializers.ModelSerializer):
     def validate_log_retention_days(self, value):
-        if value is None or value < 1:
-            raise serializers.ValidationError("log retention must be at least 1 day")
+        if value is None or not 1 <= value <= 3650:
+            raise serializers.ValidationError(
+                "log retention must be between 1 and 3650 days"
+            )
         return value
 
     def validate_close_grace_period(self, value):
-        if value is None or value < 0:
-            raise serializers.ValidationError("close grace period cannot be negative")
+        if value is None or not 0 <= value <= 3600:
+            raise serializers.ValidationError(
+                "close grace period must be between 0 and 3600 seconds"
+            )
         return value
 
     def validate_index_refresh_interval_hours(self, value):
@@ -201,7 +246,7 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "auto_upgrade_scope_ids must be a list of integers (empty allowed)"
             )
-        return value
+        return list(dict.fromkeys(value))
 
     def validate_disabled_managers(self, value):
         if value is None:
@@ -216,6 +261,38 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             )
         # deduplicated, stable
         return list(dict.fromkeys(str(m) for m in value))
+
+    def validate(self, attrs):
+        instance = self.instance
+        enabled = attrs.get(
+            "auto_upgrade_enabled",
+            getattr(instance, "auto_upgrade_enabled", False),
+        )
+        scope_type = attrs.get(
+            "auto_upgrade_scope_type",
+            getattr(instance, "auto_upgrade_scope_type", "tag"),
+        )
+        scope_ids = attrs.get(
+            "auto_upgrade_scope_ids",
+            getattr(instance, "auto_upgrade_scope_ids", []),
+        )
+        if scope_type not in ("machine", "tag", "multi_tag"):
+            raise serializers.ValidationError(
+                {"auto_upgrade_scope_type": "invalid automation scope type"}
+            )
+        if enabled and not scope_ids:
+            raise serializers.ValidationError(
+                {"auto_upgrade_scope_ids": "enabled automation requires a non-empty scope"}
+            )
+        # A disabled default may have an empty tag scope.  Once IDs are
+        # supplied, or automation is enabled, tag scope must name exactly one
+        # group; machine and multi_tag scopes may contain several machines/
+        # groups respectively.
+        if scope_type == "tag" and (enabled or scope_ids) and len(scope_ids) != 1:
+            raise serializers.ValidationError(
+                {"auto_upgrade_scope_ids": "tag automation scope requires exactly one group id"}
+            )
+        return attrs
 
     class Meta:
         model = PkgSettings
@@ -241,10 +318,31 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
 
 class DeploymentResultSerializer(serializers.ModelSerializer):
     asset_name = serializers.CharField(source="asset.name", read_only=True)
+    reboot_required = serializers.SerializerMethodField()
+    outcome = serializers.SerializerMethodField()
+
+    def get_reboot_required(self, obj):
+        from .services import is_reboot_required_result
+
+        return is_reboot_required_result(obj)
+
+    def get_outcome(self, obj):
+        from .services import result_outcome
+
+        return result_outcome(obj)
 
     class Meta:
         model = Result
-        fields = ["id", "asset", "asset_name", "status", "comment", "date_created"]
+        fields = [
+            "id",
+            "asset",
+            "asset_name",
+            "status",
+            "comment",
+            "date_created",
+            "reboot_required",
+            "outcome",
+        ]
 
 
 class PkgRepositorySerializer(serializers.ModelSerializer):
