@@ -410,15 +410,13 @@ function Invoke-WingetScan {
     $scopeInfo = @{ Map = @{}; Complete = $true; Conflict = $false }
     if ($installed.Count -gt 0) { $scopeInfo = Get-WingetScopeMap }
     if (-not $scopeInfo.Complete -or $scopeInfo.Conflict) {
-        if ($errorText) { $errorText += '; ' }
-        $errorText += 'winget installation scope could not be determined unambiguously'
-        $cacheable = $false; $partial = $true
+        # Scope is optional metadata, not inventory availability. Keep valid
+        # package/upgrade rows and mark affected entries scope=unknown below.
+        Write-Log 'winget installation scope is ambiguous; using scope=unknown metadata' 'Warning'
     }
     foreach ($entry in $installed) {
         if (-not $scopeInfo.Map.ContainsKey($entry.id)) {
-            if ($errorText) { $errorText += '; ' }
-            $errorText += "winget scope unknown for $($entry.id)"
-            $cacheable = $false; $partial = $true
+            Write-Log "winget scope unknown for $($entry.id); using scope=unknown metadata" 'Warning'
         }
     }
     if ($script:InvalidPackageIdCount -gt 0) {
