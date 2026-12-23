@@ -136,7 +136,7 @@ shift
 case "$cmd" in
     --version)
         printf '%s\n' "${FAKE_BREW_VERSION:-Homebrew 4.2.21}"
-        exit 0
+        exit "${FAKE_BREW_VERSION_RC:-0}"
         ;;
     list)
         data="${FAKE_BREW_LIST:-}"
@@ -158,6 +158,15 @@ case "$cmd" in
                     if [ "$n" = "$nm" ]; then printf '%s %s\n' "$n" "$rest"; break; fi
                 done
             done)
+        fi
+        if [ "$cask" -eq 1 ]; then
+            list_rc="${FAKE_BREW_CASK_LIST_RC:-0}"
+        else
+            list_rc="${FAKE_BREW_LIST_RC:-0}"
+        fi
+        if [ "$list_rc" -ne 0 ]; then
+            printf 'Error: fake brew list failed (cask=%s exit=%s)\n' "$cask" "$list_rc" >&2
+            exit "$list_rc"
         fi
         [ -n "$data" ] && printf '%s\n' "$data"
         exit 0
@@ -188,11 +197,16 @@ case "$cmd" in
         done
         for bad in ${FAKE_BREW_INSTALL_FAIL:-}; do
             if [ "$bad" = "$pkg" ]; then
-                printf 'Error: No available formula with the name "%s".\n' "$pkg" >&2
+                if [ -n "${FAKE_BREW_INSTALL_ERROR:-}" ]; then
+                    printf '%s\n' "$FAKE_BREW_INSTALL_ERROR" >&2
+                else
+                    printf 'Error: No available formula with the name "%s".\n' "$pkg" >&2
+                fi
                 exit 1
             fi
         done
         printf '%s\n' "==> Installing $pkg"
+        [ -z "${FAKE_BREW_INSTALL_OUTPUT:-}" ] || printf '%s\n' "$FAKE_BREW_INSTALL_OUTPUT"
         exit 0
         ;;
     upgrade)
@@ -265,6 +279,17 @@ case "$cmd" in
         exit 0
         ;;
     services)
+        sub="${1:-}"
+        [ $# -eq 0 ] || shift
+        case "$sub" in
+            stop)
+                exit "${FAKE_BREW_SERVICE_STOP_RC:-0}"
+                ;;
+            list)
+                [ -z "${FAKE_BREW_SERVICES_LIST:-}" ] || printf '%s\n' "$FAKE_BREW_SERVICES_LIST"
+                exit "${FAKE_BREW_SERVICES_LIST_RC:-0}"
+                ;;
+        esac
         exit 0
         ;;
     *)
@@ -293,6 +318,17 @@ done
 exec "$@"
 EOF
     chmod +x "$1/sudo"
+}
+
+# Restricted core tools for explicitly exercising the no-gtimeout watchdog.
+# gtimeout and timeout are deliberately not linked into this directory.
+make_core_bin() {
+    mkdir -p "$1"
+    local t p
+    for t in bash date find mkdir cat tr awk grep sed sort head tail sleep rm mv chmod mktemp pkill id stat dirname paste python3; do
+        p=$(command -v "$t" 2>/dev/null)
+        [ -z "$p" ] || ln -sf "$p" "$1/$t"
+    done
 }
 
 # run_collector OUTFILE [extra env assignments...]
@@ -339,6 +375,10 @@ assert_eq "no brew: empty version" "$(json_field "$T1/out.json" 0 version)" ""
 ERROR_TXT=$(json_field "$T1/out.json" 0 error)
 check "no brew: error explains the situation" $([ -n "$ERROR_TXT" ] ; echo $?) "error=$ERROR_TXT"
 assert_eq "no brew: manager is brew" "$(json_field "$T1/out.json" 0 manager)" "brew"
+assert_eq "no brew: manager_available=false" "$(json_field "$T1/out.json" 0 manager_available)" "False"
+assert_eq "no brew: manager_version is empty" "$(json_field "$T1/out.json" 0 manager_version)" ""
+assert_eq "no brew: manager_error preserves the precise error" "$(json_field "$T1/out.json" 0 manager_error)" "$ERROR_TXT"
+assert_eq "no brew: exactly 14 keys in schema order" "$(python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1]))[0].keys()))' "$T1/out.json")" "id,name,version,available_version,is_upgradable,source,manager,scope,pm_available,pm_version,error,manager_available,manager_version,manager_error"
 
 # ========================================================================
 echo "== 2. fake brew: formula and cask rows =="
@@ -377,6 +417,11 @@ assert_eq "fake brew: pm_available=true" "$(json_field "$T2/out.json" "$WGET_ROW
 assert_eq "fake brew: pm_version first line of brew --version" "$(json_field "$T2/out.json" "$WGET_ROW" pm_version)" "Homebrew 4.2.21"
 ALL_BREW=$(python3 -c 'import json,sys; rows=json.load(open(sys.argv[1])); print(all(r["manager"]=="brew" and r["scope"]=="machine" for r in rows))' "$T2/out.json")
 assert_eq "fake brew: manager=brew and scope=machine on every row" "$ALL_BREW" "True"
+assert_eq "fake brew: no redundant state-only row beside package rows" "$(python3 -c 'import json,sys; print(sum(1 for r in json.load(open(sys.argv[1])) if not r["id"]))' "$T2/out.json")" "0"
+assert_eq "fake brew: manager_available=true on package rows" "$(json_field "$T2/out.json" "$WGET_ROW" manager_available)" "True"
+assert_eq "fake brew: manager_version on package rows" "$(json_field "$T2/out.json" "$WGET_ROW" manager_version)" "Homebrew 4.2.21"
+assert_eq "fake brew: manager_error empty on healthy package rows" "$(json_field "$T2/out.json" "$WGET_ROW" manager_error)" ""
+assert_eq "fake brew: every row has exactly 14 keys in schema order" "$(python3 -c 'import json,sys; expected="id,name,version,available_version,is_upgradable,source,manager,scope,pm_available,pm_version,error,manager_available,manager_version,manager_error".split(","); print(all(list(r.keys()) == expected for r in json.load(open(sys.argv[1]))))' "$T2/out.json")" "True"
 
 # ========================================================================
 echo "== 3. outdated rows: is_upgradable and available_version =="
@@ -459,6 +504,7 @@ run_runner "$T5/out.txt" \
 check "runner Install: exit 0" $? "$(cat "$T5/out.txt")"
 assert_eq "runner Install: single-line SUCCESS summary" "$(head -n 1 "$T5/out.txt")" "SUCCESS: brew Install wget completed"
 assert_eq "runner Install: only one stdout line" "$(wc -l <"$T5/out.txt")" "1"
+assert_eq "runner Install: successful stderr remains empty" "$(wc -c <"$T5/out.txt.stderr")" "0"
 file_contains "runner Install: brew install called with right args" "$T5/calls" '^install wget$'
 file_not_contains "runner Install: cask fallback NOT tried" "$T5/calls" 'install --cask'
 
@@ -518,6 +564,8 @@ RC8=$?
 assert_eq "runner unknown id: exit 1" "$RC8" "1"
 assert_contains "runner unknown id: FAILURE summary with exit code" "$(cat "$T8/out.txt")" "FAILURE exit="
 assert_contains "runner unknown id: FAILURE summary carries log tail" "$(cat "$T8/out.txt")" "No available formula"
+assert_contains "runner unknown id: failure marker reaches agent stderr" "$(cat "$T8/out.txt.stderr")" "FAILURE exit="
+assert_contains "runner unknown id: bounded log tail reaches agent stderr" "$(cat "$T8/out.txt.stderr")" "No available formula"
 
 # ========================================================================
 echo "== 9. root emulation: OCS_PKGMGR_BREW_USER delegates via sudo -u =="
@@ -729,6 +777,242 @@ assert_eq "runner invalid mode: exit 1" "$RC14" "1"
 assert_contains "runner invalid mode: FAILURE summary with exit code" "$(cat "$T14/out.txt")" "FAILURE exit="
 assert_contains "runner invalid mode: summary names the valid modes" "$(cat "$T14/out.txt")" "Uninstall|Reinstall"
 file_not_contains "runner invalid mode: no brew invocation" "$T14/calls" 'uninstall'
+
+# ========================================================================
+echo "== 15. runner token validation and path-traversal rejection =="
+T15="$WORK/tokens"
+FB15="$T15/bin"
+make_fake_brew "$FB15"
+mkdir -p "$T15/logs"
+: >"$T15/calls"
+long255=$(python3 -c 'print("a" * 255)')
+long256=$(python3 -c 'print("a" * 256)')
+for token in '-y' '--purge' '~root' '../../tmp/x' '@../..' '@scope/../x' '@scope/.' '/tmp/x' '../tmp/x' '..\tmp\x' '@scope\pkg' '@scope/pkg/extra' '@scope//pkg' '@/pkg' '@scope/' '.' '..' '@scope' '@' '@@scope/package' '@scope/@package' '@scope/-package' '@scope/~package' '@./pkg' '@../pkg' '@scope/..' "$long256"; do
+    : >"$T15/calls"
+    RUNNER_ARGS="-Mode Install -PackageId $token"
+    run_runner "$T15/out.txt" \
+        "PATH=$FB15:/usr/bin:/bin" \
+        "PKG_LOG_DIR=$T15/logs" \
+        "FAKE_BREW_CALLS=$T15/calls" \
+        "FAKE_BREW_LIST=vim 9.1"
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -qF 'FAILURE exit=2' "$T15/out.txt" &&
+       grep -qF 'FAILURE exit=2' "$T15/out.txt.stderr" && [ ! -s "$T15/calls" ]; then
+        ok "unsafe PackageId [$token] exits 2 before any brew call"
+    else
+        fail "unsafe PackageId [$token] was accepted or reached brew (rc=$rc out=$(cat "$T15/out.txt"))"
+    fi
+done
+for token in '@scope/pkg' 'name+test' 'name:test' 'name~test' 'name@test' '.pkg' "$long255"; do
+    : >"$T15/calls"
+    RUNNER_ARGS="-Mode Install -PackageId $token"
+    run_runner "$T15/out.txt" \
+        "PATH=$FB15:/usr/bin:/bin" \
+        "PKG_LOG_DIR=$T15/logs" \
+        "FAKE_BREW_CALLS=$T15/calls" \
+        "FAKE_BREW_LIST=vim 9.1"
+    rc=$?
+    if [ "$rc" -eq 0 ] && grep -qF 'SUCCESS' "$T15/out.txt" &&
+       [ ! -s "$T15/out.txt.stderr" ] && grep -qFx "install $token" "$T15/calls"; then
+        ok "valid PackageId [$token] is preserved through the brew call"
+    else
+        fail "valid PackageId [$token] was rejected or changed (rc=$rc out=$(cat "$T15/out.txt"))"
+    fi
+done
+for token in '-y' '--purge' '~root' '../svc' '@scope/pkg' '..\svc' '.' '..' 'name+test' 'name:test' 'name~test' 'name@test' 'approved@+:~' '@svc' '.svc' "$long256"; do
+    : >"$T15/calls"
+    RUNNER_ARGS="-Mode Install -PackageId wget -StopServices $token"
+    run_runner "$T15/out.txt" \
+        "PATH=$FB15:/usr/bin:/bin" \
+        "PKG_LOG_DIR=$T15/logs" \
+        "FAKE_BREW_CALLS=$T15/calls" \
+        "FAKE_BREW_LIST=vim 9.1"
+    rc=$?
+    if [ "$rc" -eq 2 ] && grep -qF 'FAILURE exit=2' "$T15/out.txt" &&
+       grep -qF 'FAILURE exit=2' "$T15/out.txt.stderr" && [ ! -s "$T15/calls" ]; then
+        ok "unsafe StopServices token [$token] exits 2 before any brew call"
+    else
+        fail "unsafe StopServices token [$token] was accepted or reached brew (rc=$rc out=$(cat "$T15/out.txt"))"
+    fi
+done
+for token in 'svc' 'name-test' 'name_test' 'name.test' 'Name123' "$long255"; do
+    : >"$T15/calls"
+    RUNNER_ARGS="-Mode Install -PackageId wget -StopServices $token"
+    run_runner "$T15/out.txt" \
+        "PATH=$FB15:/usr/bin:/bin" \
+        "PKG_LOG_DIR=$T15/logs" \
+        "FAKE_BREW_CALLS=$T15/calls" \
+        "FAKE_BREW_LIST=vim 9.1"
+    rc=$?
+    if [ "$rc" -eq 0 ] && grep -qF 'SUCCESS' "$T15/out.txt" &&
+       [ ! -s "$T15/out.txt.stderr" ] && grep -qFx "services stop $token" "$T15/calls"; then
+        ok "valid StopServices token [$token] is not silently skipped"
+    else
+        fail "valid StopServices token [$token] was rejected or skipped (rc=$rc out=$(cat "$T15/out.txt"))"
+    fi
+done
+
+# ========================================================================
+echo "== 16. shared runner/collector token contract vectors =="
+contract255=$(python3 -c 'print("a" * 255)')
+contract256=$(python3 -c 'print("a" * 256)')
+scoped255=$(python3 -c 'print("@" + "s" * 121 + "/" + "p" * 132)')
+scoped256=$(python3 -c 'print("@" + "s" * 122 + "/" + "p" * 132)')
+run_package_contract_vectors() {
+    local label=$1 token shown
+    for token in 'pkg' 'name+test' 'name:test' 'name~test' 'name@test' '@scope/pkg' '@scope.name/pkg.name' '.pkg' "$contract255" "$scoped255"; do
+        shown=$(printf '%q' "$token"); [ ${#shown} -le 60 ] || shown="${shown:0:57}..."
+        if valid_package_token "$token"; then ok "$label accepts package [$shown]"; else fail "$label rejects valid package [$shown]"; fi
+    done
+    for token in '' "$contract256" "$scoped256" '-y' '--purge' '~root' '/tmp/x' '../tmp/x' '../../tmp/x' '..\tmp\x' '@scope\pkg' '@scope' '@' '@@scope/package' '@scope/@package' '@scope/-package' '@scope/~package' '@scope/pkg/extra' '@scope//pkg' '@/pkg' '@scope/' '@../..' '@scope/../x' '@scope/.' '@scope/..' '@./pkg' '@../pkg' '.' '..' 'name space' $'name\n' 'päckage'; do
+        shown=$(printf '%q' "$token"); [ ${#shown} -le 60 ] || shown="${shown:0:57}..."
+        if valid_package_token "$token"; then fail "$label accepts invalid package [$shown]"; else ok "$label rejects package [$shown]"; fi
+    done
+}
+run_service_contract_vectors() {
+    local label=$1 token shown
+    for token in 'svc' 'name-test' 'name_test' 'name.test' 'Name123' "$contract255"; do
+        shown=$(printf '%q' "$token"); [ ${#shown} -le 60 ] || shown="${shown:0:57}..."
+        if valid_service_token "$token"; then ok "$label accepts service [$shown]"; else fail "$label rejects valid service [$shown]"; fi
+    done
+    for token in '' "$contract256" '-svc' '~svc' '.svc' '.' '..' '@svc' 'name+test' 'name:test' 'name~test' 'name@test' 'approved@+:~' '@scope/pkg' '../svc' '/svc' '..\svc' 'name space' $'name\n' 'svc*'; do
+        shown=$(printf '%q' "$token"); [ ${#shown} -le 60 ] || shown="${shown:0:57}..."
+        if valid_service_token "$token"; then fail "$label accepts invalid service [$shown]"; else ok "$label rejects service [$shown]"; fi
+    done
+}
+extract_between() { # file output start-marker end-marker
+    python3 - "$1" "$2" "$3" "$4" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+a = s.index(sys.argv[3])
+b = s.index(sys.argv[4], a + len(sys.argv[3]))
+Path(sys.argv[2]).write_text(s[a:b])
+PY
+}
+extract_between "$RUNNER" "$T15/contract-runner-package.sh" 'valid_package_segment() {' 'valid_service_token() {'
+. "$T15/contract-runner-package.sh"
+run_package_contract_vectors 'macOS runner'
+extract_between "$RUNNER" "$T15/contract-runner-service.sh" 'valid_service_token() {' 'validate_runner_tokens() {'
+. "$T15/contract-runner-service.sh"
+run_service_contract_vectors 'macOS runner'
+extract_between "$COLLECTOR" "$T15/contract-collector-package.sh" 'valid_package_segment() {' 'add_row() {'
+. "$T15/contract-collector-package.sh"
+run_package_contract_vectors 'macOS collector'
+
+# ========================================================================
+echo "== 17. collector package-ID enforcement and legacy-cache rejection =="
+T17="$WORK/collector-contract"
+FB17="$T17/bin"
+make_fake_brew "$FB17"
+mkdir -p "$T17/logs"
+: >"$T17/calls"
+run_collector "$T17/out.json" \
+    "PATH=$FB17:/usr/bin:/bin" \
+    "PKG_CACHE_DIR=$T17/last-scan.json" \
+    "PKG_LOG_DIR=$T17/logs" \
+    "FAKE_BREW_CALLS=$T17/calls" \
+    "FAKE_BREW_LIST=$(printf '%s\n' 'name+test 1.0' 'name:test 1.0' 'name~test 1.0' 'name@test 1.0' '@scope/pkg 1.0' '@scope.name/pkg.name 1.0' '.pkg 1.0' '@@scope/package 1.0' '@scope/@package 1.0' '@scope 1.0' '../bad 1.0')"
+check "collector contract scan exits 0" $?
+for token in 'name+test' 'name:test' 'name~test' 'name@test' '@scope/pkg' '@scope.name/pkg.name' '.pkg'; do
+    row=$(json_find "$T17/out.json" id "$token")
+    check "collector preserves valid package ID [$token]" $([ "$row" -ge 0 ]; echo $?)
+done
+assert_eq "collector omits all unsafe package ID rows" "$(python3 -c 'import json,sys; print(sum(1 for r in json.load(open(sys.argv[1])) if r["id"] in ("@@scope/package","@scope/@package","@scope","../bad")))' "$T17/out.json")" "0"
+assert_contains "collector marks unsafe IDs as ambiguous" "$(json_field "$T17/out.json" 0 manager_error)" "unsafe package id"
+check "collector scan with unsafe IDs is not cached" $([ ! -e "$T17/last-scan.json" ]; echo $?)
+assert_eq "collector diagnostics do not leak to stderr" "$(wc -c <"$T17/out.json.stderr")" "0"
+
+T17C="$WORK/collector-cache-contract"
+FB17C="$T17C/bin"
+make_fake_brew "$FB17C"
+mkdir -p "$T17C/logs"
+: >"$T17C/calls"
+run_collector "$T17C/initial.json" \
+    "PATH=$FB17C:/usr/bin:/bin" "PKG_CACHE_DIR=$T17C/last-scan.json" \
+    "PKG_LOG_DIR=$T17C/logs" "FAKE_BREW_CALLS=$T17C/calls" \
+    "FAKE_BREW_LIST=wget 1.0"
+check "healthy cache fixture is created" $([ -s "$T17C/last-scan.json" ]; echo $?)
+for badid in '../bad' 7; do
+    python3 - "$T17C/last-scan.json" "$badid" <<'PY'
+import json, sys
+p = sys.argv[1]
+rows = json.load(open(p))
+bad = sys.argv[2]
+value = 7 if bad == '7' else bad
+for row in rows:
+    if row.get('id'):
+        row['id'] = value
+        break
+with open(p, 'w') as f:
+    json.dump(rows, f, separators=(',', ':'))
+PY
+    before=$(grep -c . "$T17C/calls")
+    run_collector "$T17C/fresh.json" \
+        "PATH=$FB17C:/usr/bin:/bin" "PKG_CACHE_DIR=$T17C/last-scan.json" \
+        "PKG_LOG_DIR=$T17C/logs" "FAKE_BREW_CALLS=$T17C/calls" \
+        "FAKE_BREW_LIST=wget 1.0"
+    after=$(grep -c . "$T17C/calls")
+    check "legacy cache ID [$badid] triggers a fresh scan" $([ "$after" -gt "$before" ]; echo $?)
+    assert_eq "legacy cache ID [$badid] is absent from fresh output" "$(json_field "$T17C/fresh.json" 0 id)" "wget"
+done
+
+# ========================================================================
+echo "== 18. Unix reboot status and bounded dual-stream summaries =="
+T18="$WORK/reboot"
+FB18="$T18/bin"
+make_fake_brew "$FB18"
+mkdir -p "$T18/logs"
+: >"$T18/calls"
+RUNNER_ARGS="-Mode Install -PackageId wget"
+run_runner "$T18/out.txt" \
+    "PATH=$FB18:/usr/bin:/bin" "PKG_LOG_DIR=$T18/logs" \
+    "FAKE_BREW_CALLS=$T18/calls" "FAKE_BREW_LIST=vim 9.1" \
+    "FAKE_BREW_INSTALL_OUTPUT=Please reboot to complete installation"
+rc=$?
+assert_eq "Unix observes reboot exit 3010 modulo 256 as 194" "$rc" "194"
+assert_contains "reboot marker remains on stdout" "$(cat "$T18/out.txt")" "REBOOT-REQUIRED"
+assert_contains "authoritative reboot marker reaches stderr" "$(cat "$T18/out.txt.stderr")" "REBOOT-REQUIRED"
+
+T18B="$WORK/bounded-failure"
+FB18B="$T18B/bin"
+make_fake_brew "$FB18B"
+mkdir -p "$T18B/logs"
+: >"$T18B/calls"
+long_error=$(python3 -c 'print("x" * 5000)')
+run_runner "$T18B/out.txt" \
+    "PATH=$FB18B:/usr/bin:/bin" "PKG_LOG_DIR=$T18B/logs" \
+    "FAKE_BREW_CALLS=$T18B/calls" "FAKE_BREW_LIST=vim 9.1" \
+    "FAKE_BREW_INSTALL_FAIL=wget" "FAKE_BREW_INSTALL_ERROR=$long_error"
+rc=$?
+assert_eq "bounded failure fixture exits 1" "$rc" "1"
+python3 - "$T18B/out.txt" "$T18B/out.txt.stderr" <<'PY'
+import sys
+for path in sys.argv[1:]:
+    lines = open(path).read().splitlines()
+    assert len(lines) == 1, (path, len(lines))
+    assert len(lines[0]) <= 4003, (path, len(lines[0]))
+    assert 'FAILURE exit=1' in lines[0] and 'xxx' in lines[0]
+PY
+check "failure marker and bounded log tail reach stdout and stderr" $?
+
+# ========================================================================
+echo "== 19. brew prerelease comparison =="
+T19="$WORK/prerelease"
+mkdir -p "$T19"
+python3 - "$RUNNER" "$T19/version-functions.sh" <<'PY'
+from pathlib import Path
+import sys
+s = Path(sys.argv[1]).read_text()
+a = s.index('brew_numeric_compare() {')
+b = s.index('\nversion_ge() {', a) + 1
+Path(sys.argv[2]).write_text(s[a:b])
+PY
+. "$T19/version-functions.sh"
+if brew_version_ge 1.2.3 1.2.3-beta; then ok 'brew release is newer than its prerelease'; else fail 'brew prerelease ordering is wrong'; fi
+if ! brew_version_ge 1.2.3-beta 1.2.3; then ok 'brew prerelease is older than release'; else fail 'brew prerelease compared as newer'; fi
+if brew_version_ge 1.2.3-beta.10 1.2.3-beta.2; then ok 'brew prerelease numeric segments compare naturally'; else fail 'brew prerelease numeric comparison failed'; fi
+if brew_version_ge 1.2.3_1 1.2.3 && brew_version_ge 1.2.3 1.2.3.0; then ok 'brew revisions and trailing zero segments compare correctly'; else fail 'brew revision comparison failed'; fi
 
 # ========================================================================
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

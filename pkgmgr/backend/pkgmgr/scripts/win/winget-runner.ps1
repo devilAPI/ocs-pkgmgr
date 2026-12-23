@@ -1,44 +1,12 @@
 <#
 .SYNOPSIS
-  Winget action runner for the OCS Inventory v3 pkgmgr extension (Windows),
-  executed by OCS deployment packages.
+  Winget action runner for the OCS Inventory v3 pkgmgr extension.
 
 .DESCRIPTION
-  Modes:
-    -Mode Install      -PackageId <id>          winget install
-    -Mode Upgrade      -PackageId <id>          winget upgrade <id>
-    -Mode UpgradeAll                            winget upgrade --all
-    -Mode Uninstall    -PackageId <id>          winget uninstall --id <id>
-    -Mode Reinstall    -PackageId <id>          winget uninstall followed by
-                                               winget install
-
-  Uninstall/Reinstall semantics:
-    - Uninstall issues `winget uninstall --id <id> --silent
-      --accept-source-agreements --disable-interactivity` WITHOUT --scope:
-      winget matches the recorded installation, so per-user packages are
-      uninstalled per-user and machine packages machine-wide.
-    - Reinstall uninstalls first, then installs with the same flags as the
-      Install path (incl. --scope machine with the no-scope retry).
-    - Idempotency: Uninstall of a package that is not installed prints
-      "ALREADY-ABSENT: <id>" and exits 0; Reinstall of a not-installed
-      package skips the uninstall step and runs a plain install.
-
-  Optional pre-step (-CloseProcesses "PDF24,Teams,..."): graceful close of
-  each process (CloseMainWindow), wait for the grace period, then Stop-Process.
-
-  Exit codes / semantics (mapped to the deployment Result comment):
-    0    success (or already up to date -> idempotent)
-    3010 reboot required
-    1    winget failure (comment carries the log tail)
-    2    winget unavailable on this machine
-
-  This provider is winget-only: on Windows, winget is the only package
-  manager it handles.
-
-  Logs to %ProgramData%\OCSInventory\pkgmgr\logs\.
-
-.PARAMETER CloseProcesses
-  Comma-separated process names to close before the winget operation.
+  Install/Upgrade/UpgradeAll/Uninstall/Reinstall with bounded winget calls,
+  secure unique logging, process-tree termination on timeout, and explicit
+  reinstall partial-failure reporting.  No direct untimed winget fallback is
+  used for version, list, or action commands.
 #>
 
 [CmdletBinding()]
@@ -46,41 +14,190 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('Install', 'Upgrade', 'UpgradeAll', 'Uninstall', 'Reinstall')]
     [string]$Mode,
-
     [string]$PackageId = '',
-
     [string]$CloseProcesses = '',
-
     [ValidateRange(0, 3600)]
     [int]$CloseGracePeriodSeconds = 30,
-
-    # server-controlled: reject absurd values (0/negative would make
-    # WaitForExit throw and fall back to an untimed invocation)
     [ValidateRange(30, 86400)]
     [int]$TimeoutSeconds = 1800,
-
     [ValidateRange(1, 3650)]
     [int]$LogRetentionDays = 30,
-
     [ValidateSet('Error', 'Warning', 'Info')]
-    [string]$LogLevel = 'Info'
+    [string]$LogLevel = 'Info',
+    [string]$LogDir = ''
 )
 
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
+$script:IsWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+$script:LogFile = $null
+$script:LogReady = $false
+if (-not $LogDir) {
+    $LogDir = if ($env:PKG_LOG_DIR) { $env:PKG_LOG_DIR } else { Join-Path $env:ProgramData 'OCSInventory\pkgmgr\logs' }
+}
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'Info')
+    if (-not $script:LogReady) { return }
+    if ($Level -eq 'Info' -and $LogLevel -eq 'Error') { return }
+    if ($Level -eq 'Info' -and $LogLevel -eq 'Warning') { return }
+    $line = "{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}" -f (Get-Date), $Level, $Message
+    Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 -ErrorAction Stop
+}
+
+function Get-BoundedSummary {
+    param([string]$Text, [int]$Maximum = 4000)
+    $flat = "$Text" -replace '[\r\n]+', ' '
+    if ($flat.Length -gt $Maximum) { return $flat.Substring(0, $Maximum) + '...' }
+    return $flat
+}
+
+function Get-LogTail {
+    param([int]$Lines = 15)
+    if ($script:LogFile -and (Test-Path -LiteralPath $script:LogFile)) {
+        $tail = ((Get-Content -LiteralPath $script:LogFile -Tail $Lines) -join ' | ')
+        $bounded = Get-BoundedSummary -Text $tail -Maximum 2000
+        return $bounded
+    }
+    return ''
+}
+
+function Write-ResultSummary {
+    param([string]$Summary, [switch]$IncludeStdErr)
+    $bounded = Get-BoundedSummary -Text $Summary -Maximum 4000
+    # Keep the direct-caller stdout contract.  The OCS agent keeps stderr for
+    # nonzero Results, so mirror only failure/reboot markers to stderr.
+    Write-Output $bounded
+    if ($IncludeStdErr) { [Console]::Error.WriteLine($bounded) }
+}
+
+function Test-PackageSegment {
+    param([object]$Value)
+    if ($null -eq $Value -or $Value -isnot [string]) { return $false }
+    $text = [string]$Value
+    if ($text.Length -lt 1 -or $text.Length -gt 255 -or $text -eq '.' -or $text -eq '..') { return $false }
+    # Leading @ is reserved for the scoped delimiter; option, tilde and path
+    # prefixes are forbidden in ordinary IDs and in both scoped segments.
+    if ($text.StartsWith('-') -or $text.StartsWith('~') -or
+        $text.StartsWith('/') -or $text.StartsWith('@')) { return $false }
+    return $text -match '^[A-Za-z0-9._+:~@-]+\z'
+}
+
+function Test-PackageToken {
+    param([object]$Token)
+    if ($null -eq $Token -or $Token -isnot [string]) { return $false }
+    $text = [string]$Token
+    if ($text.Length -lt 1 -or $text.Length -gt 255 -or $text.Contains('\')) { return $false }
+    $slashCount = @($text.ToCharArray() | Where-Object { $_ -eq '/' }).Count
+    if ($slashCount -eq 0) { return Test-PackageSegment -Value $text }
+    # The only slash-containing form is exactly @scope/package.  Splitting
+    # after the leading @ plus the count check rejects extra/empty segments.
+    if ($slashCount -ne 1 -or -not $text.StartsWith('@')) { return $false }
+    $parts = $text.Substring(1).Split('/')
+    if ($parts.Count -ne 2) { return $false }
+    $scopeOk = Test-PackageSegment -Value $parts[0]
+    $packageOk = Test-PackageSegment -Value $parts[1]
+    return ($scopeOk -and $packageOk)
+}
+
+function Test-ProcessToken {
+    param([object]$Value)
+    if ($null -eq $Value -or $Value -isnot [string]) { return $false }
+    $text = [string]$Value
+    if ($text.Length -lt 1 -or $text.Length -gt 255) { return $false }
+    # This is intentionally NOT the package validator.  The shared process /
+    # service subset is narrower and rejects every leading dot as well as
+    # option/tilde prefixes, whitespace, paths and @ + : ~ characters.
+    if ($text.StartsWith('-') -or $text.StartsWith('~') -or $text.StartsWith('.')) { return $false }
+    return $text -match '^[A-Za-z0-9_.-]+\z'
+}
+
+function Test-SecureDirectory {
+    param([string]$Path)
+    try {
+        if (-not $Path) { return $false }
+        if (-not (Test-Path -LiteralPath $Path)) {
+            $null = New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop
+        }
+        $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if (-not $item.PSIsContainer -or $item.LinkType) { return $false }
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        if ($script:IsWindowsPlatform) {
+            $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+            $current = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            if ($acl.Owner -ne $current -and $acl.Owner -notmatch 'Administrators|SYSTEM') { return $false }
+            $writeRights = [Security.AccessControl.FileSystemRights]::Write -bor
+                [Security.AccessControl.FileSystemRights]::Modify -bor
+                [Security.AccessControl.FileSystemRights]::FullControl
+            foreach ($rule in $acl.Access) {
+                $identity = "$($rule.IdentityReference)"
+                if ($rule.AccessControlType -eq 'Allow' -and
+                    ($rule.FileSystemRights -band $writeRights) -ne 0 -and
+                    $identity -match 'Everyone|BUILTIN\\Users|Authenticated Users') {
+                    return $false
+                }
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Initialize-Logging {
+    if (-not (Test-SecureDirectory -Path $LogDir)) {
+        throw "secure log directory is unavailable or unsafe: $LogDir"
+    }
+    $name = 'winget-action-{0:yyyyMMdd-HHmmss}-{1}-{2}.log' -f (Get-Date), $PID, ([guid]::NewGuid().ToString('N'))
+    $path = Join-Path $LogDir $name
+    $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $stream.Dispose()
+    $script:LogFile = $path
+    $script:LogReady = $true
+    try {
+        Get-ChildItem -LiteralPath $LogDir -Filter 'winget-action-*.log' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $path -and $_.LastWriteTime -lt (Get-Date).AddDays(-$LogRetentionDays) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    } catch { }
+    Write-Log "=== winget action start: mode=$Mode package=$PackageId ==="
+}
+
+function New-CaptureDirectory {
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ('ocs-pkgmgr-capture-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $path -ErrorAction Stop
+    if (-not (Test-SecureDirectory -Path $path)) { throw "unsafe capture directory: $path" }
+    return $path
+}
+
+function Stop-ProcessTree {
+    param([int]$Id)
+    if ($script:IsWindowsPlatform) {
+        & taskkill.exe /PID $Id /T /F 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue }
+        return
+    }
+    $rows = @(& ps -eo pid=,ppid= 2>$null)
+    $children = @{}
+    foreach ($row in $rows) {
+        $parts = ("$row" -split '\s+') | Where-Object { $_ }
+        if ($parts.Count -ge 2) {
+            $ppid = [int]$parts[1]
+            if (-not $children.ContainsKey($ppid)) { $children[$ppid] = @() }
+            $children[$ppid] += [int]$parts[0]
+        }
+    }
+    $visit = {
+        param([int]$Parent)
+        foreach ($child in @($children[$Parent])) {
+            & $visit $child
+            Stop-Process -Id $child -Force -ErrorAction SilentlyContinue
+        }
+    }
+    & $visit $Id
+    Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
+}
 
 function Find-WingetExe {
-    # winget (App Installer) is a per-user Store app: its execution alias is
-    # not on PATH in service/SYSTEM contexts, and C:\Program Files\WindowsApps
-    # cannot be enumerated even by SYSTEM. Resolve it robustly:
-    # 1. PATH (interactive sessions)
-    # 2. current user's LOCALAPPDATA alias
-    # 3. any user profile's WindowsApps alias (exact glob, no enumeration)
     $exe = Get-Command winget.exe -ErrorAction SilentlyContinue |
         Select-Object -First 1 -ExpandProperty Source
-    # per-user execution aliases (WindowsApps reparse points) cannot be
-    # executed by another account - e.g. the OCS agent service running as
-    # SYSTEM ("The file cannot be accessed by the system") - so prefer the
-    # real package binary under WindowsApps, which every account can run.
     if (-not $exe) {
         try {
             $pkgDir = Get-ChildItem 'C:\Program Files\WindowsApps' `
@@ -106,35 +223,57 @@ function Find-WingetExe {
     return $exe
 }
 
-$script:WingetExe = Find-WingetExe
-
-$LogDir = Join-Path $env:ProgramData 'OCSInventory\pkgmgr\logs'
-if (-not (Test-Path $LogDir)) {
-    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
-}
-$LogFile = Join-Path $LogDir ("winget-action-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
-
-# purge old action logs; a purge failure must never abort the action
-try {
-    Get-ChildItem $LogDir -Filter 'winget-action-*.log' -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -ne $LogFile -and $_.LastWriteTime -lt (Get-Date).AddDays(-$LogRetentionDays) } |
-        Remove-Item -ErrorAction SilentlyContinue
-} catch { }
-
-function Write-Log {
-    param([string]$Message, [string]$Level = 'Info')
-    if ($Level -eq 'Info' -and $LogLevel -eq 'Error') { return }
-    if ($Level -eq 'Info' -and $LogLevel -eq 'Warning') { return }
-    $line = "{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}" -f (Get-Date), $Level, $Message
-    Add-Content -Path $LogFile -Value $line
-}
-
-function Get-LogTail {
-    param([int]$Lines = 15)
-    if (Test-Path $LogFile) {
-        return ((Get-Content $LogFile -Tail $Lines) -join ' | ')
+function Invoke-WingetCapture {
+    param([string[]]$WingetArgs, [int]$TimeoutSec)
+    $tempDir = $null
+    $proc = $null
+    try {
+        if (-not $script:WingetExe) { return @{ Code = -2; Output = @('winget is not available') } }
+        $tempDir = New-CaptureDirectory
+        $outFile = Join-Path $tempDir 'stdout.txt'
+        $errFile = Join-Path $tempDir 'stderr.txt'
+        $null = [System.IO.File]::Open($outFile, [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+        $null = [System.IO.File]::Open($errFile, [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+        $proc = Start-Process -FilePath $script:WingetExe -ArgumentList $WingetArgs `
+            -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $null = $proc.Handle
+        if (-not $proc.WaitForExit([math]::Max(1, $TimeoutSec) * 1000)) {
+            Write-Log "winget timed out after $TimeoutSec seconds; killing installer tree" 'Warning'
+            Stop-ProcessTree -Id $proc.Id
+            $null = $proc.WaitForExit(5000)
+            $lines = @((Get-Content $outFile -ErrorAction SilentlyContinue) +
+                (Get-Content $errFile -ErrorAction SilentlyContinue))
+            return @{ Code = 124; Output = @($lines + "winget timed out after $TimeoutSec seconds") }
+        }
+        $null = $proc.WaitForExit()
+        $lines = @((Get-Content $outFile -ErrorAction SilentlyContinue) +
+            (Get-Content $errFile -ErrorAction SilentlyContinue))
+        return @{ Code = $proc.ExitCode; Output = $lines }
+    } catch {
+        if ($proc) {
+            try { if (-not $proc.HasExited) { Stop-ProcessTree -Id $proc.Id } } catch { }
+        }
+        Write-Log "process capture failed: $($_.Exception.Message); no untimed fallback" 'Error'
+        return @{ Code = -2; Output = @("winget failed: $($_.Exception.Message)") }
+    } finally {
+        if ($tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    return ''
+}
+
+function Invoke-WingetCommand {
+    param([string[]]$WingetArgs)
+    Write-Log ("running: " + $script:WingetExe + " " + ($WingetArgs -join ' '))
+    $result = Invoke-WingetCapture -WingetArgs $WingetArgs -TimeoutSec $TimeoutSeconds
+    foreach ($line in $result.Output) { Write-Log "winget: $line" }
+    return $result
+}
+
+function Test-Winget {
+    if (-not $script:WingetExe) { return $false }
+    $result = Invoke-WingetCapture -WingetArgs @('--version') -TimeoutSec ([math]::Min(15, $TimeoutSeconds))
+    return ($result.Code -eq 0 -and @($result.Output | Where-Object { "$($_.Trim())" }).Count -gt 0)
 }
 
 function Stop-ListedProcesses {
@@ -142,20 +281,17 @@ function Stop-ListedProcesses {
     foreach ($name in $ProcessNames) {
         $name = $name.Trim()
         if (-not $name) { continue }
-        # Get-Process/Stop-Process -Name accept wildcards: a DB-supplied value
-        # like "*" would kill every process as SYSTEM. Only plain names are
-        # safe - reject anything with wildcard or other non-safe characters.
-        if ($name -notmatch '^[A-Za-z0-9_. -]+$') {
-            Write-Log "skipping process '$name': name contains unsafe characters (only [A-Za-z0-9_. -] allowed)" 'Warning'
-            continue
+        # Shared server/client process contract: only [A-Za-z0-9_.-]+, max
+        # 255, with no leading dot/dash/tilde.  Package-only @ + : ~ and every
+        # whitespace/path form are rejected rather than silently skipped.
+        if (-not (Test-ProcessToken -Value $name)) {
+            throw "unsafe process name '$name'"
         }
         $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
         if ($procs.Count -eq 0) { Write-Log "process '$name' not running"; continue }
-        Write-Log "closing process '$name' ($($procs.Count) instance(s))" 'Info'
+        Write-Log "closing process '$name' ($($procs.Count) instance(s))"
         foreach ($p in $procs) {
-            try {
-                $null = $p.CloseMainWindow()
-            } catch { }
+            try { $null = $p.CloseMainWindow() } catch { }
         }
         $deadline = (Get-Date).AddSeconds($GraceSeconds)
         while ((Get-Date) -lt $deadline) {
@@ -168,13 +304,15 @@ function Stop-ListedProcesses {
             Write-Log "process '$name' did not exit gracefully, stopping" 'Warning'
             Stop-Process -Name $name -Force -ErrorAction SilentlyContinue
         }
+        # Never continue to an installer while a requested process survives.
+        $remaining = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+        if ($remaining.Count -gt 0) {
+            throw "process '$name' remains running after graceful close and Stop-Process"
+        }
     }
 }
 
 function Find-TableHeader {
-    # winget may print warnings/prose before (or instead of) the table; the
-    # header is the first line naming all expected columns. Same approach as
-    # the collector's Find-TableHeader.
     param([string[]]$Lines, [string[]]$Columns)
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         $misses = 0
@@ -187,10 +325,6 @@ function Find-TableHeader {
 }
 
 function Test-WingetIdInstalled {
-    # Parses `winget list` output: the package is installed only when a DATA
-    # row (after the table header) shows the exact package id in the Id
-    # column. Line counting is wrong here: winget prints warnings/prose, so
-    # an absent package can easily produce >= 3 lines.
     param([string[]]$Lines, [string]$Id)
     $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
     if ($start -lt 0) { return $false }
@@ -201,92 +335,118 @@ function Test-WingetIdInstalled {
     for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if (-not $line -or $line.Trim().Length -eq 0) { continue }
-        # skip the dashed separator row right after the header
-        if ($line -match '^-+\s*$') { continue }
+        if ($line -match '^[-\s]+$') { continue }
         if ($line.Length -le $idxId) { continue }
         $id = if ($line.Length -gt $idxVersion) {
             $line.Substring($idxId, $idxVersion - $idxId).Trim()
-        } else {
-            $line.Substring($idxId).Trim()
-        }
+        } else { $line.Substring($idxId).Trim() }
         if ($id -eq $Id) { return $true }
     }
     return $false
 }
 
-function Test-Winget {
-    try {
-        if (-not $script:WingetExe) { return $false }
-        $out = & $script:WingetExe --version 2>$null
-        return ($LASTEXITCODE -eq 0 -and "$out")
-    } catch { return $false }
+function Get-WingetInstalledInfo {
+    param([string[]]$Lines, [string]$Id)
+    $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
+    if ($start -lt 0) { return $null }
+    $header = $Lines[$start]
+    $idxId = $header.IndexOf('Id')
+    $idxVersion = $header.IndexOf('Version')
+    $idxSource = $header.IndexOf('Source')
+    if ($idxId -lt 0 -or $idxVersion -le $idxId) { return $null }
+    for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
+        $line = $Lines[$i]
+        if (-not $line -or $line.Trim().Length -eq 0 -or $line -match '^[-\s]+$') { continue }
+        if ($line.Length -le $idxId) { continue }
+        $rowId = if ($line.Length -gt $idxVersion) {
+            $line.Substring($idxId, $idxVersion - $idxId).Trim()
+        } else { $line.Substring($idxId).Trim() }
+        if ($rowId -ne $Id) { continue }
+        $version = ''
+        if ($line.Length -gt $idxVersion) {
+            $length = if ($idxSource -gt $idxVersion) { $idxSource - $idxVersion } else { $line.Length - $idxVersion }
+            $version = $line.Substring($idxVersion, $length).Trim()
+        }
+        # Source is deliberately not used as scope.  The runner does not
+        # guess a scope for restoration; no-scope winget selects the record.
+        return @{ id = $rowId; version = $version; scope = 'unknown' }
+    }
+    return $null
 }
 
-function Invoke-WingetCapture {
-    # Runs winget with output redirected to temp files and enforces a timeout.
-    # Falls back to direct invocation when Start-Process is unavailable.
-    param([string[]]$WingetArgs, [int]$TimeoutSec)
-    try {
-        $outFile = [System.IO.Path]::GetTempFileName()
-        $errFile = [System.IO.Path]::GetTempFileName()
-        try {
-            $proc = Start-Process -FilePath $script:WingetExe -ArgumentList $WingetArgs -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-            # cache the handle: without it ExitCode is null after WaitForExit
-            $null = $proc.Handle
-            if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
-                Write-Log "winget timed out after $TimeoutSec seconds, killing process" 'Warning'
-                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
-                return @{ Code = 124; Output = @("winget timed out after $TimeoutSec seconds") }
-            }
-            return @{ Code = $proc.ExitCode; Output = @((Get-Content $outFile -ErrorAction SilentlyContinue) + (Get-Content $errFile -ErrorAction SilentlyContinue)) }
-        } finally {
-            Remove-Item $outFile, $errFile -Force -ErrorAction SilentlyContinue
+# Fail before discovery, process stops, list queries, or changes if logging
+# cannot be opened safely.  Log names are unique across concurrent actions.
+try {
+    Initialize-Logging
+} catch {
+    Write-ResultSummary -Summary "FAILURE exit=1: secure logging unavailable; action refused: $($_.Exception.Message)" -IncludeStdErr
+    exit 1
+}
+
+# Validate all server-supplied tokens after secure logging is available but
+# before winget discovery, list/version probes, process stops, or changes.
+$tokenError = ''
+if ($PackageId -and -not (Test-PackageToken -Token $PackageId)) {
+    $tokenError = 'unsafe PackageId token'
+}
+if (-not $tokenError -and $CloseProcesses) {
+    foreach ($name in $CloseProcesses.Split(',')) {
+        $name = $name.Trim()
+        if ($name -and -not (Test-ProcessToken -Value $name)) {
+            $tokenError = 'unsafe CloseProcesses token'
+            break
         }
-    } catch {
-        Write-Log "process capture failed ($($_.Exception.Message)), falling back to direct invocation" 'Warning'
-        $output = & $script:WingetExe @WingetArgs 2>&1
-        return @{ Code = $LASTEXITCODE; Output = @($output) }
     }
 }
-
-function Invoke-WingetCommand {
-    param([string[]]$WingetArgs)
-    Write-Log ("running: " + $script:WingetExe + " " + ($WingetArgs -join ' '))
-    $result = Invoke-WingetCapture -WingetArgs $WingetArgs -TimeoutSec $TimeoutSeconds
-    foreach ($line in $result.Output) { Write-Log "winget: $line" }
-    return $result
+if ($tokenError) {
+    Write-Log "FAILURE: $tokenError" 'Error'
+    Write-ResultSummary -Summary "FAILURE exit=2: $tokenError" -IncludeStdErr
+    exit 2
 }
 
-# --- main ----------------------------------------------------------------------
-$commonArgs = @(
-    '--silent',
-    '--source',
-    'winget',
-    '--accept-package-agreements',
-    '--accept-source-agreements',
-    '--disable-interactivity'
-)
+$script:WingetExe = Find-WingetExe
 
-Write-Log "=== winget action start: mode=$Mode package=$PackageId ==="
+$commonArgs = @(
+    '--silent', '--source', 'winget', '--accept-package-agreements',
+    '--accept-source-agreements', '--disable-interactivity'
+)
 
 if (-not (Test-Winget)) {
     Write-Log 'winget not available on this machine' 'Error'
-    Write-Output 'WINGET-UNAVAILABLE: winget is not installed on this machine'
+    Write-ResultSummary -Summary 'WINGET-UNAVAILABLE: winget is not installed on this machine' -IncludeStdErr
     exit 2
 }
 
 if ($CloseProcesses) {
-    $names = $CloseProcesses.Split(',')
-    Stop-ListedProcesses -ProcessNames $names -GraceSeconds $CloseGracePeriodSeconds
+    try {
+        Stop-ListedProcesses -ProcessNames $CloseProcesses.Split(',') -GraceSeconds $CloseGracePeriodSeconds
+    } catch {
+        Write-Log "process pre-step failed: $($_.Exception.Message)" 'Error'
+        Write-ResultSummary -Summary "FAILURE exit=1 : $($_.Exception.Message)" -IncludeStdErr
+        exit 1
+    }
 }
 
-# Idempotency pre-check: is the target state already present?
 $packageInstalled = $false
+$priorVersion = ''
+$priorScope = 'unknown'
 if ($PackageId -and ($Mode -eq 'Install' -or $Mode -eq 'Uninstall' -or $Mode -eq 'Reinstall')) {
-    $installed = & $script:WingetExe list --id $PackageId --exact --source winget --disable-interactivity 2>$null
-    # judge the table, not the line count: winget prints warnings/prose, so
-    # an absent package can look installed when only lines are counted
-    if ($LASTEXITCODE -eq 0 -and (Test-WingetIdInstalled -Lines @($installed | ForEach-Object { "$_" }) -Id $PackageId)) { $packageInstalled = $true }
+    # List is timed just like actions.  A failed/ambiguous list is not proof
+    # of absence and must not trigger an uninstall or a fresh install.
+    $listResult = Invoke-WingetCommand -WingetArgs @('list', '--id', $PackageId, '--exact',
+        '--source', 'winget', '--disable-interactivity')
+    if ($listResult.Code -ne 0) {
+        Write-Log "installed-package pre-check failed (exit $($listResult.Code))" 'Error'
+        Write-ResultSummary -Summary "FAILURE exit=$($listResult.Code) : $(Get-LogTail)" -IncludeStdErr
+        exit 1
+    }
+    $listLines = @($listResult.Output | ForEach-Object { "$_" })
+    $info = Get-WingetInstalledInfo -Lines $listLines -Id $PackageId
+    if ($info) {
+        $packageInstalled = $true
+        $priorVersion = "$($info.version)"
+        $priorScope = "$($info.scope)"
+    }
     if ($Mode -eq 'Install' -and $packageInstalled) {
         Write-Log "package '$PackageId' already installed - nothing to do"
         Write-Output "ALREADY-INSTALLED: $PackageId"
@@ -302,30 +462,25 @@ if ($PackageId -and ($Mode -eq 'Install' -or $Mode -eq 'Uninstall' -or $Mode -eq
     }
 }
 
-# winget uninstall invocation (shared by Uninstall and the Reinstall pre-step):
-# no --scope - winget matches the recorded installation, so per-user packages
-# are uninstalled per-user and machine packages machine-wide.
 $uninstallArgs = @(
-    'uninstall',
-    '--id',
-    $PackageId,
-    '--silent',
-    '--accept-source-agreements',
-    '--disable-interactivity'
+    'uninstall', '--id', $PackageId, '--silent',
+    '--accept-source-agreements', '--disable-interactivity'
 )
+$uninstallSucceeded = $false
 
 switch ($Mode) {
     'Install' {
         $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact', '--scope', 'machine') + $commonArgs)
-        # per-user-only packages do not support --scope machine: retry as-is
-        if ($result.Code -ne 0 -and $result.Code -ne 3010) {
+        if ($result.Code -ne 0 -and $result.Code -ne 3010 -and $result.Code -ne 124 -and
+            $result.Code -ne 0x8A150109 -and $result.Code -ne -1978334967) {
             Write-Log "machine scope failed (exit $($result.Code)), retrying without --scope" 'Warning'
             $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact') + $commonArgs)
         }
     }
     'Upgrade' {
         $result = Invoke-WingetCommand -WingetArgs (@('upgrade', '--id', $PackageId, '--exact', '--scope', 'machine') + $commonArgs)
-        if ($result.Code -ne 0 -and $result.Code -ne 3010) {
+        if ($result.Code -ne 0 -and $result.Code -ne 3010 -and $result.Code -ne 124 -and
+            $result.Code -ne 0x8A150109 -and $result.Code -ne -1978334967) {
             Write-Log "machine scope failed (exit $($result.Code)), retrying without --scope" 'Warning'
             $result = Invoke-WingetCommand -WingetArgs (@('upgrade', '--id', $PackageId, '--exact') + $commonArgs)
         }
@@ -337,48 +492,72 @@ switch ($Mode) {
         $result = Invoke-WingetCommand -WingetArgs $uninstallArgs
     }
     'Reinstall' {
-        # uninstall first (skipped when the pre-check found nothing installed -
-        # reinstall of an absent package is a plain install)
         if ($packageInstalled) {
             $uninstallResult = Invoke-WingetCommand -WingetArgs $uninstallArgs
             if ($uninstallResult.Code -ne 0 -and $uninstallResult.Code -ne 3010) {
                 Write-Log "uninstall step of reinstall failed (exit $($uninstallResult.Code))" 'Error'
-                Write-Output "FAILURE exit=$($uninstallResult.Code) : $(Get-LogTail)"
+                Write-ResultSummary -Summary "FAILURE exit=$($uninstallResult.Code) : $(Get-LogTail)" -IncludeStdErr
                 exit 1
             }
+            $uninstallSucceeded = $true
             if ($uninstallResult.Code -eq 3010) {
                 Write-Log 'uninstall step signalled a reboot - continuing with the install step' 'Warning'
             }
         }
-        # install step: same flags as the Install path
         $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact', '--scope', 'machine') + $commonArgs)
-        if ($result.Code -ne 0 -and $result.Code -ne 3010) {
+        if ($result.Code -ne 0 -and $result.Code -ne 3010 -and $result.Code -ne 124 -and
+            $result.Code -ne 0x8A150109 -and $result.Code -ne -1978334967) {
             Write-Log "machine scope failed (exit $($result.Code)), retrying without --scope" 'Warning'
             $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact') + $commonArgs)
+        }
+        if ($uninstallSucceeded -and $result.Code -ne 0 -and $result.Code -ne 3010 -and
+            $result.Code -ne 0x8A150109 -and $result.Code -ne -1978334967) {
+            $installFailure = $result.Code
+            if ($priorVersion) {
+                # Restore exactly the recorded version where winget can do
+                # so.  No scope is forced because Source is not scope and the
+                # pre-check deliberately records scope as unknown.
+                Write-Log "reinstall install failed; attempting restoration of prior version $priorVersion" 'Warning'
+                $restore = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact',
+                    '--version', $priorVersion) + $commonArgs)
+                if ($restore.Code -eq 0 -or $restore.Code -eq 3010 -or
+                    $restore.Code -eq 0x8A150109 -or $restore.Code -eq -1978334967) {
+                    Write-ResultSummary -Summary "FAILURE exit=$installFailure : REINSTALL-PARTIAL: install failed after successful uninstall; prior version $priorVersion restoration succeeded" -IncludeStdErr
+                } else {
+                    Write-ResultSummary -Summary "FAILURE exit=$installFailure : REINSTALL-PARTIAL: package may be removed; prior version $priorVersion restoration failed (exit $($restore.Code))" -IncludeStdErr
+                }
+            } else {
+                Write-ResultSummary -Summary "FAILURE exit=$installFailure : REINSTALL-PARTIAL: package was uninstalled and its prior version is unknown; manual restoration may be required" -IncludeStdErr
+            }
+            exit 1
         }
     }
 }
 
 $code = $result.Code
 $comment = Get-LogTail
-# winget upgrade --all exits 0xffff when there is nothing to upgrade
-if ($Mode -eq 'UpgradeAll' -and ($code -eq 65535 -or $code -eq -1)) {
+# Verified from microsoft/winget-cli returnCodes.md and installer contracts:
+# 3010 = ERROR_SUCCESS_REBOOT_REQUIRED; 0x8A150109 =
+# APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_REQUIRED_TO_FINISH.  Other HRESULTs
+# are NOT guessed here; REAL-VM VERIFICATION for main remains required for
+# any additional reboot codes before they are added.
+$rebootCodes = @(3010, 0x8A150109, -1978334967)
+$noUpdateCodes = @(65535, -1, -1978335189, 0x8A15002B)
+if ($Mode -eq 'UpgradeAll' -and ($noUpdateCodes -contains $code)) {
     Write-Log 'no applicable upgrade found - already up to date'
-    Write-Output "SUCCESS: no applicable upgrade (already up to date)"
+    Write-Output 'SUCCESS: no applicable upgrade (already up to date)'
     exit 0
 }
 if ($code -eq 0) {
-    Write-Log "success"
+    Write-Log 'success'
     Write-Output "SUCCESS: $comment"
     exit 0
-}
-elseif ($code -eq 3010 -or $code -eq 0x80190010 -or $code -eq -1978335189) {
-    Write-Log "success, reboot required" 'Warning'
-    Write-Output "REBOOT-REQUIRED: $comment"
+} elseif ($rebootCodes -contains $code) {
+    Write-Log 'success, reboot required' 'Warning'
+    Write-ResultSummary -Summary "REBOOT-REQUIRED: $comment" -IncludeStdErr
     exit 3010
-}
-else {
+} else {
     Write-Log "failure exit=$code" 'Error'
-    Write-Output "FAILURE exit=$code : $comment"
+    Write-ResultSummary -Summary "FAILURE exit=$code : $comment" -IncludeStdErr
     exit 1
 }

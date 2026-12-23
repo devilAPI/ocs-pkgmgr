@@ -1,66 +1,136 @@
 <#
 .SYNOPSIS
-  Winget inventory collector for the OCS Inventory v3 pkgmgr extension (Windows).
+  Winget inventory collector for the OCS Inventory v3 pkgmgr extension.
 
 .DESCRIPTION
-  Collects winget-known installed packages, pending upgrades and the winget
-  client version, and prints a JSON ARRAY of rows on stdout - the format the
-  v3 Template engine expects for a "JSON" retrieval section (one object per
-  inventory item; the agent PUTs them as template_inventory items).
-
-  Each row is one installed package carrying the machine-level winget state
-  (repeated per row so a single section carries everything):
-  {
-    "id": "7zip.7zip",            # winget PackageIdentifier
-    "name": "7-Zip",
-    "version": "24.08",
-    "available_version": "",      # non-empty when an upgrade is available
-    "is_upgradable": false,
-    "source": "winget",           # package manager source (this provider)
-    "manager": "winget",          # package manager (this provider)
-    "scope": "machine",
-    "pm_available": true,
-    "pm_version": "1.30.320",
-    "error": ""
-  }
-
-  On a machine without winget a single state-only row is printed with
-  pm_available=false and the agent still reports it (inventory never
-  breaks). See pkgmgr/backend/pkgmgr/ingestion.py for the server side.
-
-  This provider is winget-only: on Windows, winget is the only package
-  manager it handles.
-
-  Local scan cache: results are cached for one day to avoid re-scanning at
-  every inventory cycle.
+  Emits one JSON array on stdout.  Every winget invocation is captured and
+  bounded; diagnostics go to a uniquely named, securely opened log.  The
+  legacy pm_* fields are retained and manager_* fields describe this row's
+  provider for rolling upgrades.  Winget's Source column is a package source,
+  not an installation scope; scope is determined with separate --scope
+  machine/user list queries or reported as unknown.
 #>
 
 [CmdletBinding()]
 param(
+    [ValidateRange(1, 86400)]
     [int]$TimeoutSeconds = 120,
     [switch]$NoCache,
     [string]$CacheDir = $(
         $base = if ($env:ProgramData) { $env:ProgramData } else { $env:TEMP }
         if (-not $base) { $base = [System.IO.Path]::GetTempPath() }
         Join-Path $base 'OCSInventory\pkgmgr'
-    )
+    ),
+    [string]$LogDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$script:IsWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+$script:LogFile = $null
+$script:LogReady = $false
+$script:InvalidPackageIdCount = 0
+if (-not $LogDir) {
+    $LogDir = if ($env:PKG_LOG_DIR) { $env:PKG_LOG_DIR } else { Join-Path $CacheDir 'logs' }
+}
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'Info')
+    if (-not $script:LogReady) { return }
+    $line = "{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}" -f (Get-Date), $Level, $Message
+    Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 -ErrorAction Stop
+}
+
+function Test-SecureDirectory {
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) {
+            $null = New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop
+        }
+        $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if (-not $item.PSIsContainer) { return $false }
+        if ($item.LinkType) { return $false }
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        if ($script:IsWindowsPlatform) {
+            $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+            $current = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            if ($acl.Owner -ne $current -and $acl.Owner -notmatch 'Administrators|SYSTEM') { return $false }
+            $writeRights = [Security.AccessControl.FileSystemRights]::Write -bor
+                [Security.AccessControl.FileSystemRights]::Modify -bor
+                [Security.AccessControl.FileSystemRights]::FullControl
+            foreach ($rule in $acl.Access) {
+                $identity = "$($rule.IdentityReference)"
+                if ($rule.AccessControlType -eq 'Allow' -and
+                    ($rule.FileSystemRights -band $writeRights) -ne 0 -and
+                    $identity -match 'Everyone|BUILTIN\\Users|Authenticated Users') {
+                    return $false
+                }
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Initialize-Logging {
+    param([string]$Directory, [string]$Prefix)
+    if (-not (Test-SecureDirectory -Path $Directory)) {
+        throw "secure log directory is unavailable or unsafe: $Directory"
+    }
+    $name = '{0}-{1:yyyyMMdd-HHmmss}-{2}-{3}.log' -f $Prefix, (Get-Date), $PID, ([guid]::NewGuid().ToString('N'))
+    $path = Join-Path $Directory $name
+    $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew,
+        [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $stream.Dispose()
+    $script:LogFile = $path
+    $script:LogReady = $true
+    Write-Log "=== winget collector start (pid $PID) ==="
+}
+
+function New-CaptureDirectory {
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ('ocs-pkgmgr-capture-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $path -ErrorAction Stop
+    if (-not (Test-SecureDirectory -Path $path)) { throw "unsafe capture directory: $path" }
+    return $path
+}
+
+function Stop-ProcessTree {
+    param([int]$Id)
+    if ($script:IsWindowsPlatform) {
+        # taskkill /T is required: stopping only winget.exe leaves the actual
+        # installer child alive and able to continue changing the machine.
+        & taskkill.exe /PID $Id /T /F 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
+        }
+        return
+    }
+    # POSIX is used by the hermetic tests.  Build a parent/child map and kill
+    # descendants before the parent; Windows uses taskkill above.
+    $rows = @(& ps -eo pid=,ppid= 2>$null)
+    $children = @{}
+    foreach ($row in $rows) {
+        $parts = ("$row" -split '\s+') | Where-Object { $_ }
+        if ($parts.Count -ge 2) {
+            $ppid = [int]$parts[1]
+            if (-not $children.ContainsKey($ppid)) { $children[$ppid] = @() }
+            $children[$ppid] += [int]$parts[0]
+        }
+    }
+    $visit = {
+        param([int]$Parent)
+        foreach ($child in @($children[$Parent])) {
+            & $visit $child
+            Stop-Process -Id $child -Force -ErrorAction SilentlyContinue
+        }
+    }
+    & $visit $Id
+    Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
+}
 
 function Find-WingetExe {
-    # winget (App Installer) is a per-user Store app: its execution alias is
-    # not on PATH in service/SYSTEM contexts, and C:\Program Files\WindowsApps
-    # cannot be enumerated even by SYSTEM. Resolve it robustly:
-    # 1. PATH (interactive sessions)
-    # 2. current user's LOCALAPPDATA alias
-    # 3. any user profile's WindowsApps alias (exact glob, no enumeration)
     $exe = Get-Command winget.exe -ErrorAction SilentlyContinue |
         Select-Object -First 1 -ExpandProperty Source
-    # per-user execution aliases (WindowsApps reparse points) cannot be
-    # executed by another account - e.g. the OCS agent service running as
-    # SYSTEM ("The file cannot be accessed by the system") - so prefer the
-    # real package binary under WindowsApps, which every account can run.
     if (-not $exe) {
         try {
             $pkgDir = Get-ChildItem 'C:\Program Files\WindowsApps' `
@@ -86,56 +156,60 @@ function Find-WingetExe {
     return $exe
 }
 
-$script:WingetExe = Find-WingetExe
-
 function Invoke-WingetCapture {
-    # Runs winget with stdout/stderr redirected to temp files (never to the
-    # console: the agent parses stdout and expects only the JSON array) and
-    # enforces a timeout. Falls back to direct invocation when Start-Process
-    # is unavailable.
     param([string[]]$WingetArgs, [int]$TimeoutSec)
-    $outFile = $null
-    $errFile = $null
+    $tempDir = $null
+    $proc = $null
     try {
-        $outFile = [System.IO.Path]::GetTempFileName()
-        $errFile = [System.IO.Path]::GetTempFileName()
-        $proc = Start-Process -FilePath $script:WingetExe -ArgumentList $WingetArgs -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-        # cache the handle: without it ExitCode is null after WaitForExit
+        if (-not $script:WingetExe) {
+            return @{ Code = -2; Output = @('winget is not available') }
+        }
+        $tempDir = New-CaptureDirectory
+        $outFile = Join-Path $tempDir 'stdout.txt'
+        $errFile = Join-Path $tempDir 'stderr.txt'
+        $null = [System.IO.File]::Open($outFile, [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+        $null = [System.IO.File]::Open($errFile, [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+        $proc = Start-Process -FilePath $script:WingetExe -ArgumentList $WingetArgs `
+            -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
         $null = $proc.Handle
-        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
-            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
-            return @{ Code = 124; Output = @("winget timed out after $TimeoutSec seconds") }
+        if (-not $proc.WaitForExit([math]::Max(1, $TimeoutSec) * 1000)) {
+            Write-Log "winget timed out after $TimeoutSec seconds; killing installer tree" 'Warning'
+            Stop-ProcessTree -Id $proc.Id
+            $null = $proc.WaitForExit(5000)
+            $lines = @((Get-Content $outFile -ErrorAction SilentlyContinue) +
+                (Get-Content $errFile -ErrorAction SilentlyContinue))
+            return @{ Code = 124; Output = @($lines + "winget timed out after $TimeoutSec seconds") }
         }
-        return @{ Code = $proc.ExitCode; Output = @((Get-Content $outFile -ErrorAction SilentlyContinue) + (Get-Content $errFile -ErrorAction SilentlyContinue)) }
+        $null = $proc.WaitForExit()
+        $lines = @((Get-Content $outFile -ErrorAction SilentlyContinue) +
+            (Get-Content $errFile -ErrorAction SilentlyContinue))
+        return @{ Code = $proc.ExitCode; Output = $lines }
     } catch {
-        try {
-            $output = & $script:WingetExe @WingetArgs 2>&1
-            return @{ Code = $LASTEXITCODE; Output = @($output) }
-        } catch {
-            return @{ Code = -1; Output = @("winget failed: $($_.Exception.Message)") }
+        # There is deliberately no direct & winget fallback: it would be
+        # untimed and could leave an installer running after a failure.
+        if ($proc) {
+            try { if (-not $proc.HasExited) { Stop-ProcessTree -Id $proc.Id } } catch { }
         }
+        Write-Log "process capture failed: $($_.Exception.Message); no untimed fallback" 'Error'
+        return @{ Code = -2; Output = @("winget failed: $($_.Exception.Message)") }
     } finally {
-        if ($outFile) { Remove-Item $outFile -Force -ErrorAction SilentlyContinue }
-        if ($errFile) { Remove-Item $errFile -Force -ErrorAction SilentlyContinue }
+        if ($tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
 function Get-WingetVersion {
-    try {
-        if (-not $script:WingetExe) { return $null }
-        # bounded so a hung winget cannot stall the whole inventory
-        $result = Invoke-WingetCapture -WingetArgs @('--version') -TimeoutSec 15
-        if ($result.Code -eq 0) {
-            $version = @($result.Output | Where-Object { "$_".Trim() } | Select-Object -First 1)
-            if ($version.Count -gt 0) { return "$($version[0])".Trim() }
-        }
-    } catch { }
+    if (-not $script:WingetExe) { return $null }
+    $result = Invoke-WingetCapture -WingetArgs @('--version') -TimeoutSec ([math]::Min(15, $TimeoutSeconds))
+    if ($result.Code -eq 0) {
+        $version = @($result.Output | Where-Object { "$($_.ToString().Trim())" } | Select-Object -First 1)
+        if ($version.Count -gt 0) { return "$($version[0])".Trim() }
+    }
     return $null
 }
 
 function Find-TableHeader {
-    # winget may print warnings (e.g. a failing custom source) before the
-    # table; the header is the first line naming all expected columns.
     param([string[]]$Lines, [string[]]$Columns)
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         $misses = 0
@@ -147,9 +221,33 @@ function Find-TableHeader {
     return -1
 }
 
+function Test-PackageSegment {
+    param([object]$Value)
+    if ($null -eq $Value -or $Value -isnot [string]) { return $false }
+    $text = [string]$Value
+    if ($text.Length -lt 1 -or $text.Length -gt 255 -or $text -eq '.' -or $text -eq '..') { return $false }
+    if ($text.StartsWith('-') -or $text.StartsWith('~') -or
+        $text.StartsWith('/') -or $text.StartsWith('@')) { return $false }
+    return $text -match '^[A-Za-z0-9._+:~@-]+\z'
+}
+
+function Test-PackageToken {
+    param([object]$Token)
+    if ($null -eq $Token -or $Token -isnot [string]) { return $false }
+    $text = [string]$Token
+    if ($text.Length -lt 1 -or $text.Length -gt 255 -or $text.Contains('\')) { return $false }
+    $slashCount = @($text.ToCharArray() | Where-Object { $_ -eq '/' }).Count
+    if ($slashCount -eq 0) { return Test-PackageSegment -Value $text }
+    if ($slashCount -ne 1 -or -not $text.StartsWith('@')) { return $false }
+    $parts = $text.Substring(1).Split('/')
+    if ($parts.Count -ne 2) { return $false }
+    $scopeOk = Test-PackageSegment -Value $parts[0]
+    $packageOk = Test-PackageSegment -Value $parts[1]
+    return ($scopeOk -and $packageOk)
+}
+
 function Convert-WingetList {
     param([string[]]$Lines)
-    # Parses `winget list` table output (header row, dashed separator, data rows)
     $rows = @()
     if ($Lines.Count -lt 3) { return $rows }
     $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
@@ -163,11 +261,14 @@ function Convert-WingetList {
     for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if (-not $line -or $line.Trim().Length -eq 0) { continue }
-        # skip the dashed separator row right after the header
-        if ($line -match '^-+\s*$') { continue }
+        if ($line -match '^[-\s]+$') { continue }
         if ($line.Length -lt $idxVersion) { continue }
         $name = $line.Substring(0, $idxId).Trim()
         $id = $line.Substring($idxId, $idxVersion - $idxId).Trim()
+        if (-not (Test-PackageToken -Token $id)) {
+            $script:InvalidPackageIdCount = $script:InvalidPackageIdCount + 1
+            continue
+        }
         $rest = $line.Substring($idxVersion)
         $source = ''
         if ($idxSource -ge 0 -and $line.Length -gt $idxSource) {
@@ -177,7 +278,8 @@ function Convert-WingetList {
             $line.Substring($idxVersion, $idxSource - $idxVersion).Trim()
         } else { $rest.Trim() }
         $rows += [pscustomobject]@{
-            id = $id; name = $name; version = $version; scope = $source
+            id = $id; name = $name; version = $version
+            source = $source; scope = 'unknown'
         }
     }
     return $rows
@@ -198,15 +300,17 @@ function Convert-WingetUpgrade {
     for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if (-not $line -or $line.Trim().Length -eq 0) { continue }
-        # skip the dashed separator row right after the header
-        if ($line -match '^-+\s*$') { continue }
+        if ($line -match '^[-\s]+$') { continue }
         if ($line.Length -le $idxAvail) { continue }
         $name = $line.Substring(0, $idxId).Trim()
         $id = $line.Substring($idxId, $idxVersion - $idxId).Trim()
+        if (-not (Test-PackageToken -Token $id)) {
+            $script:InvalidPackageIdCount = $script:InvalidPackageIdCount + 1
+            continue
+        }
         $installed = $line.Substring($idxVersion, $idxAvail - $idxVersion).Trim()
         $installed = ($installed -split '\s+')[0]
         $available = $line.Substring($idxAvail).Trim()
-        # trailing source/URL columns may follow the available version
         $available = ($available -split '\s+')[0]
         $rows += [pscustomobject]@{
             id = $id; name = $name
@@ -217,169 +321,226 @@ function Convert-WingetUpgrade {
     return $rows
 }
 
+function Get-WingetScopeMap {
+    $map = @{}
+    $complete = $true
+    $conflict = $false
+    foreach ($scope in @('machine', 'user')) {
+        $result = Invoke-WingetCapture -WingetArgs @('list', '--scope', $scope, '--source', 'winget',
+            '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
+        if ($result.Code -ne 0) {
+            $complete = $false
+            continue
+        }
+        $lines = @($result.Output | ForEach-Object { "$_" })
+        if ((Find-TableHeader -Lines $lines -Columns @('Name', 'Id', 'Version')) -lt 0) {
+            $meaningful = @($lines | Where-Object { "$($_.Trim())" })
+            if ($meaningful.Count -gt 0 -and
+                @($meaningful | Where-Object { $_ -notmatch 'No installed package|No package|no applicable' }).Count -gt 0) {
+                $complete = $false
+            }
+            continue
+        }
+        foreach ($entry in @(Convert-WingetList -Lines $lines)) {
+            if (-not $entry.id) { continue }
+            if ($map.ContainsKey($entry.id) -and $map[$entry.id] -ne $scope) {
+                $map[$entry.id] = 'unknown'
+                $conflict = $true
+            } elseif (-not $map.ContainsKey($entry.id)) {
+                $map[$entry.id] = $scope
+            }
+        }
+    }
+    return @{ Map = $map; Complete = $complete; Conflict = $conflict }
+}
+
 function Invoke-WingetScan {
+    $script:InvalidPackageIdCount = 0
     $version = Get-WingetVersion
     if (-not $version) {
         return @{
-            pm_available = $false
-            pm_version = ''
-            error = 'winget (App Installer) not available'
-            installed = @()
-            upgrades = @()
+            pm_available = $false; pm_version = ''; error = 'winget (App Installer) not available'
+            installed = @(); upgrades = @(); scopeMap = @{}
+            cacheable = $false; partial = $true
         }
     }
-
     $installed = @()
     $upgrades = @()
     $errorText = ''
+    $cacheable = $true
+    $partial = $false
 
-    try {
-        $listRes = Invoke-WingetCapture -WingetArgs @('list', '--source', 'winget', '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
-        if ($listRes.Code -eq 0) {
-            $listLines = @($listRes.Output | ForEach-Object { "$_" })
-            if ((Find-TableHeader -Lines $listLines -Columns @('Name', 'Id', 'Version')) -ge 0) {
-                $installed = Convert-WingetList -Lines $listLines
-            } else {
-                # exit 0 but no recognizable table header: a localized (non-
-                # English) header or unexpected prose. Zero rows with an
-                # EMPTY error would silently report nothing fleet-wide - keep
-                # the failure visible instead.
-                $errorText = 'winget table header not recognized (unsupported locale?)'
-            }
-        } elseif ($listRes.Code -eq 124) {
-            # timeout: treat as failed scan (empty result set), keep going
-            $errorText = "$(@($listRes.Output)[0])"
+    $listRes = Invoke-WingetCapture -WingetArgs @('list', '--source', 'winget',
+        '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
+    if ($listRes.Code -eq 0) {
+        $listLines = @($listRes.Output | ForEach-Object { "$_" })
+        if ((Find-TableHeader -Lines $listLines -Columns @('Name', 'Id', 'Version')) -ge 0) {
+            $installed = @(Convert-WingetList -Lines $listLines)
         } else {
-            $errorText = "winget list exit $($listRes.Code)"
+            $errorText = 'winget table header not recognized (unsupported locale?)'
+            $cacheable = $false; $partial = $true
         }
-    } catch { $errorText = "winget list failed: $($_.Exception.Message)" }
+    } else {
+        $errorText = "winget list exit $($listRes.Code): $(@($listRes.Output)[0])"
+        $cacheable = $false; $partial = $true
+    }
 
-    try {
-        $upRes = Invoke-WingetCapture -WingetArgs @('upgrade', '--include-unknown', '--source', 'winget', '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
-        if ($upRes.Code -eq 0) {
-            $upgrades = Convert-WingetUpgrade -Lines @($upRes.Output | ForEach-Object { "$_" })
-        } elseif ($upRes.Code -eq 124) {
-            # timeout: treat as failed scan (empty result set), keep going
-            if ($errorText) { $errorText = "$errorText; " }
-            $errorText += "$(@($upRes.Output)[0])"
+    $upRes = Invoke-WingetCapture -WingetArgs @('upgrade', '--include-unknown', '--source', 'winget',
+        '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
+    $noUpdateCodes = @(65535, -1, -1978335189, 0x8A15002B)
+    if ($upRes.Code -eq 0) {
+        $upLines = @($upRes.Output | ForEach-Object { "$_" })
+        if ((Find-TableHeader -Lines $upLines -Columns @('Name', 'Id', 'Version', 'Available')) -ge 0) {
+            $upgrades = @(Convert-WingetUpgrade -Lines $upLines)
         } else {
-            # exit -1 / 65535 (0xffff) already-up-to-date is not an error; others noted
-            if ($upRes.Code -ne -1 -and $upRes.Code -ne 65535) {
-                if ($errorText) { $errorText = "$errorText; " }
-                $errorText += "winget upgrade exit $($upRes.Code)"
+            $meaningful = @($upLines | Where-Object { "$($_.Trim())" })
+            $unrecognized = @($meaningful | Where-Object { $_ -notmatch 'No available upgrade|No applicable|already up.to.date' })
+            if ($unrecognized.Count -gt 0) {
+                if ($errorText) { $errorText += '; ' }
+                $errorText += 'winget upgrade output not recognized'
+                $cacheable = $false; $partial = $true
             }
         }
-    } catch { $errorText = "winget upgrade failed: $($_.Exception.Message)" }
+    } elseif ($noUpdateCodes -notcontains $upRes.Code) {
+        if ($errorText) { $errorText += '; ' }
+        $errorText += "winget upgrade exit $($upRes.Code): $(@($upRes.Output)[0])"
+        $cacheable = $false; $partial = $true
+    }
+
+    $scopeInfo = @{ Map = @{}; Complete = $true; Conflict = $false }
+    if ($installed.Count -gt 0) { $scopeInfo = Get-WingetScopeMap }
+    if (-not $scopeInfo.Complete -or $scopeInfo.Conflict) {
+        if ($errorText) { $errorText += '; ' }
+        $errorText += 'winget installation scope could not be determined unambiguously'
+        $cacheable = $false; $partial = $true
+    }
+    foreach ($entry in $installed) {
+        if (-not $scopeInfo.Map.ContainsKey($entry.id)) {
+            if ($errorText) { $errorText += '; ' }
+            $errorText += "winget scope unknown for $($entry.id)"
+            $cacheable = $false; $partial = $true
+        }
+    }
+    if ($script:InvalidPackageIdCount -gt 0) {
+        if ($errorText) { $errorText += '; ' }
+        $errorText += 'winget returned an unsafe package id; scan is ambiguous'
+        $cacheable = $false; $partial = $true
+    }
 
     return @{
-        pm_available = $true
-        pm_version = $version
-        error = $errorText
-        installed = $installed
-        upgrades = $upgrades
+        pm_available = $true; pm_version = $version; error = $errorText
+        installed = $installed; upgrades = $upgrades; scopeMap = $scopeInfo.Map
+        cacheable = $cacheable; partial = $partial
     }
 }
 
-# --- cache handling -----------------------------------------------------------
-$cacheFile = Join-Path $CacheDir 'last-scan.json'
-if (-not $NoCache -and (Test-Path $cacheFile)) {
+function Test-CachePayload {
+    param([string]$Path)
     try {
-        $cached = Get-Content $cacheFile -Raw | ConvertFrom-Json
-        $age = (Get-Date) - (Get-Item $cacheFile).LastWriteTime
-        # the cache must hold the row-list format; ignore anything else
-        if ($age.TotalDays -lt 1 -and $cached -is [array] -and $cached.Count -gt 0) {
-            # -InputObject keeps the array shape when it holds a single row
-            # (the pipeline operator would unroll it into a bare object)
-            ConvertTo-Json -InputObject @($cached) -Depth 5 -Compress
+        $cached = @(Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json)
+        if ($cached.Count -eq 0) { return $false }
+        foreach ($row in $cached) {
+            if ("$($row.error)" -or "$($row.manager_error)") { return $false }
+            if ($null -eq $row.id -or $row.id -isnot [string]) { return $false }
+            if ($row.id -and -not (Test-PackageToken -Token $row.id)) { return $false }
+        }
+        $represented = @($cached | Where-Object { $_.manager -eq 'winget' })
+        if ($represented.Count -eq 0) { return $false }
+        $valid = @($represented | Where-Object {
+            $null -ne $_.manager_available -and $null -ne $_.manager_version -and $null -ne $_.manager_error
+        })
+        return ($valid.Count -gt 0)
+    } catch { return $false }
+}
+
+function New-StateRow {
+    param($Scan)
+    return [pscustomobject]@{
+        id = ''; name = ''; version = ''; available_version = ''
+        is_upgradable = $false; source = 'winget'; manager = 'winget'; scope = ''
+        pm_available = [bool]$Scan.pm_available; pm_version = "$($Scan.pm_version)"
+        error = "$($Scan.error)"; manager_available = [bool]$Scan.pm_available
+        manager_version = "$($Scan.pm_version)"; manager_error = "$($Scan.error)"
+    }
+}
+
+# Logging is initialized before discovery, cache writes, or any winget call.
+try {
+    Initialize-Logging -Directory $LogDir -Prefix 'winget-collector'
+} catch {
+    $scan = @{ pm_available = $false; pm_version = ''; error = "secure logging unavailable; scan refused: $($_.Exception.Message)" }
+    ConvertTo-Json -InputObject @((New-StateRow -Scan $scan)) -Depth 6 -Compress
+    exit 0
+}
+
+$script:WingetExe = Find-WingetExe
+$cacheFile = Join-Path $CacheDir 'last-scan.json'
+if (-not $NoCache -and (Test-Path -LiteralPath $cacheFile)) {
+    try {
+        $age = (Get-Date) - (Get-Item -LiteralPath $cacheFile).LastWriteTime
+        if ($age.TotalDays -lt 1 -and (Test-CachePayload -Path $cacheFile)) {
+            $cached = @(Get-Content -LiteralPath $cacheFile -Raw | ConvertFrom-Json)
+            ConvertTo-Json -InputObject @($cached) -Depth 6 -Compress
             exit 0
         }
-    } catch { }
-}
-
-$scan = Invoke-WingetScan
-
-# --- build the row list expected by the template section ----------------------
-$state = @{
-    pm_available = [bool]$scan.pm_available
-    pm_version = "$($scan.pm_version)"
-    error = "$($scan.error)"
-}
-
-$upgradeById = @{}
-foreach ($u in $scan.upgrades) {
-    $upgradeById[$u.id] = $u
-}
-
-$rows = @()
-if ($scan.pm_available) {
-    foreach ($entry in $scan.installed) {
-        $upgrade = $null
-        if ($entry.id -and $upgradeById.ContainsKey($entry.id)) {
-            $upgrade = $upgradeById[$entry.id]
-        }
-        $scope = "$($entry.scope)"
-        if ($scope -match 'user') { $scope = 'user' }
-        $availVersion = ''
-        if ($upgrade) { $availVersion = "$($upgrade.available_version)" }
-        $rows += [pscustomobject]@{
-            id = "$($entry.id)"
-            name = "$($entry.name)"
-            version = "$($entry.version)"
-            available_version = $availVersion
-            is_upgradable = [bool]$upgrade
-            source = "winget"
-            manager = "winget"
-            scope = $scope
-            pm_available = $state.pm_available
-            pm_version = $state.pm_version
-            error = $state.error
-        }
-    }
-    # upgrades for packages not present in the installed list (per-user only etc.)
-    $installedIds = @($scan.installed | ForEach-Object { $_.id })
-    foreach ($u in $scan.upgrades) {
-        if ($installedIds -contains $u.id) { continue }
-        $rows += [pscustomobject]@{
-            id = "$($u.id)"
-            name = "$($u.name)"
-            version = "$($u.installed_version)"
-            available_version = "$($u.available_version)"
-            is_upgradable = $true
-            source = "winget"
-            manager = "winget"
-            scope = ''
-            pm_available = $state.pm_available
-            pm_version = $state.pm_version
-            error = $state.error
-        }
-    }
-}
-
-# machine without winget (or winget machine with no packages): state-only row
-if ($rows.Count -eq 0) {
-    $rows += [pscustomobject]@{
-        id = ''
-        name = ''
-        version = ''
-        available_version = ''
-        is_upgradable = $false
-        source = "winget"
-        manager = "winget"
-        scope = ''
-        pm_available = $state.pm_available
-        pm_version = $state.pm_version
-        error = $state.error
-    }
+    } catch { Write-Log "ignoring invalid cache: $($_.Exception.Message)" 'Warning' }
 }
 
 try {
-    if (-not (Test-Path $CacheDir)) { New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null }
-    # -InputObject keeps the array shape when there is exactly one row
-    # (the pipeline operator would unroll it into a bare object)
-    ConvertTo-Json -InputObject @($rows) -Depth 5 | Set-Content -Path $cacheFile -Encoding UTF8
-} catch { }
+    $scan = Invoke-WingetScan
+    $upgradeById = @{}
+    foreach ($u in $scan.upgrades) { $upgradeById[$u.id] = $u }
+    $rows = @()
+    foreach ($entry in $scan.installed) {
+        $upgrade = $null
+        if ($entry.id -and $upgradeById.ContainsKey($entry.id)) { $upgrade = $upgradeById[$entry.id] }
+        $scope = if ($scan.scopeMap.ContainsKey($entry.id)) { "$($scan.scopeMap[$entry.id])" } else { 'unknown' }
+        $rows += [pscustomobject]@{
+            id = "$($entry.id)"; name = "$($entry.name)"; version = "$($entry.version)"
+            available_version = $(if ($upgrade) { "$($upgrade.available_version)" } else { '' })
+            is_upgradable = [bool]$upgrade; source = 'winget'; manager = 'winget'; scope = $scope
+            pm_available = [bool]$scan.pm_available; pm_version = "$($scan.pm_version)"; error = "$($scan.error)"
+            manager_available = [bool]$scan.pm_available; manager_version = "$($scan.pm_version)"
+            manager_error = "$($scan.error)"
+        }
+    }
+    $installedIds = @($scan.installed | ForEach-Object { $_.id })
+    foreach ($u in $scan.upgrades) {
+        if ($installedIds -contains $u.id) { continue }
+        $scope = if ($scan.scopeMap.ContainsKey($u.id)) { "$($scan.scopeMap[$u.id])" } else { 'unknown' }
+        $rows += [pscustomobject]@{
+            id = "$($u.id)"; name = "$($u.name)"; version = "$($u.installed_version)"
+            available_version = "$($u.available_version)"; is_upgradable = $true
+            source = 'winget'; manager = 'winget'; scope = $scope
+            pm_available = [bool]$scan.pm_available; pm_version = "$($scan.pm_version)"; error = "$($scan.error)"
+            manager_available = [bool]$scan.pm_available; manager_version = "$($scan.pm_version)"
+            manager_error = "$($scan.error)"
+        }
+    }
+    # Package rows carry manager_* state.  Add a state-only row only when
+    # this provider has no package rows, avoiding redundant provider states.
+    if ($rows.Count -eq 0) { $rows += New-StateRow -Scan $scan }
 
-# single-line JSON array on stdout for the template section field
-# (-InputObject, not the pipeline: a 1-row array must stay an array)
-ConvertTo-Json -InputObject @($rows) -Depth 5 -Compress
-exit 0
+    if ($scan.cacheable -and -not $scan.partial -and [string]::IsNullOrEmpty([string]$scan.error)) {
+        if (-not (Test-SecureDirectory -Path $CacheDir)) { throw "unsafe cache directory: $CacheDir" }
+        $tempFile = Join-Path $CacheDir ('.last-scan-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            $stream = [System.IO.File]::Open($tempFile, [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $stream.Dispose()
+            ConvertTo-Json -InputObject @($rows) -Depth 6 | Set-Content -LiteralPath $tempFile -Encoding UTF8
+            Move-Item -LiteralPath $tempFile -Destination $cacheFile -Force -ErrorAction Stop
+        } finally {
+            if (Test-Path -LiteralPath $tempFile) { Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue }
+        }
+    } else {
+        Write-Log 'scan failed, partial, or ambiguous - result intentionally not cached' 'Warning'
+    }
+    ConvertTo-Json -InputObject @($rows) -Depth 6 -Compress
+    exit 0
+} catch {
+    Write-Log "collector failed: $($_.Exception.Message)" 'Error'
+    $scan = @{ pm_available = $false; pm_version = ''; error = "collector failed; scan not cached: $($_.Exception.Message)" }
+    ConvertTo-Json -InputObject @((New-StateRow -Scan $scan)) -Depth 6 -Compress
+    exit 0
+}
