@@ -7,7 +7,7 @@ on Linux, FreeBSD and macOS.
 
 ![OCS v3](https://img.shields.io/badge/OCS%20Inventory-3.x-blue)
 ![Extension](https://img.shields.io/badge/type-v3%20extension-informational)
-![Tests](https://img.shields.io/badge/suite-460%2B%20fixture%20checks-success)
+![Tests](https://img.shields.io/badge/suite-500%2B%20fixture%20checks-success)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 <p align="center">
@@ -62,33 +62,43 @@ extension lifecycle. **No core file is modified.**
 
 ## Screenshots
 
-| Search & deploy | Installed packages |
+| Search & deploy | Drill-down: affected machines |
 |---|---|
 | <img src="docs/screenshots/search.png" width="420"> | <img src="docs/screenshots/drilldown.png" width="420"> |
 
 ## Installation
 
+Build the release tarball and copy the extension into your OCS server
+(backend app into the extensions dir, frontend module into the console):
+
 ```bash
 git clone https://github.com/devilAPI/ocs-pkgmgr.git
-cd ocs-pkgmgr
+cd ocs-pkgmgr && ./release.sh          # dist/ocs-pkgmgr-extension-<version>.tar.gz
 
-# copy the extension into your OCS backend's extensions dir
-cp -r pkgmgr/backend /opt/ocs-backend/extensions/pkgmgr-backend-staging
-# (or use the release tarball)
-./release.sh   # builds dist/ocs-pkgmgr-extension-<version>.tar.gz
+# backend: extensions/pkgmgr must be the app folder with extension.json
+tar xzf dist/ocs-pkgmgr-extension-*.tar.gz -C /tmp
+cp -r /tmp/pkgmgr/backend/pkgmgr /opt/ocs-backend/extensions/pkgmgr
+
+# frontend: the console's public extensions folder
+cp -r /tmp/pkgmgr/frontend/pkgmgr /var/www/ocsfrontend/public/extensions/pkgmgr
 ```
 
-Enrollment follows the documented v3 extension lifecycle:
+Enrollment follows the documented v3 extension lifecycle, then one setup
+command provisions the inventory template sections and the automation
+scheduler row:
 
 ```bash
 cd /opt/ocs-backend
-python manage.py extensions install pkgmgr    # register + enable
-python manage.py migrate                      # extension migrations
+python manage.py extensions install pkgmgr    # registers + applies migrations
 python manage.py extensions enable pkgmgr
+python manage.py pkgmgr_setup                # template sections + scheduler row
+# restart the application server, reload the console
 ```
 
-The console picks up the **PkgMgr** menu entry automatically. Full install,
-permission and usage documentation: [`pkgmgr/README.md`](pkgmgr/README.md).
+The console picks up the **PkgMgr** menu entry automatically. Production
+deployment details (permissions, cron housekeeping, agent fleet rollout,
+updates): [`docs/DEPLOY.md`](docs/DEPLOY.md) — full usage documentation:
+[`pkgmgr/README.md`](pkgmgr/README.md).
 
 > ⚠️ Requires OCS Inventory **3.x**. It does not work on 2.x, and v2 plugins
 > do not exist in v3 — see the compatibility statement in the README.
@@ -114,7 +124,7 @@ bash tests/test-pkgmgr-linux.sh     # provider scripts   (225 checks)
 bash tests/test-pkgmgr-repos.sh    # repo registration  (103 checks)
 bash tests/test-pkgmgr-macos.sh    # brew runner        (108 checks)
 bash tests/test-pkgmgr-win.ps1      # winget runner      ( 74 checks)
-# backend (against a running OCS server):
+# backend (against a running OCS server, 32 tests):
 python -m pytest extensions/pkgmgr -q
 ```
 

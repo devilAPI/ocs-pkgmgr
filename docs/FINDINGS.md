@@ -1,4 +1,7 @@
-# Phase 0 Findings — Winget Extension on OCS Inventory 3.0
+# Phase 0 Findings — platform recon (OCS Inventory 3.0)
+
+Design-phase recon for what became the pkgmgr extension (it started
+as a winget-only extension and grew into the multi-provider one).
 
 Written after reading the actual v3 sources (cloned shallow into `vendor/`):
 

@@ -7,7 +7,7 @@ Never modify OCS core — everything is extension code.
 
 **A second agent works on a DIFFERENT extension (windows-update) in its own
 repo against the same test rig.** The shared-rig rules that keep the two
-extensions from stepping on each other live in `RIG.md (shared test-rig protocol, kept outside this repo)`
+extensions from stepping on each other live in an internal RIG.md kept outside this repo
 — read that file too. Short version: stay inside the pkgmgr namespace
 (`extensions/pkgmgr/`, `public/extensions/pkgmgr/`, `PkgMgr ...` package
 names, `pkgmgr` client folders, `pkgmgr_*` DB tables), never touch the other
