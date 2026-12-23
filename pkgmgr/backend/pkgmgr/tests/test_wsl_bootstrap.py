@@ -62,7 +62,20 @@ def test_bootstrap_preserves_unchanged_results_and_rearms_real_changes(bootstrap
         "winget-runner.ps1",
         "brew-runner.ps1",
         "pkgmgr-collector.ps1",
+        "bootstrap.ps1",
     }
+    secure = DeploymentAction.objects.get(
+        package=package, name="Secure stage dirs WIN"
+    )
+    assert secure.action_type == "EXEC"
+    assert secure.command.endswith("bootstrap.ps1")
+    assert len(secure.command) <= 200
+    assert secure.priority > max(
+        action.priority
+        for action in DeploymentAction.objects.filter(
+            package=package, action_type="STORE"
+        )
+    )
 
     command._assign_bootstrap_packages(group.id)
     result.refresh_from_db()

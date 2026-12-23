@@ -288,6 +288,7 @@ class Command(BaseCommand):
                     "win/winget-runner.ps1",
                     "win/brew-runner.ps1",
                     "win/pkgmgr-collector.ps1",
+                    "win/bootstrap.ps1",
                 ],
                 config["win_stage_dir"],
             ),
@@ -355,6 +356,26 @@ class Command(BaseCommand):
                         "file": None,
                         "original_file_name": Path(script_name).name,
                         "script": script_name,
+                    }
+                )
+
+            if os_key == "WIN":
+                secure_command = (
+                    "powershell -NoProfile -ExecutionPolicy Bypass -File "
+                    + config["win_stage_dir"]
+                    + "\\bootstrap.ps1"
+                )
+                if len(secure_command) > 200:
+                    raise ValueError("Windows bootstrap EXEC exceeds the core 200-char limit")
+                desired.append(
+                    {
+                        "name": "Secure stage dirs WIN",
+                        "priority": len(scripts) + 2,
+                        "action_type": "EXEC",
+                        "command": secure_command,
+                        "file": None,
+                        "original_file_name": None,
+                        "script": None,
                     }
                 )
 
