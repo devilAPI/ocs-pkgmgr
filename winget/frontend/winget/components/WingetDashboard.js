@@ -46,6 +46,16 @@ export async function createComponent(api) {
 			automation() {
 				return this.stats?.automation || {}
 			},
+			automationStatusMessage() {
+				const a = this.automation
+				if (!a.enabled && !a.last_execution && !a.last_job) return ""
+				let msg = `${this.$t("winget.automation_status")}: ${this.automationText}`
+				msg += ` — ${this.automationLastRun}`
+				if (a.enabled && a.last_job) {
+					msg += ` · ${this.$t("winget.jobs_status")}: ${a.last_job.status} (${a.last_job.targets} ${this.$t("winget.targets")})`
+				}
+				return msg
+			},
 			automationText() {
 				const a = this.automation
 				if (!a.enabled) return this.$t("winget.automation_disabled")
@@ -139,20 +149,15 @@ export async function createComponent(api) {
 
 		template: `
 			<div>
-				<Alert v-if="errored" variant="danger">{{ errormsg }}</Alert>
+				<Alert v-if="errored" variant="danger" :message="errormsg" />
 				<Loader v-else-if="loading" />
 				<template v-else>
-					<Alert :variant="automationVariant" class="mb-3">
-						<strong>{{ $t('winget.automation_status') }}:</strong>
-						{{ automationText }}
-						<span class="d-block small">
-							{{ automationLastRun }}
-							<template v-if="automation.enabled && automation.last_job">
-								· {{ $t('winget.jobs_status') }}: {{ automation.last_job.status }}
-								({{ automation.last_job.targets }} {{ $t('winget.targets') }})
-							</template>
-						</span>
-					</Alert>
+					<Alert
+						v-if="automationStatusMessage"
+						:variant="automationVariant"
+						:message="automationStatusMessage"
+						class="mb-3"
+					/>
 					<div class="row">
 						<div class="col-md-6">
 							<div class="card">

@@ -171,7 +171,7 @@ export async function createComponent(api) {
 					:known-close-processes="closeProcesses"
 				/>
 			</div>
-			<Alert v-else-if="errored" variant="danger">{{ errormsg }}</Alert>
+			<Alert v-else-if="errored" variant="danger" :message="errormsg" />
 			<div v-else></div>
 		`,
 	}

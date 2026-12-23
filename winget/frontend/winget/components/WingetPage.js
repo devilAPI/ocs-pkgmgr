@@ -68,7 +68,7 @@ export async function createComponent(api) {
 			<div id="winget-page" class="container-xl">
 				<PageHeader :page-title="$t('winget.menu_title')" />
 				<div class="page-body">
-					<Alert v-if="errored" variant="danger">{{ errormsg }}</Alert>
+					<Alert v-if="errored" variant="danger" :message="errormsg" />
 					<template v-else>
 						<ul class="nav nav-tabs mb-3">
 							<li v-for="tab in tabs" :key="tab.key" class="nav-item">

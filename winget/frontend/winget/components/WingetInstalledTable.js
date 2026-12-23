@@ -113,7 +113,7 @@ export async function createComponent(api) {
 					</div>
 				</div>
 
-				<Alert v-if="errored" variant="danger">{{ errormsg }}</Alert>
+				<Alert v-if="errored" variant="danger" :message="errormsg" />
 				<Loader v-else-if="loading" />
 				<Datatable
 					v-else

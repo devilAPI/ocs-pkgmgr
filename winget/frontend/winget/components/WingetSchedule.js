@@ -69,6 +69,14 @@ export async function createComponent(api) {
 				if (!when) return this.$t("winget.automation_never_run")
 				return `${this.$t("winget.automation_last_run")}: ${new Date(when).toLocaleString(this.$i18n.locale)}`
 			},
+			statusMessage() {
+				const a = this.automation
+				if (!a.enabled && !a.last_execution && !a.last_job) return ""
+				let msg = `${this.$t("winget.schedule_status")}: ${this.recurrenceText}`
+				msg += ` — ${this.lastRunText}`
+				if (a.last_job) msg += ` · ${this.lastJobText}`
+				return msg
+			},
 			lastJobText() {
 				const job = this.automation.last_job
 				if (!job) return ""
@@ -149,24 +157,21 @@ export async function createComponent(api) {
 
 		template: `
 			<div>
-				<Alert v-if="errored" variant="danger">{{ errormsg }}</Alert>
-				<Alert v-if="saved" variant="success">{{ $t('winget.settings_saved') }}</Alert>
-				<Alert v-if="runResult" variant="info">
-					{{ $t('winget.schedule_run_result') }}:
-					{{ JSON.stringify(runResult) }}
-				</Alert>
+				<Alert v-if="errored" variant="danger" :message="errormsg" />
+				<Alert v-if="saved" variant="success" :message="$t('winget.settings_saved')" />
+				<Alert
+					v-if="runResult"
+					variant="info"
+					:message="$t('winget.schedule_run_result') + ': ' + JSON.stringify(runResult)"
+				/>
 				<Loader v-if="loading" />
 				<template v-else>
-					<Alert :variant="enabledVariant" class="mb-3">
-						<strong>{{ $t('winget.schedule_status') }}:</strong>
-						{{ recurrenceText }}
-						<span class="d-block small">
-							{{ lastRunText }}
-							<template v-if="automation.last_job">
-								· {{ lastJobText }}
-							</template>
-						</span>
-					</Alert>
+					<Alert
+						v-if="statusMessage"
+						:variant="enabledVariant"
+						:message="statusMessage"
+						class="mb-3"
+					/>
 
 					<div class="card">
 						<div class="card-header">{{ $t('winget.schedule_title') }}</div>

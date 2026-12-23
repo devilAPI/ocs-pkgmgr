@@ -124,16 +124,17 @@ export async function createComponent(api) {
 							<button type="button" class="btn-close" @click="visible = false"></button>
 						</div>
 						<div class="modal-body">
-							<Alert v-if="errored" variant="warning">{{ errormsg }}</Alert>
+							<Alert v-if="errored" variant="warning" :message="errormsg" />
 							<p v-if="packageId">
 								<strong>{{ $t('winget.package') }}:</strong> {{ packageId }}
 							</p>
 
 							<!-- confirmation naming the processes that will be closed -->
-							<Alert v-if="closeProcessesToConfirm.length" variant="warning">
-								{{ $t('winget.close_processes_confirm') }}
-								<strong>{{ closeProcessesToConfirm.join(', ') }}</strong>
-							</Alert>
+							<Alert
+								v-if="closeProcessesToConfirm.length"
+								variant="warning"
+								:message="$t('winget.close_processes_confirm') + ' ' + closeProcessesToConfirm.join(', ')"
+							/>
 
 							<template v-if="!fixedTarget">
 								<div class="mb-3">

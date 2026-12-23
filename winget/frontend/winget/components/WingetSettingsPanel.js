@@ -77,8 +77,8 @@ export async function createComponent(api) {
 
 		template: `
 			<div>
-				<Alert v-if="errored" variant="danger">{{ errormsg }}</Alert>
-				<Alert v-if="saved" variant="success">{{ $t('winget.settings_saved') }}</Alert>
+				<Alert v-if="errored" variant="danger" :message="errormsg" />
+				<Alert v-if="saved" variant="success" :message="$t('winget.settings_saved')" />
 				<Loader v-if="loading" />
 				<div v-else class="card">
 					<div class="card-header">{{ $t('winget.settings_title') }}</div>

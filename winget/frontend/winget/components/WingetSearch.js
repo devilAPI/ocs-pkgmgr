@@ -58,7 +58,7 @@ export async function createComponent(api) {
 
 		template: `
 			<div>
-				<Alert v-if="errored" variant="danger">{{ errormsg }}</Alert>
+				<Alert v-if="errored" variant="danger" :message="errormsg" />
 				<div class="card mb-3">
 					<div class="card-header">{{ $t('winget.search_index') }}</div>
 					<div class="card-body">
