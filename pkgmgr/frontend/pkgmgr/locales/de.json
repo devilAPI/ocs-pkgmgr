@@ -143,6 +143,16 @@
     "manager_snap": "Snap",
     "manager_dnf": "DNF",
     "manager_pkg": "pkg",
-    "manager_brew": "Homebrew"
+    "manager_brew": "Homebrew",
+    "manager_unknown": "Unbekannt",
+    "manager_none": "Kein Paketmanager",
+    "settings_providers": "Anbieter",
+    "settings_providers_hint": "Deaktivierte Anbieter blenden ihren Tab und ihre Dashboard-Anteile aus. Die Erfassung auf den Maschinen bleibt unverändert.",
+    "settings_sources": "Paketquellen",
+    "settings_update_sources": "Alle Paketquellen aktualisieren",
+    "settings_last_refresh": "Letzte Aktualisierung",
+    "settings_sources_hint": "Aktualisiert den lokalen Paketindex für Suche & Bereitstellung. Linux/macOS-Anbieter aktualisieren ihre Quellen bei jedem Scan auf den Maschinen.",
+    "sources_refreshed": "Paketquellen aktualisiert.",
+    "search_manager": "Paketmanager"
   }
 }

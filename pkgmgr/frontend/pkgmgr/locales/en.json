@@ -143,6 +143,16 @@
     "manager_snap": "Snap",
     "manager_dnf": "DNF",
     "manager_pkg": "pkg",
-    "manager_brew": "Homebrew"
+    "manager_brew": "Homebrew",
+    "manager_unknown": "Unknown",
+    "manager_none": "No package manager",
+    "settings_providers": "Providers",
+    "settings_providers_hint": "Disabled providers hide their tab and their dashboard pie slices. Collection on the machines is unaffected.",
+    "settings_sources": "Package sources",
+    "settings_update_sources": "Update all package sources",
+    "settings_last_refresh": "Last refresh",
+    "settings_sources_hint": "Refreshes the local package index used by Search & deploy. Linux and macOS providers resolve their sources on the machines during each scan.",
+    "sources_refreshed": "Package sources updated.",
+    "search_manager": "Package manager"
   }
 }

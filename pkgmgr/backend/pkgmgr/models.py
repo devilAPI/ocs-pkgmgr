@@ -1,6 +1,18 @@
 from django.conf import settings
 from django.db import models
 
+# fixed display/tab order of all supported providers
+MANAGER_ORDER = (
+    "winget",
+    "apt",
+    "pacman",
+    "flatpak",
+    "snap",
+    "dnf",
+    "pkg",
+    "brew",
+)
+
 
 class PkgPackage(models.Model):
     """Managed catalog entry across all package managers."""
@@ -131,6 +143,9 @@ class PkgJob(models.Model):
 
     type = models.CharField(max_length=32, choices=TYPE_CHOICES)
     package_id = models.CharField(max_length=255, blank=True, default="")
+    # provider the package belongs to (guides the Linux runner's
+    # -Manager resolution; empty = auto-detect)
+    manager = models.CharField(max_length=16, blank=True, default="")
     target_type = models.CharField(max_length=16, choices=TARGET_CHOICES)
     target_ids = models.JSONField(default=list, blank=True)
     asset_ids = models.JSONField(default=list, blank=True)
@@ -181,6 +196,9 @@ class PkgSettings(models.Model):
     # winget-generated deployment packages older than this (in terminal job
     # state) are removed by winget_cleanup / each automation run
     package_retention_days = models.IntegerField(default=14)
+    # providers whose tabs (and dashboard pie slices) are hidden in the
+    # console; collection itself is unaffected
+    disabled_managers = models.JSONField(default=list, blank=True)
     last_index_refresh = models.DateTimeField(null=True, blank=True)
 
     def save(self, *args, **kwargs):

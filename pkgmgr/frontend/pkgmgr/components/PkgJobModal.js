@@ -11,6 +11,9 @@ export async function createComponent(api) {
 			// 'upgrade_all' | 'install' | 'upgrade'
 			type: { type: String, required: true },
 			packageId: { type: String, default: "" },
+			// provider the package belongs to (guides the runner's manager
+			// resolution); empty = auto-detect on the machine
+			manager: { type: String, default: "" },
 			// when set, target selection is skipped (e.g. drill-down button)
 			fixedTarget: { type: Object, default: null },
 			// processes the caller already knows will be closed
@@ -98,6 +101,7 @@ export async function createComponent(api) {
 					const payload = {
 						type: this.type,
 						package_id: this.packageId || "",
+						manager: this.manager || "",
 						target_type: this.targetType,
 						target_ids: this.targetIds,
 					}

@@ -36,6 +36,7 @@ export async function createComponent(api) {
 				assetFilter: "",
 				jobModalKey: 0,
 				upgradePackageId: null,
+				upgradeManager: "",
 				closeProcesses: [],
 				fixedTarget: null,
 			}
@@ -71,6 +72,7 @@ export async function createComponent(api) {
 			async upgrade(row) {
 				// per-row upgrade of one upgradable package on one machine
 				this.upgradePackageId = row.package_id
+				this.upgradeManager = row.manager || this.manager || ""
 				this.closeProcesses = []
 				if (row.close_before_install && row.process_list) {
 					this.closeProcesses = row.process_list.split(",").map((p) => p.trim())
@@ -160,6 +162,7 @@ export async function createComponent(api) {
 					:key="jobModalKey"
 					:type="'upgrade'"
 					:package-id="upgradePackageId || ''"
+					:manager="upgradeManager"
 					:fixed-target="fixedTarget"
 					:known-close-processes="closeProcesses"
 				/>

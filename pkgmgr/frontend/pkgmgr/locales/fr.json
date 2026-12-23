@@ -143,6 +143,16 @@
     "manager_snap": "Snap",
     "manager_dnf": "DNF",
     "manager_pkg": "pkg",
-    "manager_brew": "Homebrew"
+    "manager_brew": "Homebrew",
+    "manager_unknown": "Inconnu",
+    "manager_none": "Aucun gestionnaire",
+    "settings_providers": "Fournisseurs",
+    "settings_providers_hint": "Les fournisseurs désactivés masquent leur onglet et leurs parts dans le graphique. La collecte sur les machines n'est pas affectée.",
+    "settings_sources": "Sources de paquets",
+    "settings_update_sources": "Mettre à jour toutes les sources",
+    "settings_last_refresh": "Dernière actualisation",
+    "settings_sources_hint": "Actualise l'index local des paquets utilisé par Recherche & déploiement. Les fournisseurs Linux/macOS résolvent leurs sources sur les machines à chaque analyse.",
+    "sources_refreshed": "Sources de paquets actualisées.",
+    "search_manager": "Gestionnaire de paquets"
   }
 }

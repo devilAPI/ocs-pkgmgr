@@ -10,6 +10,7 @@ from .views import (
     PkgMachineStateViewSet,
     PkgPackageViewSet,
     PkgmgrPruneView,
+    PkgmgrRefreshIndexView,
     PkgmgrSearchView,
     PkgSettingsView,
 )
@@ -25,6 +26,7 @@ urlpatterns = [
     path("settings/", PkgSettingsView.as_view(), name="winget-settings"),
     path("automation/run/", PkgmgrAutomationRunView.as_view(), name="winget-automation-run"),
     path("dashboard/", PkgmgrDashboardView.as_view(), name="winget-dashboard"),
+    path("refresh_index/", PkgmgrRefreshIndexView.as_view(), name="winget-refresh-index"),
     path("search/", PkgmgrSearchView.as_view(), name="winget-search"),
     path("ingest/", PkgmgrIngestView.as_view(), name="winget-ingest"),
     path("prune/", PkgmgrPruneView.as_view(), name="winget-prune"),

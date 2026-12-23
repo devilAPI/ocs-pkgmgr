@@ -16,13 +16,26 @@ export async function createComponent(api) {
 				errored: false,
 				errormsg: null,
 				query: "",
+				manager: "winget",
+				allManagers: [
+					"winget",
+					"apt",
+					"pacman",
+					"flatpak",
+					"snap",
+					"dnf",
+					"pkg",
+					"brew",
+				],
 				indexAvailable: false,
 				results: [],
 				freeTextId: "",
+				freeTextManager: "winget",
 				jobModalKey: 0,
 				deployPackageId: "",
 				deployName: "",
 				deployPublisher: "",
+				deployManager: "",
 			}
 		},
 
@@ -31,7 +44,10 @@ export async function createComponent(api) {
 				this.loading = true
 				this.errored = false
 				try {
-					const res = await this.$api.generic.get("/pkgmgr/search/", { q: this.query })
+					const res = await this.$api.generic.get("/pkgmgr/search/", {
+						q: this.query,
+						manager: this.manager,
+					})
 					this.results = res?.results ?? []
 					this.indexAvailable = res?.index_available ?? false
 				} catch (e) {
@@ -44,13 +60,14 @@ export async function createComponent(api) {
 
 			deployFreeText() {
 				if (!this.freeTextId.trim()) return
-				this.startDeploy(this.freeTextId.trim(), "", "")
+				this.startDeploy(this.freeTextId.trim(), "", "", this.freeTextManager)
 			},
 
-			startDeploy(packageId, name, publisher) {
+			startDeploy(packageId, name, publisher, manager) {
 				this.deployPackageId = packageId
 				this.deployName = name
 				this.deployPublisher = publisher
+				this.deployManager = manager || this.manager || ""
 				this.jobModalKey++
 				this.$nextTick(() => this.$refs.jobModal.open())
 			},
@@ -63,6 +80,17 @@ export async function createComponent(api) {
 					<div class="card-header">{{ $t('pkgmgr.search_index') }}</div>
 					<div class="card-body">
 						<div class="input-group mb-2">
+							<select
+								id="search-manager"
+								v-model="manager"
+								class="form-select"
+								style="max-width: 180px"
+								:aria-label="$t('pkgmgr.search_manager')"
+							>
+								<option v-for="m in allManagers" :key="m" :value="m">
+									{{ $t('pkgmgr.manager_' + m) }}
+								</option>
+							</select>
 							<input
 								v-model="query"
 								class="form-control"
@@ -107,6 +135,17 @@ export async function createComponent(api) {
 					<div class="card-header">{{ $t('pkgmgr.search_freetext') }}</div>
 					<div class="card-body">
 						<div class="input-group">
+							<select
+								id="freetext-manager"
+								v-model="freeTextManager"
+								class="form-select"
+								style="max-width: 180px"
+								:aria-label="$t('pkgmgr.search_manager')"
+							>
+								<option v-for="m in allManagers" :key="m" :value="m">
+									{{ $t('pkgmgr.manager_' + m) }}
+								</option>
+							</select>
 							<input
 								v-model="freeTextId"
 								class="form-control"
@@ -126,6 +165,7 @@ export async function createComponent(api) {
 					:key="jobModalKey"
 					:type="'install'"
 					:package-id="deployPackageId"
+					:manager="deployManager"
 				/>
 			</div>
 		`,

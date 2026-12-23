@@ -30,6 +30,7 @@ export async function createComponent(api) {
 				upgradable: [],
 				jobModalKey: 0,
 				upgradePackageId: "",
+				upgradeManager: "",
 				closeProcesses: [],
 			}
 		},
@@ -77,6 +78,7 @@ export async function createComponent(api) {
 
 			upgradeOne(row) {
 				this.upgradePackageId = row.package_id
+				this.upgradeManager = row.manager || ""
 				this.closeProcesses =
 					row.close_before_install && row.process_list
 						? row.process_list.split(",").map((p) => p.trim())
@@ -167,6 +169,7 @@ export async function createComponent(api) {
 					:key="jobModalKey"
 					:type="upgradePackageId ? 'upgrade' : 'upgrade_all'"
 					:package-id="upgradePackageId"
+					:manager="upgradeManager"
 					:fixed-target="{ type: 'machine', ids: [assetId] }"
 					:known-close-processes="closeProcesses"
 				/>

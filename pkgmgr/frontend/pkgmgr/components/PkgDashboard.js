@@ -43,13 +43,22 @@ export async function createComponent(api) {
 		},
 
 		computed: {
+			// apexcharts reads labels from the options object (the :labels
+			// prop is ignored by vue3-apexcharts), so each pie gets its own
+			// computed options carrying the label array
+			machinesPieOptions() {
+				return { ...this.pieOptions, labels: this.machinesLabels }
+			},
+			managerPieOptions() {
+				return { ...this.pieOptions, labels: this.managerLabels }
+			},
 			managerSeries() {
 				const bm = this.stats?.by_manager || {}
 				return Object.values(bm)
 			},
 			managerLabels() {
 				const bm = this.stats?.by_manager || {}
-				return Object.keys(bm)
+				return Object.keys(bm).map((m) => this.$t(`pkgmgr.manager_${m}`))
 			},
 			automation() {
 				return this.stats?.automation || {}
@@ -173,8 +182,7 @@ export async function createComponent(api) {
 								<div class="card-body">
 									<apexchart
 										type="pie"
-										:options="pieOptions"
-										:labels="machinesLabels"
+										:options="machinesPieOptions"
 										:series="machinesSeries"
 										@dataPointSelection="onPieSliceSelected"
 									/>
@@ -188,9 +196,8 @@ export async function createComponent(api) {
 								<div class="card-body">
 									<apexchart
 										type="pie"
-										:options="pieOptions"
-										:labels="managerLabels"
-										:series="managerSeries"
+									:options="managerPieOptions"
+									:series="managerSeries"
 									/>
 								</div>
 							</div>

@@ -275,6 +275,21 @@ class TestJobPackages:
         # macOS machine -> MAC runner (brew-runner.sh)
         assert groups["MAC"] == [mac.id]
 
+    def test_manager_hint_on_linux_runner(self, assets):
+        job = create_job("install", "vim", "machine", [assets[0].id])
+        job.manager = "apt"
+        job.save()
+        lin_cmd = runner_command(job, "LIN")
+        assert "-Manager apt" in lin_cmd
+        assert len(lin_cmd) <= 200
+        # the Windows runner has only one manager (winget): no hint there
+        win_cmd = runner_command(job, "WIN")
+        assert "-Manager" not in win_cmd
+        # no hint -> the runner probes the managers on the machine
+        job.manager = ""
+        job.save()
+        assert "-Manager" not in runner_command(job, "LIN")
+
     def test_status_aggregation(self, assets, db):
         job = create_job("upgrade_all", "", "machine", [assets[0].id, assets[1].id])
         from deployment.result.models import Result

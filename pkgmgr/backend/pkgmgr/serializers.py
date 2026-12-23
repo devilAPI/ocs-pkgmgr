@@ -7,6 +7,7 @@ from asset.inventory_base.models import InventoryBase
 from deployment.result.models import Result
 
 from .models import (
+    MANAGER_ORDER,
     PkgInstalled,
     PkgJob,
     PkgMachineState,
@@ -126,6 +127,7 @@ class PkgJobSerializer(serializers.ModelSerializer):
             "id",
             "type",
             "package_id",
+            "manager",
             "target_type",
             "target_ids",
             "asset_ids",
@@ -189,6 +191,20 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("day of month must be between 1 and 31")
         return value
 
+    def validate_disabled_managers(self, value):
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("disabled_managers must be a list")
+        valid = list(MANAGER_ORDER)
+        unknown = [m for m in value if m not in valid]
+        if unknown:
+            raise serializers.ValidationError(
+                f"unknown providers: {', '.join(map(str, unknown))}"
+            )
+        # deduplicated, stable
+        return list(dict.fromkeys(str(m) for m in value))
+
     class Meta:
         model = PkgSettings
         fields = [
@@ -206,6 +222,7 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             "log_retention_days",
             "index_refresh_interval_hours",
             "package_retention_days",
+            "disabled_managers",
             "last_index_refresh",
         ]
 

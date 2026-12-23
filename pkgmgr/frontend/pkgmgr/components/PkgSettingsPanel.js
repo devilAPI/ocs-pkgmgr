@@ -2,6 +2,17 @@ export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
 
+	const ALL_MANAGERS = [
+		"winget",
+		"apt",
+		"pacman",
+		"flatpak",
+		"snap",
+		"dnf",
+		"pkg",
+		"brew",
+	]
+
 	return {
 		name: "PkgSettingsPanel",
 
@@ -14,23 +25,42 @@ export async function createComponent(api) {
 				errored: false,
 				errormsg: null,
 				saved: false,
+				refreshing: false,
+				refreshMsg: null,
+				refreshOk: false,
+				allManagers: ALL_MANAGERS,
 				settings: {
 					auto_upgrade_enabled: false,
 					auto_upgrade_scope_type: "tag",
 					auto_upgrade_scope_ids: [],
 					auto_upgrade_hour: "02:00",
-				auto_upgrade_notify_enabled: false,
-				auto_upgrade_notify_email: "",
+					auto_upgrade_notify_enabled: false,
+					auto_upgrade_notify_email: "",
 					close_before_install_default: true,
 					close_grace_period: 30,
 					log_retention_days: 30,
 					index_refresh_interval_hours: 24,
 					package_retention_days: 14,
+					disabled_managers: [],
 				},
 			}
 		},
 
 		methods: {
+			managerEnabled(manager) {
+				return !(this.settings.disabled_managers || []).includes(manager)
+			},
+
+			toggleManager(manager, event) {
+				const disabled = new Set(this.settings.disabled_managers || [])
+				if (event.target.checked) {
+					disabled.delete(manager)
+				} else {
+					disabled.add(manager)
+				}
+				this.settings.disabled_managers = [...disabled]
+			},
+
 			async load() {
 				this.loading = true
 				this.errored = false
@@ -57,6 +87,7 @@ export async function createComponent(api) {
 						log_retention_days: this.settings.log_retention_days,
 						index_refresh_interval_hours: this.settings.index_refresh_interval_hours,
 						package_retention_days: this.settings.package_retention_days,
+						disabled_managers: this.settings.disabled_managers || [],
 					}
 					await this.$api.generic.put("/pkgmgr/settings/", payload)
 					this.saved = true
@@ -69,6 +100,33 @@ export async function createComponent(api) {
 					this.saving = false
 				}
 			},
+
+			// update all package sources: refreshes the local package index
+			// used by Search & deploy (the other providers resolve their
+			// sources on the machines during each scan)
+			async refreshSources() {
+				this.refreshing = true
+				this.refreshMsg = null
+				this.refreshOk = false
+				try {
+					const res = await this.$api.generic.post("/pkgmgr/refresh_index/")
+					this.refreshMsg = res?.detail || this.$t("pkgmgr.sources_refreshed")
+					this.refreshOk = true
+					if (res?.last_index_refresh) {
+						this.settings.last_index_refresh = res.last_index_refresh
+					}
+				} catch (e) {
+					this.refreshMsg = e.response?.data?.detail || e.message
+					this.refreshOk = false
+				} finally {
+					this.refreshing = false
+				}
+			},
+
+			formatDate(value) {
+				if (!value) return "-"
+				return new Date(value).toLocaleString(this.$i18n.locale)
+			},
 		},
 
 		mounted() {
@@ -79,57 +137,99 @@ export async function createComponent(api) {
 			<div>
 				<Alert v-if="errored" variant="danger" :message="errormsg" />
 				<Alert v-if="saved" variant="success" :message="$t('pkgmgr.settings_saved')" />
+				<Alert v-if="refreshMsg" :variant="refreshOk ? 'success' : 'danger'" :message="refreshMsg" />
 				<Loader v-if="loading" />
-				<div v-else class="card">
-					<div class="card-header">{{ $t('pkgmgr.settings_title') }}</div>
-					<div class="card-body">
-						<div class="row">
-							<div class="col-md-6">
-								<h6>{{ $t('pkgmgr.settings_defaults') }}</h6>
-								<div class="form-check mb-2">
-									<input
-										id="close-default"
-										v-model="settings.close_before_install_default"
-										type="checkbox"
-										class="form-check-input"
-									/>
-									<label class="form-check-label" for="close-default">
-										{{ $t('pkgmgr.settings_close_default') }}
-									</label>
-								</div>
-								<div class="mb-2">
-									<label class="form-label">{{ $t('pkgmgr.settings_grace_period') }}</label>
-									<input v-model.number="settings.close_grace_period" type="number" class="form-control" />
-								</div>
-								<div class="mb-2">
-									<label class="form-label">{{ $t('pkgmgr.settings_log_retention') }}</label>
-									<input v-model.number="settings.log_retention_days" type="number" class="form-control" />
-								</div>
-								<div class="mb-2">
-									<label class="form-label">{{ $t('pkgmgr.settings_index_interval') }}</label>
-									<input
-										v-model.number="settings.index_refresh_interval_hours"
-										type="number"
-										class="form-control"
-									/>
-								</div>
-								<div class="mb-2">
-									<label class="form-label">{{ $t('pkgmgr.settings_package_retention') }}</label>
-									<input
-										v-model.number="settings.package_retention_days"
-										type="number"
-										min="1"
-										class="form-control"
-									/>
-									<div class="text-muted small">{{ $t('pkgmgr.settings_package_retention_hint') }}</div>
+				<div v-else>
+					<div class="card mb-3">
+						<div class="card-header">{{ $t('pkgmgr.settings_providers') }}</div>
+						<div class="card-body">
+							<p class="text-muted small">{{ $t('pkgmgr.settings_providers_hint') }}</p>
+							<div class="row">
+								<div v-for="m in allManagers" :key="m" class="col-md-3">
+									<div class="form-check mb-2">
+										<input
+											:id="'mgr-' + m"
+											:checked="managerEnabled(m)"
+											type="checkbox"
+											class="form-check-input"
+											@change="toggleManager(m, $event)"
+										/>
+										<label class="form-check-label" :for="'mgr-' + m">
+											{{ $t('pkgmgr.manager_' + m) }}
+										</label>
+									</div>
 								</div>
 							</div>
 						</div>
 					</div>
-					<div class="card-footer">
-						<button class="btn btn-primary" :disabled="saving" @click="save">
-							{{ $t('generic.save') }}
-						</button>
+					<div class="card mb-3">
+						<div class="card-header">{{ $t('pkgmgr.settings_sources') }}</div>
+						<div class="card-body">
+							<button
+								class="btn btn-primary"
+								:disabled="refreshing"
+								@click="refreshSources"
+							>
+								{{ $t('pkgmgr.settings_update_sources') }}
+							</button>
+							<div class="text-muted small mt-2">
+								{{ $t('pkgmgr.settings_last_refresh') }}:
+								{{ formatDate(settings.last_index_refresh) }}
+							</div>
+							<div class="text-muted small">{{ $t('pkgmgr.settings_sources_hint') }}</div>
+						</div>
+					</div>
+					<div class="card">
+						<div class="card-header">{{ $t('pkgmgr.settings_title') }}</div>
+						<div class="card-body">
+							<div class="row">
+								<div class="col-md-6">
+									<h6>{{ $t('pkgmgr.settings_defaults') }}</h6>
+									<div class="form-check mb-2">
+										<input
+											id="close-default"
+											v-model="settings.close_before_install_default"
+											type="checkbox"
+											class="form-check-input"
+										/>
+										<label class="form-check-label" for="close-default">
+											{{ $t('pkgmgr.settings_close_default') }}
+										</label>
+									</div>
+									<div class="mb-2">
+										<label class="form-label">{{ $t('pkgmgr.settings_grace_period') }}</label>
+										<input v-model.number="settings.close_grace_period" type="number" class="form-control" />
+									</div>
+									<div class="mb-2">
+										<label class="form-label">{{ $t('pkgmgr.settings_log_retention') }}</label>
+										<input v-model.number="settings.log_retention_days" type="number" class="form-control" />
+									</div>
+									<div class="mb-2">
+										<label class="form-label">{{ $t('pkgmgr.settings_index_interval') }}</label>
+										<input
+											v-model.number="settings.index_refresh_interval_hours"
+											type="number"
+											class="form-control"
+										/>
+									</div>
+									<div class="mb-2">
+										<label class="form-label">{{ $t('pkgmgr.settings_package_retention') }}</label>
+										<input
+											v-model.number="settings.package_retention_days"
+											type="number"
+											class="form-control"
+											min="1"
+										/>
+										<div class="text-muted small">{{ $t('pkgmgr.settings_package_retention_hint') }}</div>
+									</div>
+								</div>
+							</div>
+						</div>
+						<div class="card-footer">
+							<button class="btn btn-primary" :disabled="saving" @click="save">
+								{{ $t('generic.save') }}
+							</button>
+						</div>
 					</div>
 				</div>
 			</div>

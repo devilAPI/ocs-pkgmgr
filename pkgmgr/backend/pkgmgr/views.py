@@ -25,6 +25,7 @@ from permission.permissions import DefaultModelPermissions
 
 from .ingestion import ingest_asset, prune_stale
 from .models import (
+    MANAGER_ORDER,
     PkgInstalled,
     PkgJob,
     PkgMachineState,
@@ -54,18 +55,6 @@ RUNNER_FILES = {
     "MAC": "macos/brew-runner.sh",
 }
 COLLECTOR_FILE = "linux/collector.sh"
-
-# fixed tab order for the providers shown in the console
-MANAGER_ORDER = (
-    "winget",
-    "apt",
-    "pacman",
-    "flatpak",
-    "snap",
-    "dnf",
-    "pkg",
-    "brew",
-)
 
 
 def _package_dir():
@@ -212,6 +201,9 @@ class PkgJobViewSet(viewsets.ModelViewSet):
         package_id = request.data.get("package_id") or ""
         if type_ in ("install", "upgrade") and not package_id:
             return Response({"package_id": ["required for install/upgrade"]}, 400)
+        manager = request.data.get("manager") or ""
+        if manager and manager not in MANAGER_ORDER:
+            return Response({"manager": [f"must be one of {', '.join(MANAGER_ORDER)}"]}, 400)
 
         job = create_job(
             type_,
@@ -220,6 +212,9 @@ class PkgJobViewSet(viewsets.ModelViewSet):
             target_ids,
             user=request.user if request.user.is_authenticated else None,
         )
+        if manager:
+            job.manager = manager
+            job.save(update_fields=["manager"])
         error = _build_and_assign(job, request)
         if error:
             return error
@@ -290,6 +285,49 @@ class PkgSettingsView(APIView):
         return Response(serializer.data)
 
 
+class SettingsChangePermissions(DefaultModelPermissions):
+    """Model permissions treating POST as a settings change (not add).
+
+    Used by action endpoints on the settings singleton: an operator with
+    change_pkgsettings (Settings tab access) can trigger them.
+    """
+
+    perms_map = {
+        "GET": ["%(app_label)s.view_%(model_name)s"],
+        "OPTIONS": ["%(app_label)s.view_%(model_name)s"],
+        "HEAD": ["%(app_label)s.view_%(model_name)s"],
+        "POST": ["%(app_label)s.change_%(model_name)s"],
+        "PUT": ["%(app_label)s.change_%(model_name)s"],
+        "PATCH": ["%(app_label)s.change_%(model_name)s"],
+        "DELETE": ["%(app_label)s.delete_%(model_name)s"],
+    }
+
+
+class PkgmgrRefreshIndexView(APIView):
+    """Update all package sources on demand (Settings button).
+
+    Refreshes the local package index used by Search & deploy. The other
+    providers (apt, pacman, flatpak, ...) resolve their sources on the
+    machines themselves during each scan.
+    """
+
+    permission_classes = [SettingsChangePermissions]
+    queryset = PkgSettings.objects.all()
+
+    def post(self, request):
+        from .services import refresh_package_index
+
+        ok, message = refresh_package_index(force=True)
+        if not ok:
+            return Response({"detail": message}, status=502)
+        return Response(
+            {
+                "detail": message,
+                "last_index_refresh": PkgSettings.load().last_index_refresh,
+            }
+        )
+
+
 class PkgmgrDashboardView(APIView):
     """Aggregated statistics for the dashboard pies and drill-down."""
 
@@ -302,14 +340,21 @@ class PkgmgrDashboardView(APIView):
         up_to_date = [m for m in machines if m.pm_available and m.pending_upgrade_count == 0]
         unavailable = [m for m in machines if not m.pm_available]
 
-        # providers with data (rows and/or machine states), in a fixed order
+        # provider tabs: every enabled provider is listed (tabs stay
+        # visible even without data); managers_with_data marks the ones
+        # that actually reported something
+        winget_settings = PkgSettings.load()
+        disabled = set(winget_settings.disabled_managers or [])
         present = set(PkgInstalled.objects.values_list("manager", flat=True))
         present.update(machines.values_list("manager", flat=True))
         present.discard("")
-        managers = [m for m in MANAGER_ORDER if m in present]
+        managers = [m for m in MANAGER_ORDER if m not in disabled]
+        managers_with_data = [m for m in managers if m in present]
         by_manager = {}
         for m in machines:
             key = m.manager or ("unknown" if m.pm_available else "none")
+            if key in disabled:
+                continue
             by_manager[key] = by_manager.get(key, 0) + 1
 
         top = (
@@ -366,6 +411,7 @@ class PkgmgrDashboardView(APIView):
                 "top_packages": list(top),
                 "by_manager": by_manager,
                 "managers": managers,
+                "managers_with_data": managers_with_data,
                 "automation": automation,
                 "missing_detail": [
                     {
@@ -404,26 +450,61 @@ def _load_index(path_str, mtime):
 
 
 class PkgmgrSearchView(APIView):
-    """Search the local winget source index (refreshed by management command)."""
+    """Search packages per provider.
+
+    winget: the local source index (refreshed via Settings / management
+    command) - winget itself can only search on clients.
+    other providers: the ingested catalog (auto-populated from the fleet's
+    scans), so everything the fleet has installed is searchable.
+    """
 
     permission_classes = [DefaultModelPermissions]
     queryset = PkgPackage.objects.all()
 
     def get(self, request):
         query = (request.query_params.get("q") or "").strip().lower()
-        index_path = winget_index_path()
-        if not index_path.exists():
-            return Response({"results": [], "index_available": False})
-        index = _load_index(str(index_path), index_path.stat().st_mtime)
-        if index is None:
-            return Response({"results": [], "index_available": False})
+        manager = (request.query_params.get("manager") or "winget").strip().lower()
+
+        if manager in ("", "winget"):
+            index_path = winget_index_path()
+            if not index_path.exists():
+                return Response({"results": [], "index_available": False})
+            index = _load_index(str(index_path), index_path.stat().st_mtime)
+            if index is None:
+                return Response({"results": [], "index_available": False})
+            results = [
+                entry
+                for entry in index
+                if query in entry.get("PackageIdentifier", "").lower()
+                or query in entry.get("Name", "").lower()
+                or query in entry.get("Publisher", "").lower()
+            ][:50]
+            return Response({"results": results, "index_available": True})
+
+        if manager not in MANAGER_ORDER:
+            return Response(
+                {"manager": [f"must be one of {', '.join(MANAGER_ORDER)}"]}, 400
+            )
+        catalog = PkgPackage.objects.filter(manager=manager)
+        if query:
+            from django.db.models import Q
+
+            catalog = catalog.filter(
+                Q(package_id__icontains=query)
+                | Q(name__icontains=query)
+                | Q(publisher__icontains=query)
+            )
+        # same entry shape as the winget index so the frontend table works
+        # for every provider unchanged
         results = [
-            entry
-            for entry in index
-            if query in entry.get("PackageIdentifier", "").lower()
-            or query in entry.get("Name", "").lower()
-            or query in entry.get("Publisher", "").lower()
-        ][:50]
+            {
+                "PackageIdentifier": p.package_id,
+                "Name": p.name or p.package_id,
+                "Version": "",
+                "Publisher": p.publisher,
+            }
+            for p in catalog.order_by("package_id")[:50]
+        ]
         return Response({"results": results, "index_available": True})
 
 

@@ -32,7 +32,7 @@ from deployment.result.models import Result
 from django.db import transaction
 from django.utils import timezone
 
-from .models import PkgJob, PkgMachineState, PkgPackage
+from .models import PkgJob, PkgMachineState, PkgPackage, PkgSettings
 
 logger = logging.getLogger("extensions.pkgmgr")
 
@@ -181,6 +181,13 @@ def runner_command(job, os_key):
     if job.type in ("install", "upgrade"):
         parts.append("-PackageId")
         parts.append(job.package_id)
+    # explicit provider hint: the Linux runner probes managers in a fixed
+    # order otherwise, which could resolve a different manager's package
+    # of the same name (e.g. a flatpak deployed through apt)
+    if os_key == OS_LIN and job.type in ("install", "upgrade") and job.manager:
+        validate_command_token(job.manager, "manager")
+        parts.append("-Manager")
+        parts.append(job.manager)
     close = _close_processes_for(job)
     if close:
         for name in close:
@@ -341,3 +348,63 @@ def refresh_job_status(job):
     }
     job.save(update_fields=["status", "result_summary", "updated_at"])
     return status
+
+
+# community-maintained winget package index export (fallback for Search &
+# deploy; winget itself can only search on clients)
+DEFAULT_INDEX_URL = (
+    "https://raw.githubusercontent.com/svrooij/winget-pkgs-index/main/index.json"
+)
+
+
+def refresh_package_index(force=False, url=None):
+    """Refresh the local package source index used by Search & deploy.
+
+    Returns (ok, message). Downloads a JSON index of package metadata and
+    writes it to MEDIA_ROOT/pkgmgr/winget-index.json.
+    """
+    import json
+    import tempfile
+    import urllib.request
+    from datetime import timedelta
+    from pathlib import Path
+
+    from django.conf import settings as django_settings
+
+    settings = PkgSettings.load()
+    if not force and settings.last_index_refresh:
+        interval = timedelta(hours=settings.index_refresh_interval_hours)
+        if timezone.now() - settings.last_index_refresh < interval:
+            return True, "index is recent"
+
+    if url is None:
+        url = DEFAULT_INDEX_URL
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "index.json"
+            urllib.request.urlretrieve(url, dest)  # nosec - extension setting
+            entries = json.loads(dest.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.exception("package index refresh failed")
+        return False, f"index refresh failed: {exc}"
+
+    if not isinstance(entries, list):
+        return False, "unexpected index format"
+
+    normalized = [
+        {
+            "PackageIdentifier": e.get("PackageIdentifier") or e.get("PackageId", ""),
+            "Name": e.get("Name", ""),
+            "Version": e.get("Version", ""),
+            "Publisher": e.get("Publisher", ""),
+        }
+        for e in entries
+        if e.get("PackageIdentifier") or e.get("PackageId")
+    ]
+    out = Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "winget-index.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(normalized[:50000]), encoding="utf-8")
+    settings.last_index_refresh = timezone.now()
+    settings.save(update_fields=["last_index_refresh"])
+    logger.info("pkgmgr: %s", f"package index refreshed: {len(normalized)} entries")
+    return True, f"index refreshed: {len(normalized)} entries"
