@@ -43,6 +43,7 @@ from .serializers import (
     PkgSettingsSerializer,
 )
 from .services import (
+    brew_index_path,
     build_deployment_packages,
     build_repository_rollout,
     upstream_search,
@@ -347,9 +348,15 @@ class PkgmgrRefreshIndexView(APIView):
     queryset = PkgSettings.objects.all()
 
     def post(self, request):
-        from .services import refresh_package_index
+        from .services import refresh_brew_index, refresh_package_index
 
         ok, message = refresh_package_index(force=True)
+        # the Homebrew index is cached server-side (no keyword search API);
+        # keep it fresh together with the winget index. brew is a beta
+        # provider: a failure there must not fail the whole refresh, it is
+        # reported alongside the winget result.
+        _, brew_message = refresh_brew_index()
+        message = f"{message}; {brew_message}"
         if not ok:
             return Response({"detail": message}, status=502)
         return Response(
@@ -620,8 +627,9 @@ class PkgmgrSearchView(APIView):
             }
             for p in catalog.order_by("package_id")[:50]
         ]
-        # upstream distro/AUR search: packages nobody has installed yet
-        # (apt: Debian sources API, pacman: AUR RPC; merged after catalog)
+        # upstream distro/OS search: packages nobody has installed yet
+        # (apt: Debian sources API, pacman: AUR RPC, flatpak: Flathub,
+        # snap: Snap Store, dnf: Fedora Pagure, pkg: FreeBSD ports)
         upstream = upstream_search(manager, query)
         seen = {r["PackageIdentifier"] for r in results}
         for entry in upstream:
@@ -629,6 +637,28 @@ class PkgmgrSearchView(APIView):
                 continue
             results.append(entry)
             seen.add(entry["PackageIdentifier"])
+        # brew: keyword search over the cached formulae.brew.sh index
+        # (built by the "update all package sources" action)
+        if manager == "brew":
+            brew_path = brew_index_path()
+            if brew_path.exists():
+                brew_index = _load_index(
+                    str(brew_path), brew_path.stat().st_mtime
+                )
+                for entry in brew_index or []:
+                    if len(results) >= 60:
+                        break
+                    pid = entry.get("PackageIdentifier", "")
+                    if not pid or pid in seen:
+                        continue
+                    if not (
+                        query in pid.lower()
+                        or query in entry.get("Name", "").lower()
+                        or query in entry.get("Publisher", "").lower()
+                    ):
+                        continue
+                    results.append(entry)
+                    seen.add(pid)
         # custom repositories always match the search as well
         repos = PkgRepository.objects.filter(manager=manager, enabled=True)
         if query:

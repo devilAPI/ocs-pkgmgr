@@ -421,6 +421,71 @@ def refresh_package_index(force=False, url=None):
     return True, f"index refreshed: {len(normalized)} entries"
 
 
+BREW_FORMULA_URL = "https://formulae.brew.sh/api/formula.json"
+BREW_CASK_URL = "https://formulae.brew.sh/api/cask.json"
+
+
+def brew_index_path():
+    """Path of the cached Homebrew index (built by refresh_brew_index)."""
+    from django.conf import settings as django_settings
+
+    return Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "brew-index.json"
+
+
+def refresh_brew_index():
+    """Build the cached Homebrew search index.
+
+    Homebrew has no keyword search API; formulae.brew.sh publishes the full
+    formula + cask dumps. Both are downloaded, reduced to the minimal entry
+    shape and written to MEDIA_ROOT/pkgmgr/brew-index.json. Returns (ok,
+    message).
+    """
+    import tempfile
+    import urllib.request
+
+    from django.conf import settings as django_settings
+
+    entries = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for url, kind in ((BREW_FORMULA_URL, "Homebrew core"),
+                              (BREW_CASK_URL, "Homebrew Cask")):
+                dest = Path(tmp) / ("brew-" + kind.replace(" ", "") + ".json")
+                urllib.request.urlretrieve(url, dest)  # nosec - fixed URL
+                data = json.loads(dest.read_text(encoding="utf-8"))
+                for item in data:
+                    # formulae: name is the identifier string; casks: the
+                    # identifier is "token" while "name" is a list of
+                    # display names
+                    if kind == "Homebrew Cask":
+                        name = item.get("token") or ""
+                        display = ", ".join(item.get("name") or []) or name
+                        version = item.get("version") or ""
+                    else:
+                        name = item.get("name") or ""
+                        display = item.get("full_name") or name
+                        version = (item.get("versions") or {}).get("stable") or ""
+                    if not name:
+                        continue
+                    entries.append(
+                        {
+                            "PackageIdentifier": name,
+                            "Name": display,
+                            "Version": version,
+                            "Publisher": kind,
+                        }
+                    )
+    except Exception as exc:
+        logger.exception("pkgmgr: brew index refresh failed")
+        return False, f"brew index refresh failed: {exc}"
+
+    out = Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "brew-index.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(entries), encoding="utf-8")
+    logger.info("pkgmgr: %s", f"brew index refreshed: {len(entries)} entries")
+    return True, f"brew index refreshed: {len(entries)} entries"
+
+
 # ---------------------------------------------------------------- repositories
 # custom repository rollout: one deployment package per repository, carrying
 # the definition JSON + the per-OS register script, one Result per target
@@ -560,19 +625,55 @@ def build_repository_rollout(repos, asset_ids, override=False):
 UPSTREAM_TIMEOUT = 10  # seconds
 
 
-def _http_get_json(url):
+def _http_get_json(url, headers=None):
     import urllib.request
 
+    req = urllib.request.Request(url, headers=headers or {})  # nosec
     try:
-        with urllib.request.urlopen(url, timeout=UPSTREAM_TIMEOUT) as resp:  # nosec
+        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception:
         logger.warning("pkgmgr: upstream search failed: %s", url)
         return None
 
 
+def _http_post_json(url, body):
+    import urllib.request
+
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(  # nosec
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        logger.warning("pkgmgr: upstream search failed: %s", url)
+        return None
+
+
+def _http_get_text(url, headers=None):
+    import urllib.request
+
+    req = urllib.request.Request(url, headers=headers or {})  # nosec
+    try:
+        with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        logger.warning("pkgmgr: upstream search failed: %s", url)
+        return None
+
+
 def upstream_search(manager, query):
-    """Search the distro (Debian sources API) / AUR RPC for packages.
+    """Search the upstream package source of a provider.
+
+    apt: Debian sources API; pacman: AUR RPC; flatpak: Flathub search;
+    snap: Snap Store find API; dnf: src.fedoraproject.org (Pagure) pattern
+    search; pkg: FreeBSD ports search. brew uses the cached
+    formulae.brew.sh index (see refresh_brew_index).
 
     Returns entries in the same shape as the local winget index:
     {PackageIdentifier, Name, Version, Publisher}.
@@ -636,4 +737,109 @@ def upstream_search(manager, query):
                 }
             )
         return results
+    if manager == "flatpak":
+        # Flathub v2 search is a POST endpoint returning {hits: [...]}
+        data = _http_post_json(
+            "https://flathub.org/api/v2/search?locale=en-US",
+            {"query": query},
+        )
+        results = []
+        for hit in (data or {}).get("hits") or []:
+            app_id = hit.get("app_id") or ""
+            if not app_id or len(results) >= 50:
+                continue
+            results.append(
+                {
+                    "PackageIdentifier": app_id,
+                    "Name": hit.get("name") or app_id,
+                    "Version": "",
+                    "Publisher": "Flathub",
+                }
+            )
+        return results
+    if manager == "snap":
+        # Snap Store find API; requires the device-series header
+        data = _http_get_json(
+            "https://api.snapcraft.io/v2/snaps/find?fields=title,summary,"
+            "publisher,version&q="
+            + urllib.parse.quote(query),
+            headers={"Snap-Device-Series": "16"},
+        )
+        results = []
+        for item in (data or {}).get("results") or []:
+            name = item.get("name") or ""
+            if not name or len(results) >= 50:
+                continue
+            snap = item.get("snap") or {}
+            results.append(
+                {
+                    "PackageIdentifier": name,
+                    "Name": snap.get("title") or name,
+                    "Version": (item.get("revision") or {}).get("version") or "",
+                    "Publisher": "Snap Store",
+                }
+            )
+        return results
+    if manager == "dnf":
+        # src.fedoraproject.org (Pagure) pattern search over the rpms
+        # namespace; mdapi has no keyword search
+        data = _http_get_json(
+            "https://src.fedoraproject.org/api/0/projects?namespace=rpms"
+            "&pattern="
+            + urllib.parse.quote(f"*{query}*")
+            + "&short=1"
+        )
+        results, seen = [], set()
+        for proj in (data or {}).get("projects") or []:
+            name = proj.get("name") or ""
+            if not name or name in seen or len(results) >= 50:
+                continue
+            seen.add(name)
+            results.append(
+                {
+                    "PackageIdentifier": name,
+                    "Name": name,
+                    "Version": "",
+                    "Publisher": "Fedora",
+                }
+            )
+        return results
+    if manager == "pkg":
+        # FreeBSD ports search (ports.freebsd.org CGI); no JSON API exists,
+        # the result rows have a stable <dt><b><a>NAME-VER</a></b></dt>
+        # <dd>SUMMARY structure
+        html = _http_get_text(
+            "https://ports.freebsd.org/cgi/ports.cgi?query="
+            + urllib.parse.quote(query)
+            + "&stype=name"
+        ) or ""
+        results = []
+        for match in re.finditer(
+            r'<dt><b><a href="[^"]*cgit\.FreeBSD\.org/ports/tree/[^"]*">'
+            r"([^<]+)</a></b></dt>\s*<dd>([^<]*)",
+            html,
+        ):
+            if len(results) >= 50:
+                break
+            name_ver = match.group(1)
+            # strip the trailing -version (last hyphen followed by a digit)
+            name = re.sub(r"-[0-9][^-/]*$", "", name_ver)
+            if not name:
+                continue
+            summary = (match.group(2) or "").strip()
+            results.append(
+                {
+                    "PackageIdentifier": name,
+                    "Name": name,
+                    "Version": "",
+                    "Publisher": "FreeBSD",
+                    "Comment": summary[:200],
+                }
+            )
+        return results
+    if manager == "brew":
+        # Homebrew has no keyword search API; the formulae.brew.sh index
+        # is cached server-side (see refresh_brew_index) and searched in
+        # the view. Nothing to do live here.
+        return []
     return []

@@ -402,3 +402,125 @@ class TestCleanup:
         )
         cleanup_packages(retention_days=14)
         assert Package.objects.filter(id=foreign.id).exists()
+
+
+class TestUpstreamSearch:
+    """upstream_search mapping for every provider (HTTP mocked)."""
+
+    def test_flatpak_maps_flathub_hits(self, monkeypatch):
+        from extensions.pkgmgr import services
+
+        monkeypatch.setattr(
+            services, "_http_post_json",
+            lambda url, body: {
+                "hits": [
+                    {"app_id": "org.videolan.VLC", "name": "VLC",
+                     "summary": "player"},
+                    {"app_id": "", "name": "broken"},
+                ]
+            },
+        )
+        res = services.upstream_search("flatpak", "vlc")
+        assert res == [{
+            "PackageIdentifier": "org.videolan.VLC",
+            "Name": "VLC",
+            "Version": "",
+            "Publisher": "Flathub",
+        }]
+
+    def test_snap_maps_store_results(self, monkeypatch):
+        from extensions.pkgmgr import services
+
+        monkeypatch.setattr(
+            services, "_http_get_json",
+            lambda url, headers=None: {
+                "results": [
+                    {"name": "vlc",
+                     "snap": {"title": "VLC", "summary": "player",
+                              "publisher": {"display-name": "VideoLAN"}},
+                     "revision": {"version": "3.0.24"}},
+                    {"name": "empty", "snap": {}, "revision": {}},
+                ]
+            },
+        )
+        res = services.upstream_search("snap", "vlc")
+        assert res[0] == {
+            "PackageIdentifier": "vlc",
+            "Name": "VLC",
+            "Version": "3.0.24",
+            "Publisher": "Snap Store",
+        }
+        assert len(res) == 2  # missing title falls back to the name
+        assert res[1]["Name"] == "empty"
+
+    def test_dnf_pagure_search_dedupes(self, monkeypatch):
+        from extensions.pkgmgr import services
+
+        monkeypatch.setattr(
+            services, "_http_get_json",
+            lambda url, headers=None: {
+                "projects": [
+                    {"name": "vlc", "description": "x"},
+                    {"name": "vlc", "description": "dup"},
+                    {"name": "vlc-plugin-bittorrent"},
+                    {"name": ""},
+                ]
+            },
+        )
+        res = services.upstream_search("dnf", "vlc")
+        assert [r["PackageIdentifier"] for r in res] == [
+            "vlc", "vlc-plugin-bittorrent"
+        ]
+        assert all(r["Publisher"] == "Fedora" for r in res)
+
+    def test_pkg_parses_freebsd_ports_rows(self, monkeypatch):
+        from extensions.pkgmgr import services
+
+        monkeypatch.setattr(
+            services, "_http_get_text",
+            lambda url, headers=None: (
+                '<dt><b><a href="https://cgit.FreeBSD.org/ports/'
+                'tree/multimedia/vlc">vlc-3.0.24_4,4</a></b></dt>\n'
+                '<dd>Qt based multimedia player<br>\n'
+                '<dt><b><a href="https://cgit.FreeBSD.org/ports/'
+                'tree/multimedia/phonon-vlc">phonon-vlc-qt6-0.12.0_5</a>'
+                '</b></dt>\n<dd>VLC backend for Phonon\n'
+            ),
+        )
+        res = services.upstream_search("pkg", "vlc")
+        assert [r["PackageIdentifier"] for r in res] == [
+            "vlc", "phonon-vlc-qt6"
+        ]
+        assert res[0]["Comment"].startswith("Qt based")
+        assert res[0]["Publisher"] == "FreeBSD"
+
+    def test_brew_is_index_based_no_live_search(self, monkeypatch):
+        from extensions.pkgmgr import services
+
+        def boom(url, headers=None):
+            raise AssertionError("brew must not search live")
+
+        monkeypatch.setattr(services, "_http_get_json", boom)
+        monkeypatch.setattr(services, "_http_post_json", boom)
+        assert services.upstream_search("brew", "vlc") == []
+
+    def test_short_query_returns_nothing(self, monkeypatch):
+        from extensions.pkgmgr import services
+
+        def boom(*a, **k):
+            raise AssertionError("short query must not hit the network")
+
+        monkeypatch.setattr(services, "_http_get_json", boom)
+        monkeypatch.setattr(services, "_http_post_json", boom)
+        monkeypatch.setattr(services, "_http_get_text", boom)
+        for manager in ("apt", "pacman", "flatpak", "snap", "dnf", "pkg"):
+            assert services.upstream_search(manager, "v") == []
+
+    def test_http_failure_returns_empty(self, monkeypatch):
+        from extensions.pkgmgr import services
+
+        monkeypatch.setattr(
+            services, "_http_get_json",
+            lambda url, headers=None: None,
+        )
+        assert services.upstream_search("dnf", "vlc") == []
