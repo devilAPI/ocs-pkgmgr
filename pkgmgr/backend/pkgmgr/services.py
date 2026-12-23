@@ -21,6 +21,7 @@ Package layout (verified live against the v3 agent):
   working directory is the agent install dir, so absolute paths are required.
 """
 
+from collections import defaultdict
 import json
 import logging
 import re
@@ -32,21 +33,72 @@ from deployment.action.models import DeploymentAction
 from deployment.package.models import Package
 from deployment.result.models import Result
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
-from .models import PkgJob, PkgMachineState, PkgPackage, PkgSettings
+from .models import (
+    MANAGER_ORDER,
+    PkgInstalled,
+    PkgJob,
+    PkgMachineState,
+    PkgPackage,
+    PkgSettings,
+)
+from .storage import (
+    atomic_write_json,
+    download_file as storage_download_file,
+    index_lock,
+    read_bounded,
+    store_content as _store_content,
+    store_script as _store_script,
+)
+from .validation import (
+    SAFE_TOKEN_RE,
+    is_safe_process_name,
+    is_safe_token,
+    validate_package_id,
+    validate_process_name,
+)
 
 logger = logging.getLogger("extensions.pkgmgr")
 
 # default of the runner log-retention params; only passed when the settings
 # differ, to stay inside the 200-char command budget
 DEFAULT_LOG_RETENTION_DAYS = 30
+# Explicit synchronous HTTP contract.  This is intentionally enforced in the
+# HTTP layer, not in build_deployment_packages(), so scheduled automation can
+# continue to process larger scopes in CHUNK_SIZE jobs.
+MAX_MANUAL_TARGETS = 500
+MANUAL_TARGET_LIMIT = MAX_MANUAL_TARGETS
+RESULT_BATCH_SIZE = 100
 
-# values interpolated into the agent-executed command line must be plain
-# tokens: no whitespace, quotes or shell metacharacters (breaks the EXEC
-# argument list and would allow injection). + and : appear in some Linux
-# package names/versions but are safe as single tokens.
-SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+:~-]+$")
+
+class ManualTargetLimitExceeded(ValueError):
+    def __init__(self, target_count, limit=MAX_MANUAL_TARGETS):
+        self.target_count = target_count
+        self.limit = limit
+        super().__init__(
+            f"manual request resolves {target_count} assets; the synchronous limit is {limit}"
+        )
+
+
+def validate_manual_target_count(asset_ids):
+    count = len(set(asset_ids))
+    if count > MAX_MANUAL_TARGETS:
+        raise ManualTargetLimitExceeded(count)
+    return count
+
+
+def _bulk_create_results(rows):
+    """Insert Result rows in bounded batches, never in one fleet-sized SQL."""
+
+    rows = list(rows)
+    for offset in range(0, len(rows), RESULT_BATCH_SIZE):
+        Result.objects.bulk_create(rows[offset : offset + RESULT_BATCH_SIZE])
+
+
+# SAFE_TOKEN_RE is imported from validation.py; do not define a second,
+# drifting command-line regex in this module.
 
 WIN_RUNNER_PATH = r"C:\ProgramData\OCSInventory\pkgmgr\winget-runner.ps1"
 WIN_STAGE_DIR = r"C:\ProgramData\OCSInventory\pkgmgr"
@@ -60,111 +112,371 @@ OS_LIN = "LIN"
 OS_MAC = "MAC"
 
 
+class TargetResolutionError(ValueError):
+    """A target was unknown, malformed, or outside the caller's asset scope."""
+
+    def __init__(self, message, unknown_ids=None, out_of_scope_ids=None):
+        super().__init__(message)
+        self.unknown_ids = sorted(set(unknown_ids or []))
+        self.out_of_scope_ids = sorted(set(out_of_scope_ids or []))
+
+
+class UnknownOSError(ValueError):
+    """No safe runner can be selected for an asset."""
+
+
+class PendingResultsError(ValueError):
+    """A job still has at least one nonterminal deployment Result."""
+
+
 def validate_command_token(value, what):
-    """Raise ValueError unless `value` is a safe single token."""
-    if not value or not SAFE_TOKEN_RE.match(value):
+    """Raise ValueError unless *value* is safe for its specific runner use."""
+
+    if "process" in what.lower() or "service" in what.lower():
+        validate_process_name(value)
+        return value
+    if what.lower() == "package id":
+        validate_package_id(value)
+        return value
+    if not is_safe_token(value, 255):
         raise ValueError(
             f"unsafe {what}: {value!r} "
-            "(allowed: letters, digits and . _ + : ~ - only)"
+            "(ordinary safe token or one @scope/package form; no paths; "
+            "ordinary IDs cannot start -, ~, / or @)"
         )
+    return value
 
 
-def resolve_target_assets(job):
-    """Snapshot the target machine set at trigger time.
+def _normalise_target_ids(target_ids):
+    if not isinstance(target_ids, (list, tuple)) or not target_ids:
+        raise TargetResolutionError("target_ids must be a non-empty list of integers")
+    if any(not isinstance(value, int) or isinstance(value, bool) for value in target_ids):
+        raise TargetResolutionError("target_ids must be a list of integers")
+    # Preserve order for stable snapshots while removing duplicates.
+    return list(dict.fromkeys(target_ids))
 
-    machine: target_ids = [asset_id]
-    tag:     target_ids = [asset_group_id]
-    multi_tag: target_ids = [asset_group_id, ...] -> union, deduplicated.
+
+def _visible_ids(request):
+    if request is None:
+        return None
+    from asset.inventory_base.scope import visible_asset_ids_for
+
+    ids = visible_asset_ids_for(request)
+    return None if ids is None else set(ids)
+
+
+def resolve_target_assets(job, request=None, strict=True):
+    """Resolve and validate a target snapshot without silently dropping IDs.
+
+    ``request`` enables the core asset-scope check.  Out-of-scope and unknown
+    IDs raise :class:`TargetResolutionError` before a job/package can be
+    created.  ``strict=False`` is retained only for trusted legacy callers;
+    security-sensitive HTTP and automation paths use the default.  Unknown
+    and out-of-scope IDs raise even when strict=False; the flag only controls
+    whether an empty resolved set is an error.
     """
+
+    target_ids = _normalise_target_ids(job.target_ids)
+    target_type = job.target_type
+    if target_type not in ("machine", "tag", "multi_tag"):
+        raise TargetResolutionError("invalid target_type")
+    if target_type == "tag" and len(target_ids) != 1:
+        raise TargetResolutionError("tag targets require exactly one group id")
+
     ids = []
-    if job.target_type == "machine":
-        ids = [int(i) for i in job.target_ids]
-    else:
-        groups = AssetGroup.objects.filter(id__in=job.target_ids).prefetch_related(
-            "assets"
+    unknown_ids = set()
+    if target_type == "machine":
+        ids = target_ids
+        existing = set(
+            InventoryBase.objects.filter(id__in=ids).values_list("id", flat=True)
         )
+        unknown_ids = set(ids) - existing
+    else:
+        groups = list(AssetGroup.objects.filter(id__in=target_ids).prefetch_related("assets"))
+        found_group_ids = {group.id for group in groups}
+        unknown_ids = set(target_ids) - found_group_ids
+        by_id = {group.id: group for group in groups}
         seen = set()
-        for group in groups:
+        for group_id in target_ids:
+            group = by_id.get(group_id)
+            if group is None:
+                continue
             for asset in group.assets.all():
                 if asset.id not in seen:
                     seen.add(asset.id)
                     ids.append(asset.id)
+
+    if unknown_ids:
+        # Unknown IDs are never silently discarded, including for legacy
+        # callers which pass strict=False.
+        raise TargetResolutionError(
+            "unknown target ids: " + ", ".join(map(str, sorted(unknown_ids))),
+            unknown_ids=unknown_ids,
+        )
     existing = set(
         InventoryBase.objects.filter(id__in=ids).values_list("id", flat=True)
     )
-    return [i for i in dict.fromkeys(ids) if i in existing]
+    unknown_ids.update(set(ids) - existing)
+    if unknown_ids:
+        # Unknown IDs are never silently discarded, including for legacy
+        # callers which pass strict=False.
+        raise TargetResolutionError(
+            "unknown target ids: " + ", ".join(map(str, sorted(unknown_ids))),
+            unknown_ids=unknown_ids,
+        )
+    ids = [asset_id for asset_id in dict.fromkeys(ids) if asset_id in existing]
+
+    visible = _visible_ids(request)
+    out_of_scope = set(ids) - visible if visible is not None else set()
+    if out_of_scope:
+        raise TargetResolutionError(
+            "target assets outside your scope: "
+            + ", ".join(map(str, sorted(out_of_scope))),
+            out_of_scope_ids=out_of_scope,
+        )
+    if visible is not None:
+        ids = [asset_id for asset_id in ids if asset_id in visible]
+    if strict and not ids:
+        raise TargetResolutionError("no machines resolve for this target")
+    return ids
 
 
 def group_assets_by_os(asset_ids):
-    """Split asset ids into {WIN: [...], LIN: [...]}.
+    """Return ``{WIN: [...], LIN: [...], MAC: [...]}`` or fail closed.
 
-    The reported manager (PkgMachineState) wins; the inventory osname is the
-    fallback for machines that never ran a scan. Machines with an unknown OS
-    land in LIN (Linux runner exits 2 harmlessly on unsupported systems).
+    An absent/unrecognised ``osname`` is never silently treated as Linux.
+    Manager state can add context but cannot make an unknown operating system
+    safe to execute on.  All IDs are checked before any package is built.
     """
-    win_ids, lin_ids, mac_ids = [], [], []
-    known = {
-        s.asset_id: (s.manager or "").lower()
-        for s in PkgMachineState.objects.filter(asset_id__in=asset_ids)
-    }
+
+    asset_ids = list(dict.fromkeys(asset_ids))
     assets = {
-        a.id: (a.osname or "").lower()
-        for a in InventoryBase.objects.filter(id__in=asset_ids)
+        asset.id: asset
+        for asset in InventoryBase.objects.filter(id__in=asset_ids)
     }
-    for aid in asset_ids:
-        manager = known.get(aid, "")
-        if manager == "winget" or "windows" in assets.get(aid, ""):
-            win_ids.append(aid)
-        elif manager == "brew" and (
-            "mac" in assets.get(aid, "") or "darwin" in assets.get(aid, "")
+    missing = set(asset_ids) - set(assets)
+    if missing:
+        raise TargetResolutionError(
+            "unknown target ids: " + ", ".join(map(str, sorted(missing))),
+            unknown_ids=missing,
+        )
+    states = PkgMachineState.objects.filter(
+        asset_id__in=asset_ids, pm_available=True
+    ).values_list("asset_id", "manager")
+    managers = defaultdict(set)
+    for asset_id, manager in states:
+        if manager:
+            managers[asset_id].add(manager.lower())
+
+    groups = {OS_WIN: [], OS_LIN: [], OS_MAC: []}
+    unknown = []
+    for asset_id in asset_ids:
+        osname = (assets[asset_id].osname or "").lower()
+        asset_managers = managers.get(asset_id, set())
+        if "windows" in osname:
+            if "brew" in asset_managers:
+                raise UnknownOSError(
+                    f"brew on Windows is unsupported for asset {asset_id}; "
+                    "no Windows brew runner exists"
+                )
+            if asset_managers - {"winget"}:
+                raise UnknownOSError(
+                    f"unsupported provider/OS combination for Windows asset {asset_id}"
+                )
+            groups[OS_WIN].append(asset_id)
+        elif (
+            "darwin" in osname
+            or "macos" in osname
+            or "mac os" in osname
+            or osname.strip() in ("mac", "osx")
         ):
-            # Homebrew on macOS runs the MAC runner; Homebrew on Linux
-            # (Linuxbrew) runs the LIN runner, which also handles brew
-            mac_ids.append(aid)
-        elif manager in ("apt", "pacman", "flatpak", "snap", "dnf", "pkg", "brew"):
-            lin_ids.append(aid)
-        elif "linux" in assets.get(aid, "") or "debian" in assets.get(aid, "") \
-                or "ubuntu" in assets.get(aid, "") or "arch" in assets.get(aid, ""):
-            lin_ids.append(aid)
-        elif "freebsd" in assets.get(aid, ""):
-            lin_ids.append(aid)
-        elif "mac" in assets.get(aid, "") or "darwin" in assets.get(aid, ""):
-            mac_ids.append(aid)
+            if asset_managers - {"brew"}:
+                raise UnknownOSError(
+                    f"unsupported provider/OS combination for macOS asset {asset_id}"
+                )
+            groups[OS_MAC].append(asset_id)
+        elif any(
+            token in osname
+            for token in ("linux", "debian", "ubuntu", "arch", "freebsd", "fedora", "rhel", "centos")
+        ):
+            if "winget" in asset_managers:
+                raise UnknownOSError(f"conflicting winget state for Linux asset {asset_id}")
+            groups[OS_LIN].append(asset_id)
         else:
-            # unknown OS: the LIN runner detects the managers available on
-            # the machine and exits 2 harmlessly if it supports none
-            lin_ids.append(aid)
-    return {OS_WIN: win_ids, OS_LIN: lin_ids, OS_MAC: mac_ids}
+            unknown.append(asset_id)
+    if unknown:
+        raise UnknownOSError(
+            "unknown OS for asset ids: " + ", ".join(map(str, unknown))
+        )
+    return groups
+
+
+OS_KEYS = (OS_WIN, OS_LIN, OS_MAC)
+
+
+def _ensure_manager_os_compatible(manager, os_key):
+    """Reject unsupported provider/OS pairs instead of selecting a fallback."""
+
+    if not manager:
+        return
+    if manager == "winget" and os_key != OS_WIN:
+        raise ValueError(f"{manager} on {os_key} is an unsupported provider/OS combination")
+    if manager == "brew" and os_key == OS_WIN:
+        raise ValueError("brew on Windows is unsupported (no Windows brew runner)")
+    if manager not in ("winget", "brew") and os_key != OS_LIN:
+        raise ValueError(f"{manager} on {os_key} is an unsupported provider/OS combination")
+
+
+def _single_package_catalog(job):
+    """Resolve exact catalog metadata for install/upgrade/reinstall."""
+
+    if job.manager:
+        # Search & deploy can name a brand-new upstream package which has
+        # never been installed and therefore has no catalog row yet.  An
+        # explicit manager+id is unambiguous; absence of metadata simply
+        # means there are no processes to close.  Existing exact metadata
+        # still wins when present.
+        return PkgPackage.objects.filter(
+            manager=job.manager, package_id=job.package_id
+        ).first()
+    matches = list(PkgPackage.objects.filter(package_id=job.package_id)[:2])
+    if len(matches) != 1 or not matches[0].manager:
+        raise ValueError(
+            "blank manager requires exactly one catalog match with an explicit manager"
+        )
+    return matches[0]
+
+
+def close_processes_by_os_for(job, asset_ids=None, groups=None):
+    """Compute reviewed close lists for each actual target OS.
+
+    Single-package actions use exact catalog metadata even for a new install.
+    Installed rows are still checked for catalog/row manager disagreement.
+    ``upgrade_all`` uses only relevant installed/upgradable rows, never a
+    fleet-wide arbitrary catalog list.  The map always has WIN/LIN/MAC keys.
+    """
+
+    if asset_ids is None:
+        asset_ids = job.asset_ids or resolve_target_assets(job)
+    asset_ids = list(asset_ids)
+    groups = groups if groups is not None else group_assets_by_os(asset_ids)
+    result = {os_key: [] for os_key in OS_KEYS}
+    if job.manager:
+        for os_key, os_asset_ids in groups.items():
+            if os_asset_ids:
+                _ensure_manager_os_compatible(job.manager, os_key)
+    if job.type == "uninstall":
+        return result
+
+    catalog_package = None
+    if job.type in ("install", "upgrade", "reinstall"):
+        catalog_package = _single_package_catalog(job)
+        if catalog_package is None:
+            # Explicit manager+id with no catalog metadata is a valid new
+            # install and has an empty close list.  Never fall through to a
+            # different provider's same-ID installed/catalog row.
+            return result
+        manager = job.manager or catalog_package.manager
+        for os_key, os_asset_ids in groups.items():
+            if os_asset_ids:
+                _ensure_manager_os_compatible(manager, os_key)
+
+    for os_key, os_asset_ids in groups.items():
+        if not os_asset_ids or job.type not in (
+            "install",
+            "upgrade",
+            "reinstall",
+            "upgrade_all",
+        ):
+            continue
+        rows = PkgInstalled.objects.filter(asset_id__in=os_asset_ids).select_related(
+            "package"
+        )
+        if job.type == "upgrade_all":
+            if job.manager:
+                rows = rows.filter(manager=job.manager)
+            rows = rows.filter(is_upgradable=True)
+        else:
+            # Check all same-ID installed rows, including a new-install target
+            # set with no rows, for provider/catalog disagreement.
+            rows = rows.filter(package_identifier=job.package_id)
+        rows = list(rows.order_by("id"))
+        names = set()
+        if catalog_package is not None:
+            manager = job.manager or catalog_package.manager
+            for row in rows:
+                if row.manager != manager:
+                    raise ValueError("installed row and catalog manager disagree")
+                if row.package and row.package.manager != row.manager:
+                    raise ValueError("installed row and catalog manager disagree")
+            if catalog_package.close_before_install:
+                for name in catalog_package.process_names():
+                    validate_process_name(name)
+                    names.add(name)
+        else:
+            if not job.manager and job.type != "upgrade_all":
+                manager_names = {row.manager for row in rows}
+                if len(manager_names) > 1:
+                    raise ValueError("ambiguous package manager for close-process confirmation")
+            for row in rows:
+                _ensure_manager_os_compatible(row.manager, os_key)
+                package = row.package
+                if not package or not package.close_before_install:
+                    continue
+                if package.manager != row.manager:
+                    raise ValueError("installed row and catalog manager disagree")
+                for name in package.process_names():
+                    validate_process_name(name)
+                    names.add(name)
+        result[os_key] = sorted(names)
+    return result
+
+
+def normalize_close_processes_by_os(value):
+    """Validate and normalize a confirmation map for exact comparison."""
+
+    if not isinstance(value, dict):
+        raise ValueError("confirmed_close_processes_by_os must be an object")
+    unknown = set(value) - set(OS_KEYS)
+    if unknown:
+        raise ValueError("unknown OS keys in confirmed_close_processes_by_os")
+    normalized = {}
+    for os_key in OS_KEYS:
+        names = value.get(os_key, [])
+        if not isinstance(names, (list, tuple)):
+            raise ValueError("per-OS close processes must be lists")
+        for name in names:
+            validate_process_name(name)
+        normalized[os_key] = sorted(set(names))
+    return normalized
+
+
+def preview_for_job(job):
+    """Return the four-field, side-effect-free job preview contract."""
+
+    asset_ids = sorted(set(job.asset_ids or resolve_target_assets(job)))
+    by_os = close_processes_by_os_for(job, asset_ids=asset_ids)
+    union = sorted({name for names in by_os.values() for name in names})
+    return {
+        "asset_ids": asset_ids,
+        "target_count": len(asset_ids),
+        "close_processes": union,
+        "close_processes_by_os": by_os,
+    }
 
 
 def _close_processes_for(job):
-    """List of process/service names that will be stopped for this job."""
-    if job.type in ("install", "upgrade", "reinstall"):
-        # uninstall lets the runner kill what it must stop anyway
-        pkgs = PkgPackage.objects.filter(package_id=job.package_id)
-        if job.manager:
-            # the job's provider is authoritative: without the filter an
-            # arbitrary other provider's catalog entry could win
-            pkgs = pkgs.filter(manager=job.manager)
-        if pkgs and pkgs[0].close_before_install:
-            return pkgs[0].process_names()
-        return []
-    # upgrade_all: the runner decides per machine; pass the global flagged
-    # list so the confirmation modal can name them.
-    names = []
-    for pkg in PkgPackage.objects.filter(close_before_install=True):
-        for p in pkg.process_names():
-            if p not in names:
-                names.append(p)
-    return names
+    """Compatibility wrapper returning the union of the per-OS lists."""
+
+    by_os = close_processes_by_os_for(job)
+    return sorted({name for names in by_os.values() for name in names})
 
 
-def runner_command(job, os_key):
-    """Build the EXEC command line for the runner (max 200 chars in core).
-
-    Raises ValueError for unsafe tokens or an over-long command; callers
-    must catch it and mark the job failed instead of leaving it pending.
-    """
+def _runner_command(job, os_key, close, settings_obj):
+    if os_key not in OS_KEYS:
+        raise ValueError("unknown runner OS")
+    if job.type not in ("install", "upgrade", "upgrade_all", "uninstall", "reinstall"):
+        raise ValueError("invalid job type")
     if job.type in ("install", "upgrade", "uninstall", "reinstall"):
         validate_command_token(job.package_id, "package id")
     mode = {
@@ -185,68 +497,40 @@ def runner_command(job, os_key):
             mode,
         ]
         stop_flag = "-CloseProcesses"
+        if job.manager == "brew":
+            raise ValueError("brew on Windows is unsupported (no Windows brew runner)")
+        if job.manager and job.manager != "winget":
+            raise ValueError("Windows jobs require the winget manager")
     else:
         runner = MAC_RUNNER_PATH if os_key == OS_MAC else LIN_RUNNER_PATH
         parts = ["/bin/bash", runner, "-Mode", mode]
         stop_flag = "-StopServices"
     if job.type in ("install", "upgrade", "uninstall", "reinstall"):
-        parts.append("-PackageId")
-        parts.append(job.package_id)
-    # explicit provider hint: the Linux runner probes managers in a fixed
-    # order otherwise, which could resolve a different manager's package
-    # of the same name (e.g. a flatpak deployed through apt)
-    if (
-        os_key == OS_LIN
-        and job.type in ("install", "upgrade", "uninstall", "reinstall")
-        and job.manager
-    ):
-        validate_command_token(job.manager, "manager")
-        parts.append("-Manager")
-        parts.append(job.manager)
-    close = _close_processes_for(job)
-    # the log-retention params are part of the command budget too: resolve
-    # them before fitting the close list
-    retention_parts = []
-    try:
-        from .models import PkgSettings
+        parts.extend(["-PackageId", job.package_id])
+    # A per-manager UpgradeAll job must retain its provider hint too; without
+    # it the Linux runner may select a different provider with the same ID.
+    if os_key == OS_LIN and job.manager:
+        if job.manager not in MANAGER_ORDER or job.manager == "winget":
+            raise ValueError("invalid Linux package manager")
+        parts.extend(["-Manager", job.manager])
 
-        retention = PkgSettings.load().log_retention_days
-        if retention and retention != DEFAULT_LOG_RETENTION_DAYS:
-            validate_command_token(str(retention), "log retention days")
-            retention_parts = ["-LogRetentionDays", str(retention)]
-    except Exception:
-        logger.debug("pkgmgr: could not read log retention setting", exc_info=True)
-    if close and job.type == "upgrade_all":
-        # the fleet-wide flagged list can exceed the 200-char core limit,
-        # which would fail EVERY automated upgrade. The runners have no
-        # per-machine close logic, so keep as many names as fit instead
-        # of dropping the list entirely.
-        prefix = " ".join(parts)
-        budget = 200 - len(prefix) - 1 - len(stop_flag) - 1
-        if retention_parts:
-            budget -= len(" ".join(retention_parts)) + 1
-        kept, dropped, used = [], [], 0
-        for name in close:
-            cost = len(name) + (1 if kept else 0)
-            if used + cost > budget:
-                dropped.append(name)
-                continue
-            kept.append(name)
-            used += cost
-        if dropped:
-            logger.warning(
-                "pkgmgr: close-process list for job %s exceeds the 200-char "
-                "command limit; dropping: %s",
-                job.id,
-                ", ".join(dropped),
-            )
-        close = kept
+    close = list(close or [])
+    for name in close:
+        validate_process_name(name)
     if close:
-        for name in close:
-            validate_command_token(name, "process/service name")
-        parts.append(stop_flag)
-        parts.append(",".join(close))
-    parts.extend(retention_parts)
+        parts.extend([stop_flag, ",".join(close)])
+        grace = settings_obj.close_grace_period
+        if not isinstance(grace, int) or isinstance(grace, bool) or not 0 <= grace <= 3600:
+            raise ValueError("close grace period must be between 0 and 3600 seconds")
+        # The runtime runners share this option name during the rolling
+        # backend/runtime update.  Omit only the documented default (30).
+        if grace != 30:
+            parts.extend(["-CloseGracePeriodSeconds", str(grace)])
+    retention = settings_obj.log_retention_days
+    if not isinstance(retention, int) or isinstance(retention, bool) or retention < 1:
+        raise ValueError("log retention must be a positive integer")
+    if retention != DEFAULT_LOG_RETENTION_DAYS:
+        parts.extend(["-LogRetentionDays", str(retention)])
     command = " ".join(parts)
     if len(command) > 200:
         raise ValueError(
@@ -256,6 +540,15 @@ def runner_command(job, os_key):
     return command
 
 
+def runner_command(job, os_key, close_processes=None, settings_obj=None):
+    """Build one bounded EXEC command without dropping any close names."""
+
+    if close_processes is None:
+        close_processes = close_processes_by_os_for(job).get(os_key, [])
+    settings_obj = settings_obj or PkgSettings.load()
+    return _runner_command(job, os_key, close_processes, settings_obj)
+
+
 OS_RUNNER_FILES = {
     OS_WIN: "winget-runner.ps1",
     OS_LIN: "linux/runner.sh",
@@ -263,31 +556,125 @@ OS_RUNNER_FILES = {
 }
 
 
-@transaction.atomic
-def build_deployment_packages(job, file_entries):
-    """Create one deployment package per target OS.
+RUNNER_FILES = {
+    OS_WIN: "win/winget-runner.ps1",
+    OS_LIN: "linux/runner.sh",
+    OS_MAC: "macos/brew-runner.sh",
+}
 
-    `file_entries` maps os_key -> FileManager row holding that OS's runner
-    script (skipped OS keys are not built).
-    """
-    asset_ids = job.asset_ids or resolve_target_assets(job)
-    job.asset_ids = asset_ids
+
+def prepare_job_build(
+    job,
+    file_entries=None,
+    asset_ids=None,
+    close_map=None,
+    settings_obj=None,
+    expected_asset_ids=None,
+    require_saved=True,
+):
+    """Validate a complete build before any package or result is created."""
+
+    if require_saved and job.pk is None:
+        raise ValueError("job must be saved before building packages")
+    if asset_ids is None:
+        asset_ids = job.asset_ids if job.asset_ids else resolve_target_assets(job)
+    asset_ids = list(asset_ids)
+    if not asset_ids:
+        raise ValueError("no machines resolve for this target")
+    if expected_asset_ids is not None and sorted(set(asset_ids)) != sorted(
+        set(expected_asset_ids)
+    ):
+        raise TargetResolutionError("target snapshot changed after confirmation")
     groups = group_assets_by_os(asset_ids)
+    if not any(groups.values()):
+        raise ValueError("no buildable target OS for this job")
+    if job.manager:
+        for os_key, os_asset_ids in groups.items():
+            if os_asset_ids:
+                _ensure_manager_os_compatible(job.manager, os_key)
+    fresh_close_map = close_processes_by_os_for(
+        job, asset_ids=asset_ids, groups=groups
+    )
+    if close_map is not None:
+        by_os = normalize_close_processes_by_os(close_map)
+        if by_os != fresh_close_map:
+            raise ValueError("close-process map changed after confirmation")
+    else:
+        by_os = fresh_close_map
+    settings_obj = settings_obj or PkgSettings.load()
+    commands = {}
+    for os_key, os_asset_ids in groups.items():
+        if not os_asset_ids:
+            continue
+        if file_entries is not None and os_key not in file_entries:
+            raise ValueError(f"missing runner file for {os_key} targets")
+        # This is intentionally completed for every OS before the first insert.
+        commands[os_key] = _runner_command(
+            job, os_key, by_os.get(os_key, []), settings_obj
+        )
+    return {
+        "asset_ids": asset_ids,
+        "groups": groups,
+        "close_map": by_os,
+        "commands": commands,
+        "settings": settings_obj,
+    }
+
+
+def runner_entries_for(asset_ids):
+    """Store only the runner files needed by the validated OS groups."""
+
+    groups = group_assets_by_os(asset_ids)
+    return {
+        os_key: _store_script(file_name)
+        for os_key, file_name in RUNNER_FILES.items()
+        if groups.get(os_key)
+    }
+
+
+@transaction.atomic
+def build_deployment_packages(
+    job,
+    file_entries,
+    close_map=None,
+    expected_asset_ids=None,
+    settings_obj=None,
+):
+    """Create one short-named deployment package per validated target OS."""
+
+    context = prepare_job_build(
+        job,
+        file_entries=file_entries,
+        close_map=close_map,
+        settings_obj=settings_obj,
+        expected_asset_ids=expected_asset_ids,
+    )
+    asset_ids = context["asset_ids"]
+    groups = context["groups"]
+    commands = context["commands"]
+    by_os = context["close_map"]
+    job.asset_ids = asset_ids
 
     packages = []
     for os_key, os_asset_ids in groups.items():
-        if not os_asset_ids or os_key not in file_entries:
+        if not os_asset_ids:
             continue
         runner_file_name = OS_RUNNER_FILES[os_key]
         file_entry = file_entries[os_key]
-
+        # Core Package.name and Result.name are both VARCHAR(128).  Do not
+        # put an arbitrary-length package id in either field.
+        package_name = f"PkgMgr job {job.id} {os_key}"
+        result_name = f"PkgMgr job {job.id} {os_key}"
+        description = (
+            f"Generated by pkgmgr job #{job.id}. Type: {job.type}; "
+            f"manager: {job.manager or '*'}; package_id: {job.package_id or '*'}; "
+            f"target_type: {job.target_type}; target_ids: "
+            f"{json.dumps(job.target_ids)}; asset_ids: {json.dumps(asset_ids)}; "
+            f"os: {os_key}"
+        )
         package = Package.objects.create(
-            name=f"PkgMgr {job.type} {job.package_id or 'all'} #{job.id} [{os_key}]",
-            description=(
-                f"Generated by the pkgmgr extension (job #{job.id}). "
-                f"Type: {job.type}, target: {job.target_type} {job.target_ids}, "
-                f"os: {os_key}"
-            ),
+            name=package_name,
+            description=description,
             target_os=os_key,
         )
         DeploymentAction.objects.create(
@@ -301,96 +688,273 @@ def build_deployment_packages(job, file_entries):
                 else (MAC_STAGE_DIR if os_key == OS_MAC else LIN_STAGE_DIR)
             ),
             file=file_entry,
-            original_file_name=runner_file_name,
+            original_file_name=Path(runner_file_name).name,
         )
         DeploymentAction.objects.create(
             package=package,
             name=f"Run {os_key} action",
             priority=2,
             action_type="EXEC",
-            command=runner_command(job, os_key),
+            command=commands[os_key],
             file=None,
             original_file_name=None,
         )
-        for asset in InventoryBase.objects.filter(id__in=os_asset_ids):
-            Result.objects.create(
-                package=package,
-                asset=asset,
-                name=f"PkgMgr {job.type} {job.package_id or 'all'}",
-                status=1,  # waiting notification
-                comment="",
-            )
+        _bulk_create_results(
+            [
+                Result(
+                    package=package,
+                    asset_id=asset_id,
+                    name=result_name,
+                    status=1,
+                    comment="",
+                )
+                for asset_id in os_asset_ids
+            ]
+        )
         packages.append(package)
 
     if not packages:
         raise ValueError("no buildable target OS for this job")
-
     job.deployment_packages.set(packages)
     job.status = "assigned"
-    job.close_processes = _close_processes_for(job)
+    job.close_processes = sorted(
+        {name for names in by_os.values() for name in names}
+    )
     job.result_summary = {
         "targets": len(asset_ids),
-        "packages": [p.id for p in packages],
+        "asset_ids": asset_ids,
+        "package_id": job.package_id,
+        "manager": job.manager,
+        "packages": [package.id for package in packages],
+        "close_processes_by_os": by_os,
         "package_created": timezone.now().isoformat(),
     }
-    job.save()
+    job.save(
+        update_fields=[
+            "asset_ids",
+            "status",
+            "close_processes",
+            "result_summary",
+            "updated_at",
+        ]
+    )
     logger.info(
-        "pkgmgr job %s created deployment packages %s", job.id, [p.id for p in packages]
+        "pkgmgr job %s created deployment packages %s",
+        job.id,
+        [package.id for package in packages],
     )
     return packages
 
 
 # backwards-compatible alias for single-call sites
 def build_deployment_package(job, file_entry, runner_file_name=None):
-    """Single-OS convenience wrapper (kept for the winget-style call sites)."""
+    """Single-OS convenience wrapper (kept for older call sites)."""
+
     return build_deployment_packages(job, {OS_WIN: file_entry})[0]
 
 
-def create_job(type_, package_id, target_type, target_ids, user=None, automated=False):
-    job = PkgJob.objects.create(
+def create_job(
+    type_,
+    package_id,
+    target_type,
+    target_ids,
+    user=None,
+    automated=False,
+    manager="",
+    request=None,
+):
+    """Validate targets first, then create a job with an immutable snapshot."""
+
+    if type_ not in ("upgrade_all", "install", "upgrade", "uninstall", "reinstall"):
+        raise ValueError("invalid job type")
+    if package_id is None:
+        package_id = ""
+    if not isinstance(package_id, str):
+        raise ValueError("package_id must be a string")
+    if package_id or type_ != "upgrade_all":
+        validate_package_id(package_id)
+    if manager and manager not in MANAGER_ORDER:
+        raise ValueError("invalid package manager")
+    candidate = PkgJob(
         type=type_,
-        package_id=package_id or "",
+        package_id=package_id,
+        manager=manager or "",
         target_type=target_type,
-        target_ids=[int(t) for t in target_ids],
+        target_ids=target_ids,
+    )
+    asset_ids = resolve_target_assets(candidate, request=request, strict=True)
+    return PkgJob.objects.create(
+        type=type_,
+        package_id=package_id,
+        manager=manager or "",
+        target_type=target_type,
+        target_ids=_normalise_target_ids(target_ids),
+        asset_ids=asset_ids,
         created_by=user,
         automated=automated,
         status="pending",
     )
-    job.asset_ids = resolve_target_assets(job)
-    job.save(update_fields=["asset_ids"])
-    return job
+
+
+REBOOT_REQUIRED_PREFIX = "REBOOT-REQUIRED:"
+# Only a small prefix window is inspected.  The marker must be the exact,
+# case-sensitive first token; log tails and arbitrary later mentions do not
+# turn an ordinary failure into a reboot outcome.
+REBOOT_PREFIX_SCAN_CHARS = 64
+
+
+def is_reboot_required_result(result):
+    """Return whether a core status-3 Result carries the runner reboot marker.
+
+    Core Result intentionally keeps its 0/1/2/3 statuses.  Exit 3010 arrives
+    as status 3, so the extension classifies the bounded comment prefix rather
+    than inventing a persistence-incompatible status 4.
+    """
+
+    comment = getattr(result, "comment", None)
+    return (
+        getattr(result, "status", None) == 3
+        and isinstance(comment, str)
+        and comment[:REBOOT_PREFIX_SCAN_CHARS].startswith(REBOOT_REQUIRED_PREFIX)
+    )
+
+
+def result_outcome(result):
+    """Map a core Result to the extension's explicit terminal/pending outcome."""
+
+    if is_reboot_required_result(result):
+        return "reboot_required"
+    if result.status == 0:
+        return "success"
+    if result.status == 3:
+        return "error"
+    # Waiting, notified, NULL and unknown values all fail closed as pending.
+    return "pending"
 
 
 def refresh_job_status(job):
-    """Aggregate deployment Results across all of the job's packages."""
-    package_ids = list(job.deployment_packages.values_list("id", flat=True))
+    """Aggregate Results; pending wins and reboot is not an ordinary error."""
+
+    package_ids = [package.id for package in job.deployment_packages.all()]
     if not package_ids:
         return job.status
-    results = Result.objects.filter(package_id__in=package_ids)
-    total = results.count()
+    results = list(Result.objects.filter(package_id__in=package_ids))
+    total = len(results)
     if not total:
         return job.status
-    success = results.filter(status=0).count()
-    errors = results.filter(status=3).count()
-    pending = total - success - errors
-    if errors and success:
-        status = "partial"
-    elif errors:
-        status = "failed"
-    elif pending:
+    outcomes = [result_outcome(result) for result in results]
+    success = outcomes.count("success")
+    reboots = outcomes.count("reboot_required")
+    errors = outcomes.count("error")
+    pending = outcomes.count("pending")
+    if pending:
         status = "assigned"
+        outcome = "pending"
+    elif errors:
+        status = "partial" if success or reboots else "failed"
+        outcome = "partial" if success or reboots else "failed"
+    elif reboots:
+        # 3010 can mean that the operation completed but the machine needs a
+        # reboot.  Keep the existing job vocabulary, but do not call it done
+        # or failed; the explicit outcome and count drive operator handling.
+        status = "partial"
+        outcome = "reboot_required"
     else:
         status = "done"
+        outcome = "success"
     job.status = status
     job.result_summary = {
         **(job.result_summary or {}),
         "success": success,
         "errors": errors,
+        "reboot_required": reboots,
         "pending": pending,
         "total": total,
+        "outcome": outcome,
     }
     job.save(update_fields=["status", "result_summary", "updated_at"])
     return status
+
+
+def _pending_result_q():
+    return Q(status__isnull=True) | ~Q(status__in=(0, 3))
+
+
+def refresh_nonterminal_jobs(asset_ids=None):
+    """Refresh active jobs and terminal-looking jobs with pending Results.
+
+    Historical terminal jobs with only success/error Results are not rewritten
+    on every hourly poll.  When ``asset_ids`` is supplied, only jobs whose
+    complete snapshot is contained in that scope are touched.
+    """
+
+    from deployment.result.models import Result
+
+    scope = None if asset_ids is None else set(asset_ids)
+    if scope is not None and not scope:
+        return 0
+    pending_packages = Result.objects.filter(_pending_result_q()).values("package_id")
+    active = Q(status__in=("pending", "packaged", "assigned"))
+    jobs = (
+        PkgJob.objects.filter(deployment_packages__isnull=False)
+        .filter(active | Q(deployment_packages__id__in=pending_packages))
+        .distinct()
+        .prefetch_related("deployment_packages")
+    )
+    count = 0
+    for job in list(jobs):
+        if scope is not None:
+            job_assets = set(job.asset_ids or [])
+            if not job_assets or not job_assets.issubset(scope):
+                continue
+        refresh_job_status(job)
+        count += 1
+    return count
+
+
+def failed_asset_ids_for_retry(job):
+    """Return only failed assets, or raise when retry is ambiguous/unsafe."""
+
+    refresh_job_status(job)
+    package_ids = [package.id for package in job.deployment_packages.all()]
+    results = list(Result.objects.filter(package_id__in=package_ids))
+    outcomes_by_result = {
+        result.id: result_outcome(result) for result in results
+    }
+    if any(outcome == "pending" for outcome in outcomes_by_result.values()):
+        raise PendingResultsError("a pending Result blocks retry")
+    if not results:
+        raise ValueError("the original job has no deployment Results to retry")
+    snapshot = list(job.asset_ids or [])
+    if not snapshot:
+        raise ValueError("the original job has no target snapshot to retry")
+    by_asset = defaultdict(list)
+    for result in results:
+        if result.asset_id is None:
+            raise ValueError("group-only/ambiguous Results cannot be retried safely")
+        by_asset[result.asset_id].append(outcomes_by_result[result.id])
+    if set(by_asset) != set(snapshot):
+        raise ValueError("the original Result snapshot is incomplete")
+    failed = []
+    reboot_assets = []
+    for asset_id in snapshot:
+        outcomes = set(by_asset[asset_id])
+        if len(outcomes) != 1:
+            raise ValueError("conflicting Results for an asset block retry")
+        if outcomes == {"error"}:
+            failed.append(asset_id)
+        elif outcomes == {"reboot_required"}:
+            reboot_assets.append(asset_id)
+        # Success and reboot-required assets are deliberately never retried as
+        # ordinary failures; pending was rejected above.
+    if not failed:
+        if reboot_assets:
+            raise ValueError(
+                "there are no ordinary failed assets to retry; "
+                "reboot-required assets need operator handling"
+            )
+        raise ValueError("there are no failed assets to retry")
+    return failed
 
 
 # community-maintained winget package index export (fallback for Search &
@@ -400,32 +964,23 @@ DEFAULT_INDEX_URL = (
 )
 
 
-def _download_file(url, dest):
-    """Download `url` into the `dest` path (no urlretrieve: it has no timeout).
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+MAX_HTTP_BYTES = 8 * 1024 * 1024
 
-    Reads the response fully (bounded by UPSTREAM_TIMEOUT) and writes via
-    a .tmp + rename so a partial download never replaces the target file.
-    """
-    import urllib.request
 
-    req = urllib.request.Request(url)  # nosec - extension setting / fixed URL
-    with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
-        data = resp.read()
-    tmp = dest.with_name(dest.name + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(dest)
+def _download_file(url, dest, max_bytes=MAX_DOWNLOAD_BYTES):
+    """Bounded timeout download with an atomic destination replacement."""
+
+    return storage_download_file(
+        url, dest, timeout=UPSTREAM_TIMEOUT, max_bytes=max_bytes
+    )
 
 
 def refresh_package_index(force=False, url=None):
-    """Refresh the local package source index used by Search & deploy.
+    """Refresh the winget index without ever destroying a good old file."""
 
-    Returns (ok, message). Downloads a JSON index of package metadata and
-    writes it to MEDIA_ROOT/pkgmgr/winget-index.json.
-    """
-    import json
     import tempfile
     from datetime import timedelta
-    from pathlib import Path
 
     from django.conf import settings as django_settings
 
@@ -434,38 +989,46 @@ def refresh_package_index(force=False, url=None):
         interval = timedelta(hours=settings.index_refresh_interval_hours)
         if timezone.now() - settings.last_index_refresh < interval:
             return True, "index is recent"
-
-    if url is None:
-        url = DEFAULT_INDEX_URL
+    url = url or DEFAULT_INDEX_URL
+    out = Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "winget-index.json"
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "index.json"
-            _download_file(url, dest)
-            entries = json.loads(dest.read_text(encoding="utf-8"))
+        with index_lock(out):
+            # Re-check after waiting/acquiring the lock so a second worker does
+            # not repeat a refresh completed by the first one.
+            if not force and settings.last_index_refresh:
+                interval = timedelta(hours=settings.index_refresh_interval_hours)
+                if timezone.now() - settings.last_index_refresh < interval:
+                    return True, "index is recent"
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "index.json"
+                _download_file(url, dest)
+                entries = json.loads(dest.read_text(encoding="utf-8"))
+            if not isinstance(entries, list) or any(
+                not isinstance(entry, dict) for entry in entries
+            ):
+                return False, "unexpected index format; previous index preserved"
+            normalized = [
+                {
+                    "PackageIdentifier": entry.get("PackageIdentifier")
+                    or entry.get("PackageId", ""),
+                    "Name": entry.get("Name", ""),
+                    "Version": entry.get("Version", ""),
+                    "Publisher": entry.get("Publisher", ""),
+                }
+                for entry in entries
+                if entry.get("PackageIdentifier") or entry.get("PackageId")
+            ]
+            # Serialize and replace only after the complete download/parse has
+            # succeeded.  atomic_write_json uses a same-directory temp + replace.
+            atomic_write_json(out, normalized[:50000])
+            settings.last_index_refresh = timezone.now()
+            settings.save(update_fields=["last_index_refresh"])
     except Exception as exc:
         logger.exception("package index refresh failed")
-        return False, f"index refresh failed: {exc}"
-
-    if not isinstance(entries, list):
-        return False, "unexpected index format"
-
-    normalized = [
-        {
-            "PackageIdentifier": e.get("PackageIdentifier") or e.get("PackageId", ""),
-            "Name": e.get("Name", ""),
-            "Version": e.get("Version", ""),
-            "Publisher": e.get("Publisher", ""),
-        }
-        for e in entries
-        if e.get("PackageIdentifier") or e.get("PackageId")
-    ]
-    out = Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "winget-index.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(normalized[:50000]), encoding="utf-8")
-    settings.last_index_refresh = timezone.now()
-    settings.save(update_fields=["last_index_refresh"])
-    logger.info("pkgmgr: %s", f"package index refreshed: {len(normalized)} entries")
-    return True, f"index refreshed: {len(normalized)} entries"
+        return False, f"index refresh failed; previous index preserved: {exc}"
+    logger.info("pkgmgr: package index refreshed: %d entries", len(normalized))
+    suffix = " (output capped at 50000)" if len(normalized) > 50000 else ""
+    return True, f"index refreshed: {len(normalized)} entries{suffix}"
 
 
 BREW_FORMULA_URL = "https://formulae.brew.sh/api/formula.json"
@@ -480,55 +1043,62 @@ def brew_index_path():
 
 
 def refresh_brew_index():
-    """Build the cached Homebrew search index.
+    """Build brew's index, preserving the old file on any partial failure."""
 
-    Homebrew has no keyword search API; formulae.brew.sh publishes the full
-    formula + cask dumps. Both are downloaded, reduced to the minimal entry
-    shape and written to MEDIA_ROOT/pkgmgr/brew-index.json. Returns (ok,
-    message).
-    """
     import tempfile
 
     from django.conf import settings as django_settings
 
+    out = Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "brew-index.json"
     entries = []
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            for url, kind in ((BREW_FORMULA_URL, "Homebrew core"),
-                              (BREW_CASK_URL, "Homebrew Cask")):
-                dest = Path(tmp) / ("brew-" + kind.replace(" ", "") + ".json")
-                _download_file(url, dest)
-                data = json.loads(dest.read_text(encoding="utf-8"))
-                for item in data:
-                    # formulae: name is the identifier string; casks: the
-                    # identifier is "token" while "name" is a list of
-                    # display names
-                    if kind == "Homebrew Cask":
-                        name = item.get("token") or ""
-                        display = ", ".join(item.get("name") or []) or name
-                        version = item.get("version") or ""
-                    else:
-                        name = item.get("name") or ""
-                        display = item.get("full_name") or name
-                        version = (item.get("versions") or {}).get("stable") or ""
-                    if not name:
-                        continue
-                    entries.append(
-                        {
-                            "PackageIdentifier": name,
-                            "Name": display,
-                            "Version": version,
-                            "Publisher": kind,
-                        }
-                    )
+        with index_lock(out):
+            with tempfile.TemporaryDirectory() as tmp:
+                for url, kind in (
+                    (BREW_FORMULA_URL, "Homebrew core"),
+                    (BREW_CASK_URL, "Homebrew Cask"),
+                ):
+                    dest = Path(tmp) / ("brew-" + kind.replace(" ", "") + ".json")
+                    try:
+                        _download_file(url, dest)
+                        data = json.loads(dest.read_text(encoding="utf-8"))
+                        if not isinstance(data, list) or any(
+                            not isinstance(item, dict) for item in data
+                        ):
+                            raise ValueError("unexpected brew index format")
+                        for item in data:
+                            if kind == "Homebrew Cask":
+                                name = item.get("token") or ""
+                                display = ", ".join(item.get("name") or []) or name
+                                version = item.get("version") or ""
+                            else:
+                                name = item.get("name") or ""
+                                display = item.get("full_name") or name
+                                version = (item.get("versions") or {}).get("stable") or ""
+                            if not name:
+                                continue
+                            entries.append(
+                                {
+                                    "PackageIdentifier": name,
+                                    "Name": display,
+                                    "Version": version,
+                                    "Publisher": kind,
+                                }
+                            )
+                    except Exception as exc:
+                        # Do not write a half formula/half cask index and do
+                        # not label the refresh as successful.  The old file
+                        # remains untouched because the final write is below.
+                        logger.exception("pkgmgr: %s refresh failed", kind)
+                        return False, (
+                            f"brew index partial failure in {kind}: {exc}; "
+                            "previous index preserved"
+                        )
+            atomic_write_json(out, entries)
     except Exception as exc:
         logger.exception("pkgmgr: brew index refresh failed")
-        return False, f"brew index refresh failed: {exc}"
-
-    out = Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "brew-index.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(entries), encoding="utf-8")
-    logger.info("pkgmgr: %s", f"brew index refreshed: {len(entries)} entries")
+        return False, f"brew index refresh failed; previous index preserved: {exc}"
+    logger.info("pkgmgr: brew index refreshed: %d entries", len(entries))
     return True, f"brew index refreshed: {len(entries)} entries"
 
 
@@ -546,28 +1116,27 @@ REPO_SCRIPTS = {
     "WIN": "win/repo-add.ps1",
     "LIN": "linux/repo-add.sh",
 }
+PACMAN_FULL_SYNC_NOTICE = (
+    "Arch Linux: this rollout does not synchronize package databases. Run a "
+    "full explicit pacman -Syu on each target before resolving or installing "
+    "packages from the new repository. Plain pacman -S does not sync the new "
+    "repo; never attempt a partial upgrade."
+)
 
 
 @transaction.atomic
 def build_repository_rollout(repos, asset_ids, override=False):
-    """Register the given custom repositories on the target machines.
+    """Build repository packages after validating every target and command."""
 
-    override=False (the default) leaves any already-registered
-    repository on a client untouched; override=True re-registers it.
-    Returns the created deployment packages; a repo whose OS has no
-    target in the snapshot is skipped (listed in the skipped return
-    value). The whole rollout is one transaction: a per-repo validation
-    error (e.g. an over-long register command) must not leave the
-    earlier repos already assigned to machines.
-    """
-    from deployment.action.models import DeploymentAction
-    from deployment.result.models import Result
-
-    from .models import PkgRepository  # noqa: F401  (type hint clarity)
-    from .views import _store_content, _store_script
-
+    repos = list(repos)
+    asset_ids = list(asset_ids)
+    if not asset_ids:
+        raise ValueError("no repository targets resolve")
     groups = group_assets_by_os(asset_ids)
-    packages, skipped = [], []
+    packages, skipped, plans = [], [], []
+    # Plan and validate the complete rollout before the first Package or
+    # FileManager insert.  This avoids a long later repo leaving earlier ones
+    # assigned after a validation error.
     for repo in repos:
         os_key = REPO_OS.get(repo.manager)
         if not os_key:
@@ -577,6 +1146,8 @@ def build_repository_rollout(repos, asset_ids, override=False):
         if not targets:
             skipped.append(f"{repo.name} (no {os_key} target)")
             continue
+        if repo.pk is None:
+            raise ValueError("repository must be saved before rollout")
         stage = WIN_STAGE_DIR if os_key == OS_WIN else LIN_STAGE_DIR
         def_name = f"pkgmgr-repo-{repo.name}.json"
         def_content = json.dumps(
@@ -597,25 +1168,28 @@ def build_repository_rollout(repos, asset_ids, override=False):
                 f"-File {stage}\\repo-add.ps1 -DefFile {stage}\\{def_name}"
             )
         else:
-            # absolute def path: the agent runs EXEC with its own install
-            # dir as CWD, a relative name would miss the staged file
             command = f"/bin/bash {stage}/repo-add.sh {stage}/{def_name}"
         if len(command) > 200:
             raise ValueError(
                 f"register command for repo '{repo.name}' exceeds the 200-char "
                 "core limit; shorten the repository name"
             )
+        plans.append((repo, os_key, targets, stage, def_name, def_content, command))
 
+    for repo, os_key, targets, stage, def_name, def_content, command in plans:
+        package_name = f"PkgMgr repo {repo.id} {os_key}"
+        result_name = f"PkgMgr repo {repo.id} {os_key}"
+        description = (
+            f"Registers pkgmgr repository id={repo.id}; name={repo.name}; "
+            f"manager={repo.manager}; url={repo.url}; key_url={repo.key_url}; "
+            f"suite={repo.suite}; components={repo.components}; "
+            f"extra_args={repo.extra_args}; override={bool(override)}; "
+            f"target_ids={json.dumps(targets)}; os={os_key}"
+        )
+        if repo.manager == "pacman":
+            description += " Operator requirement: " + PACMAN_FULL_SYNC_NOTICE
         package = Package.objects.create(
-            name=f"PkgMgr repo {repo.name} [{os_key}]",
-            description=(
-                f"Registers the custom repository '{repo.name}' "
-                f"({repo.manager}). Generated by the pkgmgr extension."
-                + (" Override: re-registers an existing configuration."
-                   if override else
-                   " Leaves an already-registered repository untouched.")
-            ),
-            target_os=os_key,
+            name=package_name, description=description, target_os=os_key
         )
         fm_def = _store_content(def_name, def_content)
         DeploymentAction.objects.create(
@@ -646,14 +1220,18 @@ def build_repository_rollout(repos, asset_ids, override=False):
             file=None,
             original_file_name=None,
         )
-        for asset in InventoryBase.objects.filter(id__in=targets):
-            Result.objects.create(
-                package=package,
-                asset=asset,
-                name=f"PkgMgr repo {repo.name}",
-                status=1,  # waiting notification
-                comment="",
-            )
+        _bulk_create_results(
+            [
+                Result(
+                    package=package,
+                    asset_id=asset_id,
+                    name=result_name,
+                    status=1,
+                    comment="",
+                )
+                for asset_id in targets
+            ]
+        )
         repo.last_rollout = timezone.now()
         repo.save(update_fields=["last_rollout", "updated_at"])
         packages.append(package)
@@ -680,7 +1258,7 @@ def _http_get_json(url, headers=None):
     req = urllib.request.Request(url, headers=headers or {})  # nosec
     try:
         with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return json.loads(read_bounded(resp, MAX_HTTP_BYTES).decode("utf-8"))
     except Exception:
         logger.warning("pkgmgr: upstream search failed: %s", url)
         return None
@@ -698,31 +1276,98 @@ def _http_post_json(url, body):
     )
     try:
         with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return json.loads(read_bounded(resp, MAX_HTTP_BYTES).decode("utf-8"))
     except Exception:
         logger.warning("pkgmgr: upstream search failed: %s", url)
         return None
 
 
-def _http_get_text(url, headers=None):
+def _http_get_text(url, headers=None, max_bytes=MAX_HTTP_BYTES):
     import urllib.request
 
     req = urllib.request.Request(url, headers=headers or {})  # nosec
     try:
         with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT) as resp:
-            return resp.read().decode("utf-8", errors="replace")
+            return read_bounded(resp, max_bytes).decode("utf-8", errors="replace")
     except Exception:
         logger.warning("pkgmgr: upstream search failed: %s", url)
         return None
 
 
+APT_SEARCH_MAX_HTML_BYTES = 1024 * 1024
+UPSTREAM_SEARCH_RESULT_LIMIT = 50
+
+
+def _parse_debian_binary_names(html):
+    """Parse only bounded packages.debian.org binary-name result headings."""
+
+    from html.parser import HTMLParser
+
+    class Parser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.in_results = False
+            self.div_depth = 0
+            self.in_package_heading = False
+            self.heading_parts = []
+            self.names = []
+            self.seen = set()
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            if tag == "div":
+                if self.in_results:
+                    self.div_depth += 1
+                elif attributes.get("id") == "psearchres":
+                    self.in_results = True
+                    self.div_depth = 1
+            if (
+                tag == "h3"
+                and self.in_results
+                and len(self.names) < UPSTREAM_SEARCH_RESULT_LIMIT
+            ):
+                self.in_package_heading = True
+                self.heading_parts = []
+
+        def handle_data(self, data):
+            if self.in_package_heading:
+                self.heading_parts.append(data)
+
+        def handle_endtag(self, tag):
+            if tag == "h3" and self.in_package_heading:
+                text = "".join(self.heading_parts).strip()
+                match = re.fullmatch(r"Package\s+(\S+)", text)
+                if match:
+                    name = match.group(1)
+                    if is_safe_token(name) and name not in self.seen:
+                        self.seen.add(name)
+                        self.names.append(name)
+                self.in_package_heading = False
+                self.heading_parts = []
+            if tag == "div" and self.in_results:
+                self.div_depth -= 1
+                if self.div_depth == 0:
+                    self.in_results = False
+                    self.in_package_heading = False
+
+    parser = Parser()
+    # _http_get_text enforces the byte cap before decoding; the parser also
+    # stops collecting at 50 names.  No source-package links or arbitrary
+    # page headings are accepted as installable binary IDs.
+    parser.feed(html[:APT_SEARCH_MAX_HTML_BYTES])
+    parser.close()
+    return parser.names
+
+
 def upstream_search(manager, query):
     """Search the upstream package source of a provider.
 
-    apt: Debian sources API; pacman: AUR RPC; flatpak: Flathub search;
-    snap: Snap Store find API; dnf: src.fedoraproject.org (Pagure) pattern
-    search; pkg: FreeBSD ports search. brew uses the cached
-    formulae.brew.sh index (see refresh_brew_index).
+    apt: packages.debian.org binary-package name results (bounded HTML);
+    pacman: AUR RPC; flatpak: Flathub search; snap: Snap Store find API.
+    dnf remains a beta source-project (Pagure) search and pkg a beta FreeBSD
+    ports search; those source/port names are not represented as resolved
+    binary versions. brew uses the cached formulae.brew.sh index (see
+    refresh_brew_index).
 
     Returns entries in the same shape as the local winget index:
     {PackageIdentifier, Name, Version, Publisher}.
@@ -733,40 +1378,26 @@ def upstream_search(manager, query):
     if len(query) < 2:
         return []
     if manager == "apt":
-        data = _http_get_json(
-            "https://sources.debian.org/api/search/"
-            + urllib.parse.quote(query)
-            + "/"
+        url = "https://packages.debian.org/search?" + urllib.parse.urlencode(
+            {
+                "keywords": query,
+                "searchon": "names",
+                "suite": "stable",
+                "section": "all",
+            }
         )
-        if not data:
-            return []
-        results = []
-        res = data.get("results") or {}
-        exact = res.get("exact") or {}
-        if exact.get("name"):
-            results.append(
-                {
-                    "PackageIdentifier": exact["name"],
-                    "Name": exact["name"],
-                    "Version": "",
-                    "Publisher": "Debian",
-                }
-            )
-        for other in res.get("other") or []:
-            name = other.get("name") or ""
-            if not name or len(results) >= 50:
-                continue
-            if name == exact.get("name"):
-                continue
-            results.append(
-                {
-                    "PackageIdentifier": name,
-                    "Name": name,
-                    "Version": "",
-                    "Publisher": "Debian",
-                }
-            )
-        return results
+        html = _http_get_text(
+            url, max_bytes=APT_SEARCH_MAX_HTML_BYTES
+        ) or ""
+        return [
+            {
+                "PackageIdentifier": name,
+                "Name": name,
+                "Version": "",
+                "Publisher": "Debian",
+            }
+            for name in _parse_debian_binary_names(html)
+        ]
     if manager == "pacman":
         data = _http_get_json(
             "https://aur.archlinux.org/rpc/?v=5&type=search&arg="
@@ -892,3 +1523,19 @@ def upstream_search(manager, query):
         # the view. Nothing to do live here.
         return []
     return []
+
+
+UPSTREAM_CACHE_TTL_SECONDS = 60
+
+
+def cached_upstream_search(manager, query):
+    """Compatibility wrapper for the extension's shared DB-backed cache."""
+
+    from .search import cached_upstream_search as database_cached_search
+
+    return database_cached_search(
+        manager,
+        query,
+        search_fn=upstream_search,
+        ttl_seconds=UPSTREAM_CACHE_TTL_SECONDS,
+    )

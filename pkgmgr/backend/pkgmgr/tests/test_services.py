@@ -34,9 +34,15 @@ def user(db):
 def assets(db, django_db_setup):
     from asset.inventory_base.models import InventoryBase
 
-    a1 = InventoryBase.objects.create(name="PC-001", uuid="uuid-pc-001")
-    a2 = InventoryBase.objects.create(name="PC-002", uuid="uuid-pc-002")
-    a3 = InventoryBase.objects.create(name="PC-003", uuid="uuid-pc-003")
+    a1 = InventoryBase.objects.create(
+        name="PC-001", uuid="uuid-pc-001", osname="Debian GNU/Linux"
+    )
+    a2 = InventoryBase.objects.create(
+        name="PC-002", uuid="uuid-pc-002", osname="Debian GNU/Linux"
+    )
+    a3 = InventoryBase.objects.create(
+        name="PC-003", uuid="uuid-pc-003", osname="Debian GNU/Linux"
+    )
     return [a1, a2, a3]
 
 
@@ -186,12 +192,21 @@ class TestRunnerCommand:
         assert len(mac_cmd) <= 200
 
     def test_close_processes_included(self, assets, db):
+        assets[0].osname = "Microsoft Windows 11 Pro"
+        assets[0].save()
         PkgPackage.objects.create(
             package_id="PDF24.PDF24Creator",
+            manager="winget",
             close_before_install=True,
             process_list="PDF24, pdf24-Printer",
         )
-        job = create_job("upgrade", "PDF24.PDF24Creator", "machine", [assets[0].id])
+        job = create_job(
+            "upgrade",
+            "PDF24.PDF24Creator",
+            "machine",
+            [assets[0].id],
+            manager="winget",
+        )
         cmd = runner_command(job, "WIN")
         assert "-CloseProcesses" in cmd
         assert "PDF24,pdf24-Printer" in cmd
@@ -204,10 +219,16 @@ class TestJobPackages:
         from deployment.result.models import Result
         from extensions.pkgmgr.services import build_deployment_packages
 
+        PkgPackage.objects.create(manager="apt", package_id="7zip.7zip")
         job = create_job(
-            "install", "7zip.7zip", "machine", [assets[0].id, assets[1].id], user=user
+            "install",
+            "7zip.7zip",
+            "machine",
+            [assets[0].id, assets[1].id],
+            user=user,
+            manager="apt",
         )
-        # assets carry no osname -> grouped as LIN (documented fallback)
+        # The fixture assets have an explicit Linux osname.
         packages = build_deployment_packages(job, {"LIN": None})
         assert len(packages) == 1
         package = packages[0]
@@ -276,16 +297,18 @@ class TestJobPackages:
         assert groups["MAC"] == [mac.id]
 
     def test_manager_hint_on_linux_runner(self, assets):
-        job = create_job("install", "vim", "machine", [assets[0].id])
-        job.manager = "apt"
-        job.save()
+        PkgPackage.objects.create(manager="apt", package_id="vim")
+        job = create_job(
+            "install", "vim", "machine", [assets[0].id], manager="apt"
+        )
         lin_cmd = runner_command(job, "LIN")
         assert "-Manager apt" in lin_cmd
         assert len(lin_cmd) <= 200
-        # the Windows runner has only one manager (winget): no hint there
-        win_cmd = runner_command(job, "WIN")
-        assert "-Manager" not in win_cmd
-        # no hint -> the runner probes the managers on the machine
+        # apt on Windows is rejected rather than routed to the winget runner.
+        with pytest.raises(ValueError):
+            runner_command(job, "WIN")
+        # no hint -> the runner probes the managers on the machine; the one
+        # explicit apt catalog match still supplies unambiguous metadata.
         job.manager = ""
         job.save()
         assert "-Manager" not in runner_command(job, "LIN")
@@ -356,6 +379,14 @@ class TestCleanup:
             build_deployment_packages(
                 job, {"LIN": _store_script(RUNNER_FILES["LIN"])}
             )
+            if status == "done":
+                # Retention-eligible jobs must have terminal Results; a
+                # manually relabelled job with pending Results is protected.
+                from deployment.result.models import Result
+
+                Result.objects.filter(
+                    package__in=job.deployment_packages.all()
+                ).update(status=0)
             PkgJob.objects.filter(id=job.id).update(
                 status=status,
                 created_at=timezone.now() - timedelta(days=age),
@@ -654,13 +685,44 @@ class TestReviewedFixes:
             target_ids=[assets[0].id],
             asset_ids=[assets[0].id],
             status="failed",
+            automated=True,
+            close_processes=["stale-process"],
         )
-        # package building (script file storage) and object lookup are not
-        # under test here: patch them away so the action runs bare
-        monkeypatch.setattr(pkg_views, "_build_and_assign", lambda job, request: None)
+        # This unit test isolates provider propagation.  Real Result/retry
+        # behavior is covered by test_backend_regressions.py.
+        monkeypatch.setattr(
+            pkg_views, "failed_asset_ids_for_retry", lambda job: [assets[0].id]
+        )
+        monkeypatch.setattr(
+            pkg_views,
+            "preview_for_job",
+            lambda job: {
+                "asset_ids": [assets[0].id],
+                "target_count": 1,
+                "close_processes": ["reviewed-process"],
+                "close_processes_by_os": {
+                    "WIN": [],
+                    "LIN": ["reviewed-process"],
+                    "MAC": [],
+                },
+            },
+        )
+        monkeypatch.setattr(pkg_views, "prepare_job_build", lambda *args, **kwargs: {})
+        monkeypatch.setattr(
+            pkg_views, "_build_and_assign", lambda job, request, context=None: None
+        )
 
         request = rf.post("/jobs/{}/retry/".format(old.id))
         request.user = user
+        request.data = {
+            "confirmed_asset_ids": [assets[0].id],
+            "confirmed_close_processes": ["reviewed-process"],
+            "confirmed_close_processes_by_os": {
+                "WIN": [],
+                "LIN": ["reviewed-process"],
+                "MAC": [],
+            },
+        }
         view = pkg_views.PkgJobViewSet()
         monkeypatch.setattr(view, "get_object", lambda: old)
         response = view.retry(request)
@@ -669,6 +731,10 @@ class TestReviewedFixes:
         assert new_job.manager == "apt"
         assert new_job.type == "install"
         assert new_job.package_id == "vim"
+        assert new_job.close_processes == ["reviewed-process"]
+        assert new_job.close_processes != old.close_processes
+        assert new_job.automated is False
+        assert new_job.asset_ids == [assets[0].id]
 
     def test_settings_scope_ids_validator(self, db):
         """S2: auto_upgrade_scope_ids must be a list of ints (empty ok)."""
@@ -685,9 +751,12 @@ class TestReviewedFixes:
         ser = PkgSettingsSerializer(data={"auto_upgrade_scope_ids": [1, True]})
         assert not ser.is_valid()
 
-        for valid in ([], [1, 2, 3]):
+        for scope_type, valid in (("tag", []), ("tag", [1]), ("multi_tag", [1, 2, 3])):
             ser = PkgSettingsSerializer(
-                data={"auto_upgrade_scope_ids": valid}
+                data={
+                    "auto_upgrade_scope_type": scope_type,
+                    "auto_upgrade_scope_ids": valid,
+                }
             )
             assert ser.is_valid(), ser.errors
             assert ser.validated_data["auto_upgrade_scope_ids"] == valid
@@ -748,23 +817,29 @@ class TestReviewedFixes:
             len(json_mod.dumps(state.last_payload).encode("utf-8")) <= 64 * 1024
         )
 
-    def test_upgrade_all_close_list_fits_command_limit(self, assets, db):
-        """S5: an over-long fleet-wide close list is truncated to the
-        200-char budget instead of failing the command build."""
-        from extensions.pkgmgr.models import PkgPackage
+    def test_upgrade_all_close_list_overlong_fails(self, assets, db):
+        """S5: close names are never silently truncated to fit a command."""
+        from extensions.pkgmgr.models import PkgInstalled, PkgPackage
 
         for i in range(15):
-            PkgPackage.objects.create(
+            package = PkgPackage.objects.create(
                 package_id=f"pkg-{i}",
+                manager="apt",
                 close_before_install=True,
                 process_list=f"some-service-name-{i}",
             )
-        job = create_job("upgrade_all", "", "machine", [assets[0].id])
-        cmd = runner_command(job, "LIN")
-        assert len(cmd) <= 200
-        assert "-StopServices" in cmd
-        # names are kept greedily in order while they fit
-        assert "some-service-name-0" in cmd
+            PkgInstalled.objects.create(
+                asset=assets[0],
+                package=package,
+                package_identifier=package.package_id,
+                manager="apt",
+                is_upgradable=True,
+            )
+        job = create_job(
+            "upgrade_all", "", "machine", [assets[0].id], manager="apt"
+        )
+        with pytest.raises(ValueError, match="200"):
+            runner_command(job, "LIN")
 
     def test_close_processes_respects_job_manager(self, assets, db):
         """S5: the catalog lookup for the close list is filtered by the

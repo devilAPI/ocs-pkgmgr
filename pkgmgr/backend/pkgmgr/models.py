@@ -57,26 +57,40 @@ class PkgPackage(models.Model):
 
 
 class PkgMachineState(models.Model):
-    """Per-machine winget state (availability, versions, last payload)."""
+    """Inventory state for one package manager on one asset.
 
-    asset = models.OneToOneField(
+    A machine commonly runs several providers (apt + flatpak + snap, for
+    example), so availability and pending counts cannot be represented by a
+    single row per asset.  ``last_inventory_id`` is the newest core
+    ``InventorySection`` id incorporated into this provider's state; the
+    hourly ingest task uses it to avoid rewriting unchanged inventory.
+    """
+
+    asset = models.ForeignKey(
         "inventory_base.InventoryBase",
         on_delete=models.CASCADE,
-        related_name="pkg_state",
+        related_name="pkg_states",
     )
-    pm_available = models.BooleanField(default=False)
     manager = models.CharField(max_length=16, blank=True, default="")
+    pm_available = models.BooleanField(default=False)
     pm_version = models.CharField(max_length=64, blank=True, default="")
     last_scan = models.DateTimeField(null=True, blank=True)
     pending_upgrade_count = models.IntegerField(default=0)
     last_payload = models.JSONField(null=True, blank=True)
     last_error = models.TextField(blank=True, default="")
+    last_inventory_id = models.BigIntegerField(null=True, blank=True, db_index=True)
 
     class Meta:
-        ordering = ["-last_scan"]
+        ordering = ["asset_id", "manager"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["asset", "manager"],
+                name="unique_pkgmgr_state_asset_manager",
+            )
+        ]
 
     def __str__(self):
-        return f"winget state of asset #{self.asset_id}"
+        return f"{self.manager or 'unknown'} state of asset #{self.asset_id}"
 
 
 class PkgInstalled(models.Model):
@@ -257,3 +271,47 @@ class PkgSettings(models.Model):
 
     def __str__(self):
         return "Winget settings"
+
+
+class PkgSearchCacheEntry(models.Model):
+    """Short-lived upstream search result shared by all backend workers."""
+
+    key = models.CharField(max_length=64, unique=True)
+    manager = models.CharField(max_length=16)
+    query = models.CharField(max_length=200, blank=True, default="")
+    payload = models.JSONField(default=list)
+    expires_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["expires_at", "id"]
+
+    def __str__(self):
+        return f"{self.manager} search {self.query!r}"
+
+
+class PkgSearchThrottleEntry(models.Model):
+    """One user's request count in one fixed search-throttle window."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="pkgmgr_search_throttle_windows",
+    )
+    window_start = models.DateTimeField(db_index=True)
+    request_count = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["window_start", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "window_start"],
+                name="unique_pkgmgr_search_throttle_window",
+            )
+        ]
+
+    def __str__(self):
+        return f"pkgmgr search {self.user_id} at {self.window_start.isoformat()}"

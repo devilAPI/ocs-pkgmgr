@@ -24,9 +24,22 @@ class PkgmgrConfig(AppConfig):
 
             # `manage.py automation` resolves the task with
             # import_string("automation.tasks.<Scheduler.name>") and then
-            # instantiates it: expose the task class as an attribute of the
+            # instantiates it: expose both task classes as attributes of the
             # core package module. Runtime-only, no core file modified.
-            setattr(core_tasks, automation_task.TASK_NAME, automation_task.PkgmgrAutoUpgradeTask)
-            logger.debug("pkgmgr automation task registered as %s", automation_task.TASK_NAME)
+            setattr(
+                core_tasks,
+                automation_task.TASK_NAME,
+                automation_task.PkgmgrAutoUpgradeTask,
+            )
+            setattr(
+                core_tasks,
+                automation_task.INVENTORY_TASK_NAME,
+                automation_task.PkgmgrInventoryIngestTask,
+            )
+            logger.debug(
+                "pkgmgr tasks registered as %s and %s",
+                automation_task.TASK_NAME,
+                automation_task.INVENTORY_TASK_NAME,
+            )
         except Exception:
             logger.exception("pkgmgr: automation task registration failed.")

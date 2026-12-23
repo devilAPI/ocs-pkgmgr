@@ -1,244 +1,382 @@
-"""Scheduled auto-upgrade task + scheduler row management.
+"""Scheduled inventory ingestion and independent auto-upgrade automation."""
 
-The core automation runner (`manage.py automation`) imports
-`automation.tasks.<Scheduler.name>` — a core package an extension cannot add
-files to. We therefore register our task module at runtime under that dotted
-name (sys.modules) from AppConfig.ready(): no core file is modified, and the
-platform scheduler/history/Settings UI treat the task like any core one.
-See docs/FINDINGS.md (d).
-"""
-
+from collections import defaultdict
+from contextlib import contextmanager
 import logging
 
 from automation.scheduler.models import Scheduler
+from django.db import connection, transaction
 from django.utils import timezone
+
+from .models import PkgJob, PkgSettings
 
 logger = logging.getLogger("extensions.pkgmgr")
 
 TASK_NAME = "pkgmgrAutoUpgrade"
-
-# max targets per generated package: keeps each transaction bounded on
-# large fleets (one package + one Result row per target)
+INVENTORY_TASK_NAME = "pkgmgrInventoryIngest"
 CHUNK_SIZE = 500
-
-# re-entrancy lock: overlapping scheduler runs (stale row + manual "Run
-# now", or two schedulers) must not double-create upgrade jobs. The TTL
-# is a failsafe for a run dying without reaching the finally release.
-AUTO_UPGRADE_LOCK_KEY = "pkgmgr_auto_upgrade_running"
-AUTO_UPGRADE_LOCK_TTL = 6 * 3600
+# A signed bigint key in the pkgmgr-owned automation namespace.
+AUTO_UPGRADE_LOCK_ID = 731942
 
 
-def run_auto_upgrade():
-    """Find machines with pending upgrades in the configured scope, create
-    upgrade_all jobs and their deployment packages.
+@contextmanager
+def postgresql_advisory_lock(lock_id=AUTO_UPGRADE_LOCK_ID):
+    """Hold a database-wide re-entrancy lock, never a LocMem cache lock.
 
-    Re-entrancy: a cache lock guards the run; a second invocation while
-    one is running logs and returns immediately.
-
-    Failsafe: every chunk is built independently and an error marks only
-    that chunk's job failed; the task never raises to the scheduler.
+    PostgreSQL session advisory locks are released in ``finally`` on the same
+    connection.  The non-PostgreSQL branch is only a test/development fallback
+    using a row lock; production OCS PostgreSQL always takes the branch above.
     """
-    from .models import PkgSettings
+
+    if connection.vendor == "postgresql":
+        cursor = connection.cursor()
+        try:
+            cursor.execute("SELECT pg_try_advisory_lock(%s)", [lock_id])
+            acquired = bool(cursor.fetchone()[0])
+        finally:
+            cursor.close()
+        if not acquired:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            cursor = connection.cursor()
+            try:
+                cursor.execute("SELECT pg_advisory_unlock(%s)", [lock_id])
+            finally:
+                cursor.close()
+        return
+
+    # SQLite/local test runs cannot execute pg_try_advisory_lock.  Keep the
+    # fallback transactional and database-backed rather than reintroducing a
+    # process-local cache lock which would be unsafe on the production rig.
+    with transaction.atomic():
+        locked = PkgSettings.objects.select_for_update().filter(pk=1).first()
+        if locked is None:
+            yield False
+            return
+        yield True
+
+
+def run_inventory_ingest():
+    """Entry point for the always-active hourly inventory scheduler row."""
+
+    from .ingestion import ingest_all_stale
+
+    ingested = ingest_all_stale()
+    return {"ingested": ingested, "task": INVENTORY_TASK_NAME}
+
+
+def _scope_asset_ids(settings):
+    """Resolve every supported automation scope, failing closed on bad input."""
+
+    from .services import resolve_target_assets
+
+    scope_type = settings.auto_upgrade_scope_type
+    scope_ids = settings.auto_upgrade_scope_ids
+    if scope_type not in ("machine", "tag", "multi_tag"):
+        raise ValueError("invalid auto-upgrade scope type")
+    if not isinstance(scope_ids, list) or not scope_ids or any(
+        not isinstance(value, int) or isinstance(value, bool) for value in scope_ids
+    ):
+        raise ValueError("auto-upgrade scope requires a non-empty list of integer ids")
+    candidate = PkgJob(target_type=scope_type, target_ids=scope_ids)
+    return resolve_target_assets(candidate, strict=True)
+
+
+def run_auto_upgrade(asset_ids=None):
+    """Run auto-upgrade under the PostgreSQL advisory lock.
+
+    ``asset_ids`` is the already resolved scope for a manual HTTP run.  The
+    scheduled task leaves it None and resolves the configured scope itself.
+    """
 
     settings = PkgSettings.load()
     if not settings.auto_upgrade_enabled:
         logger.info("pkgmgr auto-upgrade disabled, skipping")
         return {"created": 0, "skipped": "disabled"}
-
-    from django.core.cache import cache
-
-    if not cache.add(AUTO_UPGRADE_LOCK_KEY, 1, AUTO_UPGRADE_LOCK_TTL):
-        logger.info("pkgmgr auto-upgrade: another run holds the lock, skipping")
-        return {"created": 0, "skipped": "already running"}
     try:
-        return _run_auto_upgrade_locked(settings)
-    finally:
-        cache.delete(AUTO_UPGRADE_LOCK_KEY)
+        with postgresql_advisory_lock() as acquired:
+            if not acquired:
+                logger.info("pkgmgr auto-upgrade: another run holds the lock, skipping")
+                return {"created": 0, "skipped": "already running"}
+            return _run_auto_upgrade_locked(settings, asset_ids=asset_ids)
+    except Exception as exc:
+        # A scheduler invocation gets an explicit failed result; no exception
+        # is converted into a partially successful silent run.
+        logger.exception("pkgmgr auto-upgrade failed")
+        return {"created": 0, "skipped": "failed", "error": str(exc)[:2000]}
 
 
-def _run_auto_upgrade_locked(settings):
-    """Body of run_auto_upgrade, executed under the re-entrancy lock."""
-    from asset.asset_group.models import AssetGroup
+def _run_auto_upgrade_locked(settings, asset_ids=None):
+    """Create independent per-manager jobs for the resolved scope."""
 
     from .ingestion import ingest_all_stale, prune_stale
-    from .models import PkgJob, PkgMachineState
-    from .services import build_deployment_packages
-    from .views import _runner_entries_for
+    from .models import PkgMachineState
+    from .services import (
+        build_deployment_packages,
+        create_job,
+        prepare_job_build,
+        runner_entries_for,
+    )
 
-    # refresh inventory-derived pending state first; drop stale rows
-    ingest_all_stale()
     try:
-        pruned = prune_stale()
+        configured_ids = set(_scope_asset_ids(settings))
+        if asset_ids is not None and set(asset_ids) != configured_ids:
+            raise ValueError("resolved automation scope changed before execution")
+        allowed_ids = configured_ids if asset_ids is None else set(asset_ids)
+    except Exception as exc:
+        logger.warning("pkgmgr auto-upgrade invalid scope: %s", exc)
+        return {"created": 0, "skipped": "invalid scope", "error": str(exc)[:2000]}
+
+    # Auto-upgrade may only ingest/prune/refresh inside its resolved scope.
+    # The independent hourly inventory task remains the fleet-wide path.
+    ingest_all_stale(asset_ids=allowed_ids)
+    try:
+        pruned = prune_stale(asset_ids=allowed_ids)
     except Exception:
         pruned = None
         logger.exception("pkgmgr prune_stale failed during auto-upgrade")
 
-    states = PkgMachineState.objects.filter(
-        pm_available=True, pending_upgrade_count__gt=0
-    ).select_related("asset")
-    if settings.auto_upgrade_scope_type in ("tag", "multi_tag"):
-        group_ids = settings.auto_upgrade_scope_ids or []
-        try:
-            allowed = set(
-                AssetGroup.objects.filter(id__in=group_ids)
-                .values_list("assets__id", flat=True)
-            )
-        except Exception:
-            # a corrupt settings row must not crash every scheduled run:
-            # fail closed (skip the run) rather than upgrade nothing
-            logger.exception(
-                "pkgmgr auto-upgrade: could not resolve the asset-group "
-                "scope %r; skipping this run",
-                group_ids,
-            )
-            return {"created": 0, "skipped": "scope resolution failed"}
-        states = [s for s in states if s.asset_id in allowed]
+    states = (
+        PkgMachineState.objects.filter(
+            asset_id__in=allowed_ids,
+            pm_available=True,
+            pending_upgrade_count__gt=0,
+            last_error="",
+        )
+        .defer("last_payload")
+        .select_related("asset")
+        .order_by("manager", "asset_id")
+    )
+    by_manager = defaultdict(list)
+    for state in states:
+        if not state.manager:
+            logger.warning("pkgmgr auto-upgrade: blank manager state skipped")
+            continue
+        by_manager[state.manager].append(state.asset_id)
+    if not by_manager:
+        return {"created": 0, "reason": "no machines with pending upgrades", "pruned": pruned}
 
-    targets = [s.asset_id for s in states]
-    if not targets:
-        return {"created": 0, "reason": "no machines with pending upgrades"}
+    # Refuse an unknown OS anywhere in the scope before creating the first
+    # job.  Provider/OS compatibility is checked again for each manager job.
+    from .services import group_assets_by_os
+
+    all_targets = sorted({asset_id for ids in by_manager.values() for asset_id in ids})
+    group_assets_by_os(all_targets)
 
     created, failed = 0, 0
     created_jobs = []
-    for chunk in (targets[i:i + CHUNK_SIZE] for i in range(0, len(targets), CHUNK_SIZE)):
-        job = PkgJob.objects.create(
-            type="upgrade_all",
-            target_type="machine",
-            target_ids=chunk,
-            asset_ids=chunk,
-            automated=True,
-            status="pending",
-        )
-        try:
-            file_entries = _runner_entries_for(job.asset_ids)
-            build_deployment_packages(job, file_entries)
-            created += 1
-            created_jobs.append(job)
-        except Exception:
-            logger.exception(
-                "pkgmgr auto-upgrade: package creation failed for job %s",
-                job.id,
-            )
-            job.status = "failed"
-            job.result_summary = {"error": "package creation failed; see server logs"}
-            job.save(update_fields=["status", "result_summary", "updated_at"])
-            failed += 1
-    result = {"created": created, "targets": len(targets), "pruned": pruned}
+    manager_counts = {}
+    for manager, target_ids in sorted(by_manager.items()):
+        target_ids = sorted(set(target_ids))
+        manager_counts[manager] = len(target_ids)
+        for offset in range(0, len(target_ids), CHUNK_SIZE):
+            chunk = target_ids[offset : offset + CHUNK_SIZE]
+            job = None
+            try:
+                job = create_job(
+                    "upgrade_all",
+                    "",
+                    "machine",
+                    chunk,
+                    automated=True,
+                    manager=manager,
+                )
+                # Preflight every command before storing scripts or inserting
+                # packages.  The same reviewed close map is passed to build.
+                context = prepare_job_build(job)
+                files = runner_entries_for(job.asset_ids)
+                build_deployment_packages(
+                    job,
+                    files,
+                    close_map=context["close_map"],
+                    expected_asset_ids=chunk,
+                    settings_obj=context["settings"],
+                )
+                created += 1
+                created_jobs.append(job)
+            except Exception as exc:
+                failed += 1
+                logger.exception("pkgmgr auto-upgrade: package creation failed for %s", manager)
+                if job is not None:
+                    job.status = "failed"
+                    job.result_summary = {
+                        "error": str(exc)[:2000] or "package creation failed"
+                    }
+                    job.save(update_fields=["status", "result_summary", "updated_at"])
+
+    result = {
+        "created": created,
+        "targets": len(all_targets),
+        "managers": manager_counts,
+        "pruned": pruned,
+    }
     if failed:
         result["failed"] = failed
 
-    # failure notification (opt-in): refresh job statuses from deployment
-    # results and email the configured recipient when anything failed
     try:
         from .services import refresh_job_status
 
         for job in created_jobs:
             refresh_job_status(job)
         if settings.auto_upgrade_notify_enabled and settings.auto_upgrade_notify_email:
+            historical_jobs = PkgJob.objects.filter(
+                automated=True,
+                status__in=("failed", "partial"),
+                created_at__date=timezone.localdate(),
+            ).exclude(id__in=[job.id for job in created_jobs])
             failed_jobs = [
-                j for j in created_jobs if j.status in ("failed", "partial")
-            ] + list(
-                PkgJob.objects.filter(
-                    automated=True, status__in=("failed", "partial"),
-                    created_at__date=timezone.localdate(),
-                ).exclude(id__in=[j.id for j in created_jobs])
-            )
+                job for job in created_jobs if job.status in ("failed", "partial")
+            ] + [
+                job
+                for job in historical_jobs
+                if job.asset_ids and set(job.asset_ids).issubset(allowed_ids)
+            ]
             if failed or failed_jobs:
-                _notify_failure(settings, failed_jobs, failed, created, len(targets))
+                _notify_failure(settings, failed_jobs, failed, created, len(all_targets))
             result["notified"] = bool(failed or failed_jobs)
     except Exception:
         logger.exception("pkgmgr auto-upgrade: notification failed")
 
-    # retention cleanup so automated runs do not accumulate packages
     try:
         from .cleanup import cleanup_packages
 
-        stats = cleanup_packages()
+        stats = cleanup_packages(asset_ids=allowed_ids)
         if stats["packages_deleted"]:
             result["cleaned_packages"] = stats["packages_deleted"]
     except Exception:
         logger.exception("pkgmgr auto-upgrade: cleanup failed")
-
     return result
 
 
 def _notify_failure(settings, failed_jobs, build_failures, packages_created, targets):
     """Best-effort email about failed automated upgrades; never raises."""
+
     from django.core.mail import send_mail
 
     lines = [
-        "The winget extension auto-upgrade run had failures.",
+        "The PkgMgr extension auto-upgrade run had failures.",
         "",
         f"Targets with pending upgrades: {targets}",
         f"Packages created: {packages_created}",
         f"Package build failures: {build_failures}",
     ]
     if failed_jobs:
-        lines.append("")
-        lines.append("Failed / partial jobs:")
+        lines.extend(["", "Failed / partial jobs:"])
         for job in failed_jobs:
             summary = job.result_summary or {}
             lines.append(
-                f"  - Job #{job.id} [{job.status}] "
+                f"  - Job #{job.id} [{job.status}] manager={job.manager} "
                 f"targets={len(job.asset_ids or [])} "
                 f"success={summary.get('success', '?')} "
                 f"errors={summary.get('errors', '?')} "
                 f"{(summary.get('error') or '')[:200]}"
             )
-    lines.append("")
-    lines.append("See the OCS console > Winget > Jobs for details and retry options.")
+    lines.extend(["", "See the OCS console > PkgMgr > Jobs for details and retry options."])
     send_mail(
-        subject="[OCS winget] automatic upgrade run reported failures",
+        subject="[OCS PkgMgr] automatic upgrade run reported failures",
         message="\n".join(lines),
-        from_email=None,  # server default (DEFAULT_FROM_EMAIL)
+        from_email=None,
         recipient_list=[settings.auto_upgrade_notify_email],
         fail_silently=True,
-    )
-    logger.info(
-        "pkgmgr auto-upgrade: failure notification sent to %s",
-        settings.auto_upgrade_notify_email,
     )
 
 
 class PkgmgrAutoUpgradeTask:
-    """Task class conforming to automation.tasks.AbstractTask."""
-
     def execute(self):
         return run_auto_upgrade()
 
 
-def sync_scheduler_row(settings=None):
-    """Create/activate/deactivate the Scheduler row for the auto-upgrade."""
-    from .models import PkgSettings
+class PkgmgrInventoryIngestTask:
+    def execute(self):
+        return run_inventory_ingest()
 
-    if settings is None:
-        settings = PkgSettings.load()
-    row = Scheduler.objects.filter(name=TASK_NAME).first()
-    if settings.auto_upgrade_enabled:
-        defaults = {
-            "description": "Winget extension: automatic upgrades of pending packages",
+
+def _scheduler_defaults(settings, row, inventory=False):
+    if inventory:
+        return {
+            "description": "PkgMgr: hourly ingestion of changed inventory sections",
             "active": True,
-            "recurrence": settings.auto_upgrade_recurrence or "daily",
-            "hour": settings.auto_upgrade_hour,
+            "recurrence": "hourly",
+            "hour": None,
+            "day_of_week": None,
+            "day_of_month": None,
             "is_protected": True,
-            "last_execution": row.last_execution if row else None,
         }
-        # day_of_week / day_of_month only apply to their recurrence; pass
-        # them only then so the core's own scheduling rules stay in charge
-        if defaults["recurrence"] == "weekly":
-            defaults["day_of_week"] = settings.auto_upgrade_day_of_week
-        elif defaults["recurrence"] == "monthly":
-            defaults["day_of_month"] = settings.auto_upgrade_day_of_month
-        Scheduler.objects.update_or_create(name=TASK_NAME, defaults=defaults)
-    elif row:
-        # keep the configured schedule in sync even while disabled, so a
-        # later re-enable does not silently run at the previous time
-        row.active = False
-        row.is_protected = False
-        row.recurrence = settings.auto_upgrade_recurrence or "daily"
-        row.hour = settings.auto_upgrade_hour
-        if row.recurrence == "weekly":
-            row.day_of_week = settings.auto_upgrade_day_of_week
-        if row.recurrence == "monthly":
-            row.day_of_month = settings.auto_upgrade_day_of_month
-        row.save()
+    defaults = {
+        "description": "PkgMgr: automatic upgrades of pending packages",
+        "active": bool(settings.auto_upgrade_enabled),
+        "recurrence": settings.auto_upgrade_recurrence or "daily",
+        "hour": settings.auto_upgrade_hour,
+        "day_of_week": None,
+        "day_of_month": None,
+        "is_protected": bool(settings.auto_upgrade_enabled),
+    }
+    if defaults["recurrence"] == "weekly":
+        defaults["day_of_week"] = settings.auto_upgrade_day_of_week
+    elif defaults["recurrence"] == "monthly":
+        defaults["day_of_month"] = settings.auto_upgrade_day_of_month
+    return defaults
+
+
+def sync_scheduler_row(settings=None):
+    """Synchronize separate inventory and auto-upgrade Scheduler rows."""
+
+    settings = settings or PkgSettings.load()
+    for name, inventory in ((INVENTORY_TASK_NAME, True), (TASK_NAME, False)):
+        row = Scheduler.objects.filter(name=name).first()
+        Scheduler.objects.update_or_create(
+            name=name,
+            defaults=_scheduler_defaults(settings, row, inventory=inventory),
+        )
+
+
+def automation_status(request=None):
+    """Lightweight status for GET /pkgmgr/automation/ (one settings load)."""
+
+    settings = PkgSettings.load()
+    rows = {
+        row.name: row
+        for row in Scheduler.objects.filter(name__in=(TASK_NAME, INVENTORY_TASK_NAME))
+    }
+    scheduler = rows.get(TASK_NAME)
+    inventory_scheduler = rows.get(INVENTORY_TASK_NAME)
+    last_jobs = PkgJob.objects.filter(automated=True).order_by("-created_at")
+    if request is not None:
+        from asset.inventory_base.scope import visible_asset_ids_for
+
+        if visible_asset_ids_for(request) is not None:
+            # Do not expose other users' automated job details to scoped users.
+            last_jobs = last_jobs.filter(created_by=request.user)
+    last_job = last_jobs.first()
+    return {
+        "enabled": bool(
+            scheduler and scheduler.active and settings.auto_upgrade_enabled
+        ),
+        "scope_type": settings.auto_upgrade_scope_type,
+        "scope_ids": settings.auto_upgrade_scope_ids or [],
+        "hour": scheduler.hour if scheduler else None,
+        "recurrence": scheduler.recurrence if scheduler else None,
+        "day_of_week": scheduler.day_of_week if scheduler else None,
+        "day_of_month": scheduler.day_of_month if scheduler else None,
+        "last_execution": scheduler.last_execution if scheduler else None,
+        "last_job": None
+        if not last_job
+        else {
+            "id": last_job.id,
+            "status": last_job.status,
+            "manager": last_job.manager,
+            "created_at": last_job.created_at,
+            "targets": len(last_job.asset_ids or []),
+            "summary": last_job.result_summary,
+        },
+        "inventory_ingest": {
+            "active": bool(inventory_scheduler and inventory_scheduler.active),
+            "recurrence": inventory_scheduler.recurrence if inventory_scheduler else None,
+            "last_execution": inventory_scheduler.last_execution
+            if inventory_scheduler
+            else None,
+        },
+    }
