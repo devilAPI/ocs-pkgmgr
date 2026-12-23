@@ -237,6 +237,12 @@ class DeploymentResultSerializer(serializers.ModelSerializer):
 
 
 class PkgRepositorySerializer(serializers.ModelSerializer):
+    # definition fields reach clients verbatim (apt sources lines, winget
+    # --arg, flatpak args). The register scripts reject control characters,
+    # but the server must be the authoritative layer: no control characters
+    # anywhere, and the urls must be plain http(s).
+    DEF_FIELD_RE = re.compile(r"^[^\x00-\x20\x7f]+$")  # no ws/ctrl chars
+
     class Meta:
         model = PkgRepository
         fields = [
@@ -256,13 +262,57 @@ class PkgRepositorySerializer(serializers.ModelSerializer):
         ]
 
     def validate_name(self, value):
-        import re
-
         if not re.fullmatch(r"[A-Za-z0-9._-]+", value or ""):
             raise serializers.ValidationError(
                 "name may only contain letters, digits, dots, dashes, underscores"
             )
         return value
+
+    def _validate_url(self, value, field):
+        if not value:
+            return value
+        if not self.DEF_FIELD_RE.match(value):
+            raise serializers.ValidationError(
+                f"{field}: whitespace or control characters are not allowed"
+            )
+        from django.core.validators import URLValidator
+
+        validator = URLValidator(schemes=["http", "https"])
+        try:
+            validator(value)
+        except Exception:
+            raise serializers.ValidationError(
+                f"{field}: must be a valid http(s) URL"
+            )
+        return value
+
+    def validate_url(self, value):
+        return self._validate_url(value, "url")
+
+    def validate_key_url(self, value):
+        return self._validate_url(value, "key_url")
+
+    def validate_suite(self, value):
+        if value and not self.DEF_FIELD_RE.match(value):
+            raise serializers.ValidationError(
+                "suite: whitespace or control characters are not allowed"
+            )
+        return value
+
+    # components / extra_args are space-separated by contract; spaces are
+    # fine, other whitespace and control characters are not
+    def _validate_space_list(self, value, field):
+        if value and re.search(r"[\x00-\x08\x09\x0a-\x1f\x7f]", value):
+            raise serializers.ValidationError(
+                f"{field}: control characters are not allowed"
+            )
+        return value
+
+    def validate_components(self, value):
+        return self._validate_space_list(value, "components")
+
+    def validate_extra_args(self, value):
+        return self._validate_space_list(value, "extra_args")
 
     def validate(self, attrs):
         manager = attrs.get("manager", getattr(self.instance, "manager", None))

@@ -99,6 +99,17 @@ Standard Django model permissions of the extension's models are enforced
 data, `add_pkgjob` to trigger installs/upgrades, `change_pkgsettings` for
 the Settings tab.
 
+**Scope of these permissions — read before granting them to non-admins.**
+Authorization is permission-class wide, not record-scoped (consistent with
+the core deployment engine): any user holding `add_pkgjob` can create
+install/upgrade/uninstall jobs against **every** machine and tag in the
+inventory, and the repository rollout supports an explicit "all clients"
+target. Package installation on a client runs with the agent's privileges
+(root / SYSTEM), so `add_pkgjob` is effectively fleet-wide software
+installation rights. Grant pkgmgr job/repository permissions only to
+users who may manage the entire fleet; there is currently no per-asset or
+per-tag restriction layer.
+
 ## Per-provider notes
 
 - **winget (Windows)** — collector/runner live in

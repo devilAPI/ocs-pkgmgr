@@ -229,6 +229,11 @@ class PkgJobViewSet(viewsets.ModelViewSet):
         target_ids = request.data.get("target_ids") or []
         if not target_ids:
             return Response({"target_ids": ["required"]}, 400)
+        if not isinstance(target_ids, list) or not all(
+            isinstance(t, int) and not isinstance(t, bool) for t in target_ids
+        ):
+            # int() further down must never raise into a 500
+            return Response({"target_ids": ["must be a list of integers"]}, 400)
         package_id = request.data.get("package_id") or ""
         if type_ in ("install", "upgrade", "uninstall", "reinstall") and not package_id:
             return Response(
@@ -434,6 +439,14 @@ class PkgmgrRepoRolloutView(APIView):
             target_ids = request.data.get("target_ids") or []
             if not target_ids:
                 return Response({"target_ids": ["required"]}, 400)
+            if not isinstance(target_ids, list) or not all(
+                isinstance(t, int) and not isinstance(t, bool)
+                for t in target_ids
+            ):
+                # int() below must never raise into a 500
+                return Response(
+                    {"target_ids": ["must be a list of integers"]}, 400
+                )
             job = PkgJob(
                 target_type=target_type, target_ids=[int(t) for t in target_ids]
             )

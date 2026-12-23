@@ -524,3 +524,115 @@ class TestUpstreamSearch:
             lambda url, headers=None: None,
         )
         assert services.upstream_search("dnf", "vlc") == []
+
+
+class TestSecurityHardening:
+    """Server-side validation layers added in the security review."""
+
+    def test_repo_serializer_rejects_unsafe_name(self, db):
+        from extensions.pkgmgr.serializers import PkgRepositorySerializer
+
+        ser = PkgRepositorySerializer(
+            data={
+                "name": "evil; rm -rf /",
+                "manager": "apt",
+                "url": "https://x.example/deb",
+                "suite": "stable",
+            }
+        )
+        assert not ser.is_valid()
+        assert "name" in ser.errors
+
+    def test_repo_serializer_rejects_non_http_url(self, db):
+        from extensions.pkgmgr.serializers import PkgRepositorySerializer
+
+        ser = PkgRepositorySerializer(
+            data={
+                "name": "evil",
+                "manager": "apt",
+                "url": "file:///etc/shadow",
+                "suite": "stable",
+            }
+        )
+        assert not ser.is_valid()
+        assert "url" in ser.errors
+
+    def test_repo_serializer_rejects_whitespace_url(self, db):
+        from extensions.pkgmgr.serializers import PkgRepositorySerializer
+
+        ser = PkgRepositorySerializer(
+            data={
+                "name": "evil",
+                "manager": "apt",
+                "url": "https://x.example/deb extra",
+                "suite": "stable",
+            }
+        )
+        assert not ser.is_valid()
+
+    def test_repo_serializer_rejects_control_chars_in_fields(self, db):
+        from extensions.pkgmgr.serializers import PkgRepositorySerializer
+
+        ser = PkgRepositorySerializer(
+            data={
+                "name": "evil",
+                "manager": "apt",
+                "url": "https://x.example/deb",
+                "suite": "stable\n/root/.ssh",
+                "components": "main",
+            }
+        )
+        assert not ser.is_valid()
+        assert "suite" in ser.errors
+
+    def test_repo_serializer_accepts_valid_definition(self, db):
+        from extensions.pkgmgr.serializers import PkgRepositorySerializer
+
+        ser = PkgRepositorySerializer(
+            data={
+                "name": "vscode-deb",
+                "manager": "apt",
+                "url": "https://packages.microsoft.com/repos/code",
+                "key_url": "https://packages.microsoft.com/keys/microsoft.asc",
+                "suite": "stable",
+                "components": "main contrib",
+            }
+        )
+        assert ser.is_valid(), ser.errors
+
+    def test_ingestion_skips_unsafe_agent_package_ids(self, assets):
+        from asset.inventory_base.models import InventoryBase
+        from extensions.pkgmgr.ingestion import ingest_asset
+        from extensions.pkgmgr.models import PkgInstalled, PkgPackage
+
+        asset = InventoryBase.objects.first()
+        rows = [
+            {
+                "id": "good-pkg",
+                "manager": "apt",
+                "name": "Good",
+                "version": "1.0",
+                "is_upgradable": False,
+                "pm_available": True,
+                "pm_version": "3.0",
+            },
+            {
+                # a compromised agent must not pollute the catalog
+                "id": "evil; rm -rf /",
+                "manager": "apt",
+                "name": "Evil",
+                "version": "1.0",
+                "is_upgradable": False,
+            },
+        ]
+        state = ingest_asset(asset, rows)
+        assert state.pm_available is True
+        assert not PkgPackage.objects.filter(
+            package_id__contains="evil"
+        ).exists()
+        assert PkgInstalled.objects.filter(
+            asset=asset, package_identifier="good-pkg"
+        ).exists()
+        assert not PkgInstalled.objects.filter(
+            asset=asset, package_identifier__contains="evil"
+        ).exists()

@@ -11,6 +11,7 @@ This module turns those rows into PkgMachineState + PkgInstalled entries.
 """
 
 import logging
+import re
 
 from asset.inventory_base.models import InventoryBase
 from asset.inventory_section.models import InventorySection
@@ -20,6 +21,12 @@ from inventory.section.models import Section
 from .models import PkgInstalled, PkgMachineState, PkgPackage
 
 logger = logging.getLogger("extensions.pkgmgr")
+
+# agent-reported package ids must be plain tokens: they flow into the
+# catalog (Search & deploy) and from there into job creation. The command
+# builder validates again before anything executes, but the catalog must
+# not be pollutable in the first place.
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._+:~-]{1,255}$")
 
 SECTION_NAMES = ("PkgMgr WIN", "PkgMgr LIN", "PkgMgr MAC")
 SECTION_NAME = SECTION_NAMES[0]  # compat alias
@@ -64,9 +71,20 @@ def get_winget_rows(asset):
 
 
 def upsert_catalog_entry(entry):
-    """Return the (auto-created) catalog row for one installed/upgrade entry."""
+    """Return the (auto-created) catalog row for one installed/upgrade entry.
+
+    None when the entry has no id or the agent-reported id is not a plain
+    token (compromised agent / collector garbage): the row is skipped with
+    a log line instead of polluting the catalog.
+    """
     pid = entry.get("id") or entry.get("package_id")
     if not pid:
+        return None
+    if not SAFE_ID_RE.match(str(pid)):
+        logger.warning(
+            "pkgmgr: skipping agent-reported row with unsafe package id %r",
+            str(pid)[:100],
+        )
         return None
     manager = str(entry.get("manager", ""))[:16]
     pkg, _ = PkgPackage.objects.get_or_create(
@@ -110,12 +128,15 @@ def ingest_asset(asset, rows=None):
 
     seen_ids = set()
     package_rows = [r for r in rows if r.get("id")]
-    # single catalog upsert pass: reuse the created/looked-up package objects
+    # single catalog upsert pass: reuse the created/looked-up package
+    # objects; rows with an unsafe id are dropped here (upsert returned
+    # None) so they never reach PkgInstalled either
     catalog = {}
     for row in package_rows:
         pkg = upsert_catalog_entry(row)
         if pkg:
             catalog[row.get("id")] = pkg
+    package_rows = [r for r in package_rows if r.get("id") in catalog]
 
     for row in package_rows:
         pid = row.get("id")
