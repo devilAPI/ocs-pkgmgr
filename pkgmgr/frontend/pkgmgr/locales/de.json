@@ -199,7 +199,7 @@
     "preview_no_processes": "Es werden keine Prozesse geschlossen.",
     "preview_close_by_os": "Zu schließende Prozesse pro OS:",
     "error_preview_stale": "Der Auftrag stimmt nicht mehr mit der geprüften Vorschau überein (Ziele oder Prozesse haben sich geändert). Bitte erneut prüfen.",
-    "targets_truncated": "Es werden nur die ersten {count} Ziele aufgelistet. Geben Sie weitere IDs unten manuell ein.",
+    "targets_truncated": "Es werden nur die ersten {count} Ziele aufgelistet. Manuelle Aufträge erlauben bis zu {limit} Ziele; verwenden Sie für größere Flotten die geplante Automatisierung.",
     "target_ids_free": "Oder Ziel-IDs direkt eingeben (kommagetrennt)",
     "target_ids_invalid": "Jede Ziel-ID muss eine positive Ganzzahl bis höchstens Number.MAX_SAFE_INTEGER sein.",
     "target_fixed": "Ziel: {type} – ID(s): {ids}",
@@ -211,7 +211,16 @@
     "machine_states_title": "Paketmanager-Status pro Anbieter",
     "automation_load_failed": "Der Automatisierungsstatus konnte nicht geladen werden: {error}",
     "schedule_scope_machine": "Maschinen",
-    "repo_no_managers": "Kein repositoryfähiger Anbieter ist aktiviert."
+    "repo_no_managers": "Kein repositoryfähiger Anbieter ist aktiviert.",
+    "retry_job_title": "Auftrag #{id} wiederholen",
+    "retry_job_invalid": "Der ausgewählte Auftrag hat eine ungültige ID. Schließen Sie dieses Fenster und starten Sie die Wiederholung erneut aus der Auftragsliste.",
+    "retry_targets_hint": "Es werden nur Maschinen berücksichtigt, die bei Auftrag #{id} derzeit fehlgeschlagen sind. Die Zielauswahl ist deaktiviert; prüfen Sie die vom Server ermittelte Anzahl und die Liste der zu schließenden Prozesse.",
+    "retry_review": "Fehlgeschlagene Ziele prüfen",
+    "retry_preview_targets": "Der erneute Lauf betrifft {count} derzeit fehlgeschlagene Maschine(n).",
+    "retry_review_hint": "Prüfen Sie die fehlgeschlagenen Ziele und die genauen zu schließenden Prozesse und bestätigen Sie dann den neuen Auftrag.",
+    "retry_confirm": "Wiederholung bestätigen",
+    "targets_limit_exceeded": "Manuelle Aufträge sind auf {limit} Ziele beschränkt. Verringern Sie die Auswahl oder verwenden Sie die geplante Automatisierung für größere Flotten.",
+    "targets_limit_scheduled": "Verwenden Sie für größere Flotten die geplante Automatisierung (manuelles Limit: {limit} Ziele)."
   },
   "category.Package managers": "Paket-Manager"
 }

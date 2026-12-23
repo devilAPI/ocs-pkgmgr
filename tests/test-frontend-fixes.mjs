@@ -86,7 +86,7 @@ function instantiate(component, { data = {}, props = {}, mocks = {} } = {}) {
 	ctx.$nextTick = (fn) => Promise.resolve().then(fn)
 	ctx.$router = { push: () => {}, replace: () => {} }
 	ctx.$route = { query: {} }
-	ctx.$refs = { jobModal: { open: () => {} } }
+	ctx.$refs = { jobModal: { open: () => {} }, retryModal: { open: () => {} } }
 	ctx.$emit = () => {}
 	for (const [name, fn] of Object.entries(component.methods || {})) {
 		ctx[name] = fn.bind(ctx)
@@ -260,6 +260,11 @@ test("formatHour normalizes scheduler values and parsePositiveIdList is strict",
 	])
 	assert.deepEqual(parsePositiveIdList(Number.MAX_SAFE_INTEGER + 1).ids, [])
 	assert.equal(formatApiError({ response: { data: { detail: "readable" } } }), "readable")
+	const limitDetail = "manual request resolves 501 assets; the synchronous limit is 500"
+	assert.equal(
+		formatApiError(httpError(413, { detail: limitDetail, limit: 500, target_count: 501 })),
+		limitDetail
+	)
 })
 
 // ---------------------------------------------------------------------------
@@ -536,6 +541,203 @@ test("job modal loads only the active target type lazily", async () => {
 	])
 })
 
+test("retry mode reviews failed targets and confirms only server preview values", async () => {
+	const preview = {
+		asset_ids: [3, 4],
+		target_count: 2,
+		close_processes: ["firefox.exe"],
+		close_processes_by_os: { WIN: ["firefox.exe"] },
+	}
+	const generic = makeGeneric({
+		get: async () => {
+			throw new Error("retry must not load editable target lists")
+		},
+		post: async (url, arg) => {
+			if (url === "/pkgmgr/jobs/7/retry-preview/") {
+				assert.equal(arg, undefined)
+				return preview
+			}
+			if (url === "/pkgmgr/jobs/7/retry/") return { id: 88 }
+			throw new Error(`unexpected ${url}`)
+		},
+	})
+	const ctx = await modalContext(generic, {
+		mode: "retry",
+		retryJobId: "7",
+		type: "install",
+		packageId: "pkg",
+	})
+	const events = []
+	const pushes = []
+	ctx.$emit = (name, payload) => events.push({ name, payload })
+	ctx.$router.push = (value) => pushes.push(value)
+	ctx.open()
+	assert.equal(ctx.step, "targets")
+	assert.equal(generic.calls.length, 0)
+
+	// Even programmatic form values are irrelevant: retry targets are derived
+	// exclusively by the server from currently failed Results.
+	ctx.targetIds = [999]
+	ctx.freeTextIds = "1000"
+	await ctx.review()
+	assert.equal(ctx.step, "review")
+	assert.deepEqual(ctx.previewRequest, { jobId: 7 })
+	assert.equal(ctx.previewTargetCount, 2)
+	assert.equal(ctx.showPreviewByOs, true)
+	assert.equal(generic.calls.length, 1)
+	assert.equal(generic.calls[0].url, "/pkgmgr/jobs/7/retry-preview/")
+	assert.equal(generic.calls[0].arg, undefined)
+
+	await ctx.confirm()
+	assert.deepEqual(generic.calls.map((call) => call.url), [
+		"/pkgmgr/jobs/7/retry-preview/",
+		"/pkgmgr/jobs/7/retry/",
+	])
+	assert.deepEqual(generic.calls[1].arg, {
+		confirmed_asset_ids: [3, 4],
+		confirmed_close_processes: ["firefox.exe"],
+		confirmed_close_processes_by_os: { WIN: ["firefox.exe"] },
+	})
+	assert.equal(ctx.visible, false)
+	assert.deepEqual(events, [{ name: "retry-confirmed", payload: { id: 88 } }])
+	assert.equal(pushes.length, 0)
+	const source = readFileSync(join(FRONTEND, "components/PkgJobModal.js"), "utf8")
+	assert.ok(source.includes('<p v-if="isRetry"'))
+	assert.ok(source.includes("$t(isRetry ? 'pkgmgr.retry_preview_targets'"))
+})
+
+test("retry confirmation requires preview and guards duplicate submits", async () => {
+	const directGeneric = makeGeneric({ post: async () => ({ id: 1 }) })
+	const direct = await modalContext(directGeneric, { mode: "retry", retryJobId: 7 })
+	await direct.confirm()
+	assert.equal(direct.step, "targets")
+	assert.equal(directGeneric.calls.length, 0)
+
+	const pending = deferred()
+	const generic = makeGeneric({
+		post: async (url) => {
+			if (url === "/pkgmgr/jobs/7/retry-preview/") {
+				return {
+					asset_ids: [3],
+					target_count: 1,
+					close_processes: [],
+					close_processes_by_os: {},
+				}
+			}
+			if (url === "/pkgmgr/jobs/7/retry/") return pending.promise
+			throw new Error(`unexpected ${url}`)
+		},
+	})
+	const ctx = await modalContext(generic, { mode: "retry", retryJobId: 7 })
+	ctx.open()
+	await ctx.review()
+	const one = ctx.confirm()
+	const two = ctx.confirm()
+	assert.equal(ctx.busyAction, "retry")
+	pending.resolve({ id: 8 })
+	await Promise.all([one, two])
+	assert.equal(generic.calls.filter((call) => call.url === "/pkgmgr/jobs/7/retry/").length, 1)
+})
+
+test("retry 409 requires fresh review and mutation errors stay in the modal", async () => {
+	let failureStatus = 409
+	let previewCalls = 0
+	const events = []
+	const generic = makeGeneric({
+		post: async (url) => {
+			if (url === "/pkgmgr/jobs/7/retry-preview/") {
+				previewCalls++
+				return {
+					asset_ids: [3],
+					target_count: 1,
+					close_processes: ["firefox.exe"],
+					close_processes_by_os: { WIN: ["firefox.exe"] },
+				}
+			}
+			if (url === "/pkgmgr/jobs/7/retry/") {
+				throw httpError(failureStatus, {
+					detail: failureStatus === 409 ? "stale" : "cannot retry",
+				})
+			}
+			throw new Error(`unexpected ${url}`)
+		},
+	})
+	const ctx = await modalContext(generic, { mode: "retry", retryJobId: 7 })
+	ctx.$emit = (name) => events.push(name)
+	ctx.open()
+	await ctx.review()
+	await ctx.confirm()
+	assert.equal(ctx.step, "targets")
+	assert.equal(ctx.preview, null)
+	assert.equal(ctx.previewRequest, null)
+	assert.equal(ctx.busyAction, "")
+	assert.equal(ctx.loading, false)
+	assert.match(ctx.errormsg, /error_preview_stale/)
+	assert.equal(events.length, 0)
+
+	await ctx.review()
+	assert.equal(previewCalls, 2)
+	assert.equal(ctx.step, "review")
+	failureStatus = 400
+	await ctx.confirm()
+	assert.equal(ctx.errormsg, "cannot retry")
+	assert.equal(ctx.step, "review")
+	assert.equal(ctx.visible, true)
+	assert.equal(events.length, 0)
+})
+
+test("retry preview 413 is readable and directs large fleets to automation", async () => {
+	const detail = "manual request resolves 501 assets; the synchronous limit is 500"
+	const generic = makeGeneric({
+		post: async () => {
+			throw httpError(413, { detail, limit: 500, target_count: 501 })
+		},
+	})
+	const ctx = await modalContext(generic, { mode: "retry", retryJobId: 7 })
+	ctx.open()
+	await ctx.review()
+	assert.equal(ctx.step, "targets")
+	assert.match(ctx.errormsg, /manual request resolves 501 assets/)
+	assert.match(ctx.errormsg, /targets_limit_scheduled/)
+	assert.equal(generic.calls.length, 1)
+})
+
+test("job target selector enforces the 500 manual-target ceiling", async () => {
+	const generic = makeGeneric({
+		get: async () => ({
+			results: Array.from({ length: 501 }, (_, index) => ({
+				id: index + 1,
+				name: `machine-${index + 1}`,
+			})),
+			next: null,
+		}),
+		post: async () => {
+			throw new Error("over-limit review must not reach the API")
+		},
+	})
+	const ctx = await modalContext(generic)
+	assert.equal(ctx.maxTargets, 500)
+	await ctx.loadTargets()
+	assert.equal(ctx.assets.length, 500)
+	assert.equal(ctx.targetsTruncated, true)
+	assert.equal(generic.calls.filter((call) => call.method === "get").length, 1)
+	assert.equal(
+		ctx.targetCountError(Array.from({ length: 500 }, (_, index) => index + 1)),
+		null
+	)
+
+	ctx.freeTextIds = Array.from({ length: 501 }, (_, index) => index + 1).join(",")
+	assert.equal(ctx.targetLimitExceeded, true)
+	await ctx.review()
+	assert.match(ctx.errormsg, /targets_limit_exceeded/)
+	assert.equal(generic.calls.filter((call) => call.method === "post").length, 0)
+	const en = JSON.parse(readFileSync(join(FRONTEND, "locales/en.json"), "utf8")).pkgmgr
+	assert.match(en.targets_limit_exceeded, /scheduled automation/)
+	assert.match(en.targets_truncated, /scheduled automation/)
+	const source = readFileSync(join(FRONTEND, "components/PkgJobModal.js"), "utf8")
+	assert.ok(source.includes('v-if="targetLimitExceeded"'))
+})
+
 // ---------------------------------------------------------------------------
 // Schedule, settings, and repositories
 // ---------------------------------------------------------------------------
@@ -750,7 +952,7 @@ test("successful rollout is not marked failed when its reload fails", async () =
 	assert.match(ctx.listWarning, /error_refresh_list/)
 })
 
-test("repository target truncation is visible rather than silent", async () => {
+test("repository target truncation and the 500-target limit are visible", async () => {
 	const generic = makeGeneric({
 		get: async (url) => {
 			if (url === "/asset/bases/") {
@@ -766,17 +968,25 @@ test("repository target truncation is visible rather than silent", async () => {
 	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
 	await ctx.openRollout({ id: 1, name: "repo" })
 	assert.equal(ctx.targetsTruncated, true)
-	assert.equal(ctx.assets.length, 2000)
+	assert.equal(ctx.assets.length, 500)
+	assert.equal(generic.calls.length, 1)
+
+	ctx.rolloutFreeText = Array.from({ length: 501 }, (_, index) => index + 1).join(",")
+	assert.equal(ctx.rolloutTargetLimitExceeded, true)
+	await ctx.doRollout()
+	assert.match(ctx.rolloutMsg, /targets_limit_exceeded/)
+	assert.equal(generic.calls.filter((call) => call.method === "post").length, 0)
 })
 
 // ---------------------------------------------------------------------------
 // Jobs, dashboard, asset slot, detail tab, page, and plugin registration
 // ---------------------------------------------------------------------------
 
-test("jobs keep raw ISO created_at and separate retry errors from reload errors", async () => {
+test("jobs keep raw ISO created_at and open retry review without a direct POST", async () => {
 	const job = {
 		id: 1,
 		type: "install",
+		package_id: "pkg",
 		target_type: "machine",
 		targets: 1,
 		status: "failed",
@@ -788,30 +998,34 @@ test("jobs keep raw ISO created_at and separate retry errors from reload errors"
 	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
 	await ctx.load()
 	assert.equal(ctx.rowdata[0].created_at, job.created_at)
+	assert.equal(ctx.rowdata[0].__raw_type, "install")
 
+	let opened = false
+	ctx.$refs.retryModal.open = () => {
+		opened = true
+	}
+	ctx.retryJob(ctx.rowdata[0])
+	await flush()
+	assert.equal(opened, true)
+	assert.equal(ctx.busyId, null)
+	assert.deepEqual(ctx.retryTarget, { id: 1, type: "install", packageId: "pkg" })
+	assert.equal(generic.calls.filter((call) => call.method === "post").length, 0)
+	assert.ok(comp.template.includes('mode="retry"'))
+	assert.ok(comp.template.includes('@retry-confirmed="retryConfirmed"'))
+
+	// Only the modal's success event reaches this reload. A reload failure is
+	// therefore a warning and cannot be misreported as a failed retry mutation.
 	const reloadFailure = makeGeneric({
-		post: async () => ({}),
 		get: async () => {
 			throw httpError(500, { detail: "reload failed" })
 		},
 	})
 	const other = instantiate(comp, { mocks: { $api: { generic: reloadFailure } } })
 	other.rowdata = [{ id: 1 }]
-	await other.retryJob({ id: 1 })
+	await other.retryConfirmed()
 	assert.equal(other.actionError, null)
 	assert.equal(other.errored, false)
 	assert.match(other.listWarning, /error_refresh_list/)
-
-	const mutationFailure = makeGeneric({
-		post: async () => {
-			throw httpError(400, { detail: "cannot retry" })
-		},
-	})
-	const third = instantiate(comp, { mocks: { $api: { generic: mutationFailure } } })
-	third.rowdata = [{ id: 1 }]
-	await third.retryJob({ id: 1 })
-	assert.equal(third.actionError, "cannot retry")
-	assert.equal(third.listWarning, null)
 })
 
 test("dashboard drilldown uses bucket/manager endpoint and accepts shared stats", async () => {

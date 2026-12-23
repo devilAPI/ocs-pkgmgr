@@ -199,7 +199,7 @@
     "preview_no_processes": "Aucun processus ne sera fermé.",
     "preview_close_by_os": "Processus à fermer, par OS :",
     "error_preview_stale": "La tâche ne correspond plus à l'aperçu vérifié (cibles ou processus modifiés). Veuillez vérifier à nouveau.",
-    "targets_truncated": "Seules les {count} premières cibles sont listées. Saisissez les ID supplémentaires ci-dessous.",
+    "targets_truncated": "Seules les {count} premières cibles sont listées. Les tâches manuelles acceptent jusqu'à {limit} cibles ; utilisez l'automatisation planifiée pour les flottes plus importantes.",
     "target_ids_free": "Ou saisissez les ID de cibles directement (séparés par des virgules)",
     "target_ids_invalid": "Chaque ID de cible doit être un entier positif inférieur ou égal à Number.MAX_SAFE_INTEGER.",
     "target_fixed": "Cible : {type} – ID(s) : {ids}",
@@ -211,7 +211,16 @@
     "machine_states_title": "État des gestionnaires par fournisseur",
     "automation_load_failed": "Le statut de l'automatisation n'a pas pu être chargé : {error}",
     "schedule_scope_machine": "Machines",
-    "repo_no_managers": "Aucun fournisseur compatible avec les dépôts n'est activé."
+    "repo_no_managers": "Aucun fournisseur compatible avec les dépôts n'est activé.",
+    "retry_job_title": "Réessayer la tâche n° {id}",
+    "retry_job_invalid": "La tâche sélectionnée a un ID non valide. Fermez cette fenêtre et relancez l'opération depuis la liste des tâches.",
+    "retry_targets_hint": "Seules les machines ayant actuellement échoué dans la tâche n° {id} sont incluses. La modification des cibles est désactivée ; vérifiez le nombre et la liste des processus à fermer fournis par le serveur.",
+    "retry_review": "Vérifier les cibles en échec",
+    "retry_preview_targets": "La nouvelle tentative portera sur {count} machine(s) actuellement en échec.",
+    "retry_review_hint": "Vérifiez les cibles en échec et les processus exacts qui seront fermés, puis confirmez pour créer la nouvelle tentative.",
+    "retry_confirm": "Confirmer la nouvelle tentative",
+    "targets_limit_exceeded": "Les tâches manuelles sont limitées à {limit} cibles. Réduisez la sélection ou utilisez l'automatisation planifiée pour les flottes plus importantes.",
+    "targets_limit_scheduled": "Utilisez l'automatisation planifiée pour les flottes plus importantes (limite manuelle : {limit} cibles)."
   },
   "category.Package managers": "Gestionnaires de paquets"
 }

@@ -3,6 +3,8 @@ export async function createComponent(api) {
 	const Loader = api.getComponent("Loader")
 	const Datatable = api.getComponent("Datatable")
 	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
+	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
+	const PkgJobModal = await JobModalMod.createComponent(api)
 
 	// safety cap for the jobs pagination loop; hitting it shows the
 	// visible truncation notice below instead of silently dropping jobs
@@ -12,7 +14,7 @@ export async function createComponent(api) {
 	return {
 		name: "PkgJobs",
 
-		components: { Alert, Loader, Datatable },
+		components: { Alert, Loader, Datatable, PkgJobModal },
 
 		data() {
 			return {
@@ -30,8 +32,11 @@ export async function createComponent(api) {
 				rowdata: [],
 				// set when the 2000-row cap was hit while paging
 				truncated: false,
-				// id of the job whose Refresh/Retry is in flight
+				// id of the job whose Refresh is in flight or whose retry
+				// review is being opened; the modal owns retry mutation busy state
 				busyId: null,
+				retryTarget: null,
+				retryModalKey: 0,
 				rowheader: [
 					"id",
 					"type",
@@ -98,6 +103,7 @@ export async function createComponent(api) {
 					if (truncated) rows = rows.slice(0, MAX_JOBS)
 					this.rowdata = rows.map((job) => ({
 						...job,
+						__raw_type: job.type,
 						type: this.$t(`pkgmgr.job_type_${job.type}`),
 						target_type: this.$t(`pkgmgr.target_${job.target_type}`),
 						// the column key is targets_col (see rowheader)
@@ -147,19 +153,31 @@ export async function createComponent(api) {
 				await this.load({ soft: true })
 			},
 
-			async retryJob(row) {
-				// per-row busy guard: a double-click used to enqueue two retries
+			retryJob(row) {
+				// Opening the review is guarded against double-clicks. The
+				// modal owns preview/confirm busy state; no retry POST happens here.
 				if (this.busyId !== null) return
 				this.busyId = row.id
 				this.actionError = null
-				try {
-					await this.$api.generic.post(`/pkgmgr/jobs/${row.id}/retry/`)
-				} catch (e) {
-					this.actionError = formatApiError(e)
-					this.busyId = null
-					return
+				this.retryTarget = {
+					id: row.id,
+					type: row.__raw_type || row.type,
+					packageId: row.package_id || "",
 				}
+				this.retryModalKey++
+				this.$nextTick(() => {
+					this.$refs.retryModal?.open()
+					this.busyId = null
+				})
+			},
+
+			async retryConfirmed() {
+				// Called only after the modal's reviewed retry mutation succeeds.
+				// Reload independently so a list failure is a warning, not a
+				// failed retry; mutation errors never reach this handler.
+				this.retryTarget = null
 				this.busyId = null
+				this.actionError = null
 				await this.load({ soft: true })
 			},
 
@@ -306,6 +324,17 @@ export async function createComponent(api) {
 						</table>
 					</div>
 				</div>
+
+				<PkgJobModal
+					v-if="retryTarget"
+					:key="retryModalKey"
+					ref="retryModal"
+					mode="retry"
+					:type="retryTarget.type"
+					:retry-job-id="retryTarget.id"
+					:package-id="retryTarget.packageId"
+					@retry-confirmed="retryConfirmed"
+				/>
 			</div>
 		`,
 	}

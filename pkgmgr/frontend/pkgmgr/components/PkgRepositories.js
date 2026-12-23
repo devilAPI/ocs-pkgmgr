@@ -8,7 +8,9 @@ export async function createComponent(api) {
 	// Repository registration is supported only by these providers. Do not
 	// offer snap/pkg/brew (or every detected manager) in the add form.
 	const REPO_MANAGERS = ["apt", "pacman", "dnf", "flatpak", "winget"]
-	const MAX_TARGETS = 2000
+	// Repository rollouts create manual jobs and share the backend's
+	// synchronous 500-asset ceiling; larger fleets use scheduled automation.
+	const MAX_TARGETS = 500
 	const MAX_REPOS = 2000
 
 	return {
@@ -27,6 +29,7 @@ export async function createComponent(api) {
 
 		data() {
 			return {
+				maxTargets: MAX_TARGETS,
 				loading: false,
 				loadGen: 0,
 				errored: false,
@@ -119,6 +122,9 @@ export async function createComponent(api) {
 					if (!ids.includes(id)) ids.push(id)
 				}
 				return ids
+			},
+			rolloutTargetLimitExceeded() {
+				return !this.rolloutAll && this.rolloutEffectiveTargetIds.length > MAX_TARGETS
 			},
 		},
 
@@ -254,9 +260,20 @@ export async function createComponent(api) {
 			},
 
 			// ---- rollout (register on clients) -----------------------
+			formatError(e) {
+				const message = formatApiError(e)
+				if ((e?.response?.status ?? e?.status) === 413) {
+					return `${message} ${this.$t("pkgmgr.targets_limit_scheduled", {
+						limit: MAX_TARGETS,
+					})}`
+				}
+				return message
+			},
+
 			// Load only the currently selected target type, and only when
 			// the rollout modal needs it. The pagination cap is always
-			// accompanied by a visible warning and free-text ID entry.
+			// accompanied by a visible warning; free-text IDs still count
+			// toward the same 500-target request ceiling.
 			async loadRolloutTargets() {
 				if (this.rolloutAll) return
 				const type = this.targetType
@@ -281,11 +298,15 @@ export async function createComponent(api) {
 						if (gen !== this.targetsGen || type !== this.targetType) return
 						const results = res?.results ?? res ?? []
 						rows = rows.concat(results)
-						if (!res?.next || !results.length) break
-						if (rows.length >= MAX_TARGETS) {
+						if (
+							rows.length > MAX_TARGETS ||
+							(res?.next &&
+								(rows.length >= MAX_TARGETS || !results.length))
+						) {
 							truncated = true
 							break
 						}
+						if (!res?.next || !results.length) break
 						offset += results.length
 					}
 					if (gen !== this.targetsGen || type !== this.targetType) return
@@ -295,7 +316,7 @@ export async function createComponent(api) {
 					this.targetsTruncated = truncated
 				} catch (e) {
 					if (gen !== this.targetsGen || type !== this.targetType) return
-					this.targetsError = formatApiError(e)
+					this.targetsError = this.formatError(e)
 				} finally {
 					if (gen === this.targetsGen) this.targetsLoading = false
 				}
@@ -353,6 +374,12 @@ export async function createComponent(api) {
 						this.rolloutMsg = this.$t("pkgmgr.error_no_targets")
 						return
 					}
+					if (targetIds.length > MAX_TARGETS) {
+						this.rolloutMsg = this.$t("pkgmgr.targets_limit_exceeded", {
+							limit: MAX_TARGETS,
+						})
+						return
+					}
 					if (this.targetType === "tag" && targetIds.length !== 1) {
 						this.rolloutMsg = this.$t("pkgmgr.target_tag_exactly_one")
 						return
@@ -369,7 +396,7 @@ export async function createComponent(api) {
 					})
 				} catch (e) {
 					this.rolloutOk = false
-					this.rolloutMsg = formatApiError(e)
+					this.rolloutMsg = this.formatError(e)
 					this.rolloutBusy = false
 					return
 				}
@@ -535,7 +562,7 @@ export async function createComponent(api) {
 										{{ $t('pkgmgr.target_tag_exactly_one') }}
 									</div>
 									<div v-if="targetsTruncated" class="alert alert-warning py-2">
-										{{ $t('pkgmgr.targets_truncated', { count: rolloutTargetOptions.length }) }}
+										{{ $t('pkgmgr.targets_truncated', { count: rolloutTargetOptions.length, limit: maxTargets }) }}
 									</div>
 									<div class="mb-2">
 										<label class="form-label">{{ $t('pkgmgr.target_ids_free') }}</label>
@@ -549,6 +576,9 @@ export async function createComponent(api) {
 										<div v-if="rolloutFreeTextParsed.invalid.length" class="invalid-feedback">
 											{{ $t('pkgmgr.target_ids_invalid') }}
 										</div>
+									</div>
+									<div v-if="rolloutTargetLimitExceeded" class="alert alert-warning py-2">
+										{{ $t('pkgmgr.targets_limit_exceeded', { limit: maxTargets }) }}
 									</div>
 								</template>
 								<p v-else class="text-muted">{{ $t('pkgmgr.repo_reregister_all_hint') }}</p>
