@@ -1,56 +1,140 @@
-# ocs-winget-v3
+# PkgMgr — unified package management for OCS Inventory v3
 
-Winget extension for **OCS Inventory 3.0** — inventory of winget packages and
-pending upgrades, deployment of winget packages, "upgrade all" per machine /
-tag / multi-tag, scheduled auto-upgrades via v3 automation, and a dashboard
-with missing-updates drill-down.
+**One extension, every package manager.** Inventory, deploy, update and
+automate software across a mixed-OS fleet from the native OCS v3 console —
+winget on Windows, apt / pacman / yay / flatpak / snap / dnf / pkg / Homebrew
+on Linux, FreeBSD and macOS.
 
-Layout:
+![OCS v3](https://img.shields.io/badge/OCS%20Inventory-3.x-blue)
+![Extension](https://img.shields.io/badge/type-v3%20extension-informational)
+![Tests](https://img.shields.io/badge/suite-460%2B%20fixture%20checks-success)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-```
-winget/               the extension (deployable as-is)
-  README.md           install / usage / permissions / limitations
-  backend/winget/     Django app (models, DRF API, services, mgmt commands,
-                      migrations, automation task, PowerShell scripts)
-  frontend/winget/    Vue module (plugin.js, components, locales en/fr/de)
-docs/
-  FINDINGS.md         Phase 0 recon note — verified against the actual v3
-                      sources; deviations from the original plan documented
-  AGENT.md            Windows-side behavior (collector, runner, packages)
-tests/
-  Test-WingetScripts.ps1   fixture-based tests for the PowerShell scripts
-vendor/               shallow clones of the v3 repos used for verification
-```
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" alt="PkgMgr dashboard: update-status buckets, provider split and top pending packages" width="880">
+</p>
+<p align="center"><i>Dashboard — machines bucketed by pending updates, split per package manager, top pending packages, drill-down to the affected machines.</i></p>
 
-## Quick verification on this machine
+## What it does
+
+| Capability | Details |
+|---|---|
+| 📦 **Inventory** | Installed packages and pending upgrades per machine, reported through the v3 Template system — no agent fork required |
+| 🚀 **Deploy** | Install, upgrade, reinstall and uninstall any package on a machine, a tag or a union of tags — all through the native v3 deployment engine |
+| ⬆️ **Update management** | One-click *upgrade all* per machine / tag / multi-tag, idempotent by design |
+| ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope, recurrence and e-mail notification |
+| 📊 **Analytics** | Dashboard with semantic update-status buckets (no updates → 50+), per-provider split, top pending packages — click a slice to drill down to the machines |
+| 🔎 **Search & deploy** | Real upstream search: Debian sources API, AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports and a cached Homebrew index — deploy straight from the results |
+| 🗂 **Repositories** | Roll out custom package repositories (apt / pacman / dnf / flatpak / winget) per machine or tag; existing client configurations are never touched unless you explicitly override |
+| 🧹 **Retention** | Automatic cleanup of jobs, generated deployment packages and stale inventory rows |
+| 🌐 **i18n** | English, French and German |
+
+## Providers
+
+| Provider | OS | Status | Search source |
+|---|---|---|---|
+| winget | Windows | stable | cached community index |
+| apt | Debian / Ubuntu | stable | Debian sources API |
+| pacman + yay | Arch | stable | AUR RPC |
+| flatpak | Linux | stable | Flathub |
+| snap | Linux | stable | Snap Store |
+| dnf | Fedora / RHEL | beta | src.fedoraproject.org |
+| pkg | FreeBSD | beta | FreeBSD ports |
+| brew | Linux (Linuxbrew) + macOS | beta | cached formulae.brew.sh index |
+
+Every provider can be disabled in Settings — its tabs and endpoints disappear.
+
+## Why it fits OCS v3
+
+OCS Inventory 3.x is a full rework — Django + DRF backend, Vue console, Dart
+agent, PostgreSQL. The v2 plugin system (hook.xml, PHP, Perl) is gone. PkgMgr
+is a **first-class v3 extension**: a self-contained folder with a Django
+backend app and a Vue frontend module, enrolled through the documented
+extension lifecycle. **No core file is modified.**
+
+- All installs and upgrades go through the v3 **deployment engine**
+  (Actions → Packages → Assignments → Results) — you keep notification,
+  download, execution and result reporting for free.
+- Inventory rides on the v3 **Template system** — the agent reports custom
+  sections without forking.
+- Scheduling uses **v3 Automated actions** — the successor of the v2
+  scheduledTasks plugin.
+
+## Screenshots
+
+| Search & deploy | Installed packages |
+|---|---|
+| <img src="docs/screenshots/search.png" width="420"> | <img src="docs/screenshots/drilldown.png" width="420"> |
+
+## Installation
 
 ```bash
-pwsh -NoProfile -File tests/Test-WingetScripts.ps1   # PowerShell fixture tests
-python3 -m py_compile winget/backend/winget/*.py     # backend syntax check
+git clone https://github.com/devilAPI/ocs-pkgmgr.git
+cd ocs-pkgmgr
+
+# copy the extension into your OCS backend's extensions dir
+cp -r pkgmgr/backend /opt/ocs-backend/extensions/pkgmgr-backend-staging
+# (or use the release tarball)
+./release.sh   # builds dist/ocs-pkgmgr-extension-<version>.tar.gz
 ```
 
-Backend unit tests (`winget/backend/winget/tests/test_services.py`) run
-inside the OCS v3 backend test environment: copy the extension into
-`extensions/`, `extensions install/enable winget`, then `pytest`.
+Enrollment follows the documented v3 extension lifecycle:
 
-## Status vs. acceptance criteria (§8 of the plan)
+```bash
+cd /opt/ocs-backend
+python manage.py extensions install pkgmgr    # register + enable
+python manage.py migrate                      # extension migrations
+python manage.py extensions enable pkgmgr
+```
 
-1. Extension installs/enables via the documented flow — implemented
-   (extension.json, migrations, `winget_setup`); **not yet exercised against a
-   live 3.0.0 server** in this environment.
-2. Machines with/without winget report correctly — collector implemented and
-   fixture-tested (exit 0, `winget_available: false` path covered).
-3. "Upgrade all" creates packages via the deployment engine, closes only
-   flagged processes, result semantics mapped — implemented; unit tests for
-   package/action/Result creation included.
-4. Tag and multi-tag unions with snapshotted targets — implemented and unit
-   tested (dedup, snapshot at trigger time).
-5. Dashboard pie + drill-down to machines with counts — implemented
-   (apexcharts `dataPointSelection`).
-6. Search & deploy by ID, idempotent re-runs — implemented (local index +
-   free-text ID; runner idempotency fixture-tested).
-7. Scheduled auto-update via v3 automation — implemented (runtime task
-   registration + Scheduler row sync; see FINDINGS (d)).
-8. en/fr/de translations complete (verified key-parity); routes/endpoints
-   permission-gated; removal: `extensions uninstall` drops the extension data
-   (FK cascades purge per-machine rows).
+The console picks up the **PkgMgr** menu entry automatically. Full install,
+permission and usage documentation: [`pkgmgr/README.md`](pkgmgr/README.md).
+
+> ⚠️ Requires OCS Inventory **3.x**. It does not work on 2.x, and v2 plugins
+> do not exist in v3 — see the compatibility statement in the README.
+
+## Security
+
+- Every value that reaches an agent-executed command line is
+  whitelist-validated at **both** the API and the command-builder layer —
+  no shell metacharacters can pass.
+- Repository definitions are validated server-side (http(s) URLs only, no
+  control characters); a client's existing configuration is **never
+  overwritten** unless an explicit override flag is set — and foreign
+  configurations are never touched at all.
+- Agent-reported data is validated at ingestion; a compromised agent cannot
+  pollute the searchable catalog.
+- Authorization follows the extension's Django model permissions. Read the
+  scope note in the README before granting them to non-admins.
+
+## Tests
+
+```bash
+bash tests/test-pkgmgr-linux.sh     # provider scripts   (225 checks)
+bash tests/test-pkgmgr-repos.sh    # repo registration  (103 checks)
+bash tests/test-pkgmgr-macos.sh    # brew runner        (108 checks)
+bash tests/test-pkgmgr-win.ps1      # winget runner      ( 74 checks)
+# backend (against a running OCS server):
+python -m pytest extensions/pkgmgr -q
+```
+
+All suites are fixture-based — no root, no VM, no live package manager needed.
+
+## Repository layout
+
+```
+pkgmgr/                the extension (deployable as-is)
+  README.md            full install / usage / permissions documentation
+  backend/pkgmgr/      Django app (models, DRF API, services, migrations,
+                       automation, collectors/runners for every OS)
+  frontend/pkgmgr/     Vue module (components, locales en/fr/de)
+tests/                 fixture-based test suites (bash + PowerShell)
+docs/                  design notes, agent-side behavior, deployment
+AGENTS.md              conventions for (AI) contributors
+release.sh             build the release tarball
+```
+
+## License
+
+[MIT](LICENSE) — see the license file for details. Not affiliated with the
+OCS Inventory NG project; this is an independent community extension for it.

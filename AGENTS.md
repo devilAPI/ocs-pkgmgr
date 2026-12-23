@@ -7,7 +7,7 @@ Never modify OCS core — everything is extension code.
 
 **A second agent works on a DIFFERENT extension (windows-update) in its own
 repo against the same test rig.** The shared-rig rules that keep the two
-extensions from stepping on each other live in `/home/felix/ocs-test/RIG.md`
+extensions from stepping on each other live in `RIG.md (shared test-rig protocol, kept outside this repo)`
 — read that file too. Short version: stay inside the pkgmgr namespace
 (`extensions/pkgmgr/`, `public/extensions/pkgmgr/`, `PkgMgr ...` package
 names, `pkgmgr` client folders, `pkgmgr_*` DB tables), never touch the other
@@ -30,7 +30,7 @@ bash tests/test-pkgmgr-repos.sh       # repo registration (103; pwsh adds win ch
 bash tests/test-pkgmgr-macos.sh       # brew/macos runner (108)
 bash tests/test-pkgmgr-win.ps1         # winget runner (74; needs pwsh)
 # backend, on the rig:
-ssh root@192.168.122.50 "source /root/env.sh && cd /opt/ocs-backend && /opt/venv/bin/python -m pytest extensions/pkgmgr -q"
+ssh root@<ocs-server> "source /root/env.sh && cd /opt/ocs-backend && /opt/venv/bin/python -m pytest extensions/pkgmgr -q"
 ```
 
 Conventions that matter:

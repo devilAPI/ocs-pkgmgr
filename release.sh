@@ -23,5 +23,5 @@ build() {
     tar tzf "$out" | head -5 || true
 }
 
-build winget docs/AGENT.md docs/FINDINGS.md docs/DEPLOY.md
+
 build pkgmgr
