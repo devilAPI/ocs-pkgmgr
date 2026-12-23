@@ -145,6 +145,21 @@ class WingetJobSerializer(serializers.ModelSerializer):
 
 
 class WingetSettingsSerializer(serializers.ModelSerializer):
+    def validate_log_retention_days(self, value):
+        if value is None or value < 1:
+            raise serializers.ValidationError("log retention must be at least 1 day")
+        return value
+
+    def validate_close_grace_period(self, value):
+        if value is None or value < 0:
+            raise serializers.ValidationError("close grace period cannot be negative")
+        return value
+
+    def validate_index_refresh_interval_hours(self, value):
+        if value is None or value < 1:
+            raise serializers.ValidationError("index refresh interval must be at least 1 hour")
+        return value
+
     class Meta:
         model = WingetSettings
         fields = [

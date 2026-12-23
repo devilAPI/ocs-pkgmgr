@@ -123,9 +123,11 @@ agent scripts.
 - Every winget invocation (collector and runner) is bounded by a timeout
   (`Start-Process` + `WaitForExit`, kill on expiry; exit code 124 -> failure
   with a clear log message). The runner purges its action logs older than
-  `log_retention_days`.
+  `log_retention_days` (validated >= 1 server-side; negative values are
+  rejected, and the runner params carry ValidateRange bounds).
 - The automation task builds packages in chunks of 500 targets, calls the
   stale-row prune, and marks only the failing chunk's job failed - it never
   raises into the scheduler.
-- The runner script stored per job is deduplicated by content hash, so media
-  storage does not grow with every job.
+- Each generated package owns its runner script file entry (no sharing:
+  the core deletes a package's files with it); entries orphaned by failed
+  builds are garbage-collected on the next job, so media stays bounded.

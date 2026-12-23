@@ -33,10 +33,12 @@ param(
 
     [string]$CloseProcesses = '',
 
+    [ValidateRange(0, 3600)]
     [int]$CloseGracePeriodSeconds = 30,
 
     [int]$TimeoutSeconds = 1800,
 
+    [ValidateRange(1, 3650)]
     [int]$LogRetentionDays = 30,
 
     [ValidateSet('Error', 'Warning', 'Info')]

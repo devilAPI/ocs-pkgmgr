@@ -1,10 +1,10 @@
 """DRF endpoints for the winget extension, mounted at /api/winget/."""
 
 import functools
-import hashlib
 import json
 import logging
 import mimetypes
+from datetime import timedelta
 from pathlib import Path
 
 from asset.asset_group.models import AssetGroup
@@ -56,23 +56,28 @@ def _package_dir():
 
 
 def _store_script(file_name, linked_model="DeploymentAction"):
-    """Create (or reuse) a FileManager entry holding a shipped script.
+    """Create a FileManager entry holding a shipped script (one per package).
 
-    Reuses an existing entry whose stored content is byte-identical, so
-    repeated job creation does not grow the media directory indefinitely.
+    Entries are NOT reused across packages: DeploymentAction.file is
+    on_delete=CASCADE, so deleting one package would delete the shared
+    entry and break every other not-yet-downloaded package. Instead,
+    orphaned entries (from failed builds, not referenced by any action)
+    are garbage-collected here, keeping media storage bounded.
     """
+    # GC: same-name entries no action references anymore (older than 1h,
+    # so a just-created entry of an in-flight transaction is never touched)
+    from deployment.action.models import DeploymentAction
+
+    cutoff = timezone.now() - timedelta(hours=1)
+    orphans = FileManager.objects.filter(
+        name=file_name, linked_model=linked_model, created_at__lt=cutoff
+    ).exclude(id__in=DeploymentAction.objects.values_list("file_id", flat=True))
+    deleted, _ = orphans.delete()
+    if deleted:
+        logger.info("winget: collected %d orphaned %s file entries", deleted, file_name)
+
     source = _package_dir() / "scripts" / file_name
     content = source.read_bytes()
-    digest = hashlib.md5(content).hexdigest()  # content identity only
-    for fm in (
-        FileManager.objects.filter(name=file_name, linked_model=linked_model)
-        .order_by("-id")[:20]
-    ):
-        try:
-            if fm.file and hashlib.md5(fm.file.read()).hexdigest() == digest:
-                return fm
-        except Exception:
-            logger.warning("winget: could not read stored file %s", fm.id)
     fm = FileManager.objects.create(
         name=file_name,
         filesize=len(content),

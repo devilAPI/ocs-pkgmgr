@@ -244,10 +244,14 @@ function Invoke-WingetScan {
             $upgrades = Convert-WingetUpgrade -Lines @($upRes.Output | ForEach-Object { "$_" })
         } elseif ($upRes.Code -eq 124) {
             # timeout: treat as failed scan (empty result set), keep going
-            $errorText = "$(@($upRes.Output)[0])"
+            if ($errorText) { $errorText = "$errorText; " }
+            $errorText += "$(@($upRes.Output)[0])"
         } else {
             # exit code 0xffff already-up-to-date is not an error; others noted
-            if ($upRes.Code -ne -1) { $errorText = "winget upgrade exit $($upRes.Code)" }
+            if ($upRes.Code -ne -1) {
+                if ($errorText) { $errorText = "$errorText; " }
+                $errorText += "winget upgrade exit $($upRes.Code)"
+            }
         }
     } catch { $errorText = "winget upgrade failed: $($_.Exception.Message)" }
 
