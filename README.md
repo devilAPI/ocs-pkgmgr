@@ -1,14 +1,20 @@
-# PkgMgr — unified package management for OCS Inventory v3
+<h1 align="center">PkgMgr</h1>
 
-**One extension, every package manager.** Inventory, deploy, update and
-automate software across a mixed-OS fleet from the native OCS v3 console —
-winget on Windows, apt / pacman / yay / flatpak / snap / dnf / pkg / Homebrew
-on Linux, FreeBSD and macOS.
+<h3 align="center">Unified package management for OCS Inventory v3</h3>
 
-![OCS v3](https://img.shields.io/badge/OCS%20Inventory-3.x-blue)
-![Extension](https://img.shields.io/badge/type-v3%20extension-informational)
-![Tests](https://img.shields.io/badge/suite-500%2B%20fixture%20checks-success)
-![License](https://img.shields.io/badge/license-MIT-green)
+<p align="center">
+  <strong>One extension, every package manager.</strong><br>
+  Inventory, deploy, update and automate software across a mixed-OS fleet
+  from the native OCS v3 console — winget on Windows, apt / pacman / yay /
+  flatpak / snap / dnf / pkg / Homebrew on Linux, FreeBSD and macOS.
+</p>
+
+<p align="center">
+  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/OCS%20Inventory-3.x-blue" alt="OCS v3"></a>
+  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/type-v3%20extension-informational" alt="v3 extension"></a>
+  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-500%2B%20fixture%20checks-success" alt="tests"></a>
+  <a href="https://github.com/devilAPI/ocs-pkgmgr/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="license"></a>
+</p>
 
 <p align="center">
   <img src="docs/screenshots/dashboard.png" alt="PkgMgr dashboard: update-status buckets, provider split and top pending packages" width="880">
