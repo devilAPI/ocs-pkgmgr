@@ -5,10 +5,9 @@ export async function createComponent(api) {
 		"/extensions/pkgmgr/lib/format.js"
 	)
 
-	// safety cap for the target pagination loop; beyond this the list is
-	// truncated WITH a visible warning and free-text ID entry instead of
-	// silently dropping targets
-	const MAX_TARGETS = 2000
+	// Same synchronous manual-job ceiling as the backend. Larger fleets
+	// must use scheduled automation rather than a manual job/request.
+	const MAX_TARGETS = 500
 
 	return {
 		name: "PkgJobModal",
@@ -18,6 +17,14 @@ export async function createComponent(api) {
 		props: {
 			// 'upgrade_all' | 'install' | 'upgrade' | 'uninstall' | 'reinstall'
 			type: { type: String, required: true },
+			// create uses the normal target editor; retry derives its targets
+			// exclusively from the selected job's currently failed Results.
+			mode: {
+				type: String,
+				default: "create",
+				validator: (value) => ["create", "retry"].includes(value),
+			},
+			retryJobId: { type: [Number, String], default: null },
 			packageId: { type: String, default: "" },
 			// provider the package belongs to (guides the runner's manager
 			// resolution); empty = auto-detect on the machine
@@ -33,11 +40,12 @@ export async function createComponent(api) {
 		data() {
 			return {
 				visible: false,
-				// "targets" (pick targets + review) -> "review" (confirm)
+				maxTargets: MAX_TARGETS,
+				// "targets" (pick/review targets) -> "review" (confirm)
 				step: "targets",
 				loading: false,
-				// which request is in flight ("" | "targets" | "preview" | "create");
-				// doubles as the duplicate-submit guard
+				// which request is in flight ("" | "targets" | "preview" |
+				// "create" | "retry"); doubles as the duplicate-submit guard
 				busyAction: "",
 				errored: false,
 				errormsg: null,
@@ -66,7 +74,13 @@ export async function createComponent(api) {
 		},
 
 		computed: {
+			isRetry() {
+				return this.mode === "retry"
+			},
 			title() {
+				if (this.isRetry) {
+					return this.$t("pkgmgr.retry_job_title", { id: this.retryJobId })
+				}
 				if (this.type === "upgrade_all") return this.$t("pkgmgr.upgrade_all")
 				if (this.type === "install") return this.$t("pkgmgr.install_package")
 				if (this.type === "uninstall") return this.$t("pkgmgr.uninstall_package")
@@ -114,6 +128,9 @@ export async function createComponent(api) {
 				}
 				return ids
 			},
+			targetLimitExceeded() {
+				return !this.isRetry && this.effectiveTargetIds.length > MAX_TARGETS
+			},
 			previewCloseProcesses() {
 				return this.preview?.close_processes || []
 			},
@@ -145,6 +162,16 @@ export async function createComponent(api) {
 				}
 				return entries.filter((e) => e.processes.length)
 			},
+			showPreviewByOs() {
+				if (!this.previewByOs.length) return false
+				// Retry review always shows the authoritative per-OS map,
+				// even when its union fits on one OS line.
+				return (
+					this.isRetry ||
+					this.previewByOs.length > 1 ||
+					!this.previewCloseProcesses.length
+				)
+			},
 		},
 
 		watch: {
@@ -165,6 +192,9 @@ export async function createComponent(api) {
 			freeTextIds() {
 				this.invalidatePreview()
 			},
+			retryJobId() {
+				if (this.isRetry) this.invalidatePreview()
+			},
 		},
 
 		methods: {
@@ -184,6 +214,13 @@ export async function createComponent(api) {
 				this.freeTextIds = ""
 				this.targetsTruncated = false
 				this.fixedTargetError = null
+				if (this.isRetry) {
+					// Retry targets come only from retry-preview. Do not fire
+					// target-list requests or expose the normal target editor.
+					this.targetType = "machine"
+					this.targetIds = []
+					return
+				}
 				if (this.fixedTarget) {
 					this.targetType = this.fixedTarget.type
 					const normalized = this.normalizeFixedTargetIds(this.fixedTarget.ids)
@@ -210,6 +247,9 @@ export async function createComponent(api) {
 			// machine and multi_tag may contain several IDs.
 			targetCountError(ids) {
 				if (!ids.length) return this.$t("pkgmgr.error_no_targets")
+				if (ids.length > MAX_TARGETS) {
+					return this.$t("pkgmgr.targets_limit_exceeded", { limit: MAX_TARGETS })
+				}
 				if (this.targetType === "tag" && ids.length !== 1) {
 					return this.$t("pkgmgr.target_tag_exactly_one")
 				}
@@ -221,6 +261,16 @@ export async function createComponent(api) {
 			// the API. Only safe positive integers are valid target IDs.
 			normalizeFixedTargetIds(value) {
 				return normalizePositiveIds(value)
+			},
+
+			formatError(e) {
+				const message = formatApiError(e)
+				if ((e?.response?.status ?? e?.status) === 413) {
+					return `${message} ${this.$t("pkgmgr.targets_limit_scheduled", {
+						limit: MAX_TARGETS,
+					})}`
+				}
+				return message
 			},
 
 			invalidatePreview() {
@@ -235,7 +285,7 @@ export async function createComponent(api) {
 				this.previewRequest = null
 				// ignore a preview response that arrives after this reset
 				this.previewGen++
-				if (this.busyAction === "preview") {
+				if (["preview", "retry"].includes(this.busyAction)) {
 					this.busyAction = ""
 					this.loading = false
 				}
@@ -260,7 +310,7 @@ export async function createComponent(api) {
 			// lazy: only the list for the current target type is fetched,
 			// and only once per modal instance
 			async loadTargets() {
-				if (this.fixedTarget) return
+				if (this.fixedTarget || this.isRetry) return
 				const type = this.targetType
 				const key = type === "machine" ? "assets" : "groups"
 				// Increment even for a cached list: this invalidates any
@@ -292,11 +342,15 @@ export async function createComponent(api) {
 						if (gen !== this.targetsGen || type !== this.targetType) return
 						const results = res?.results ?? res ?? []
 						rows = rows.concat(results)
-						if (!res?.next || !results.length) break
-						if (rows.length >= MAX_TARGETS) {
+						if (
+							rows.length > MAX_TARGETS ||
+							(res?.next &&
+								(rows.length >= MAX_TARGETS || !results.length))
+						) {
 							truncated = true
 							break
 						}
+						if (!res?.next || !results.length) break
 						offset += results.length
 					}
 					if (gen !== this.targetsGen || type !== this.targetType) return
@@ -309,10 +363,50 @@ export async function createComponent(api) {
 					this.targetsTruncated = truncated
 				} catch (e) {
 					if (gen !== this.targetsGen || type !== this.targetType) return
-					this.errormsg = formatApiError(e)
+					this.errormsg = this.formatError(e)
 					this.errored = true
 				} finally {
 					if (gen === this.targetsGen) {
+						this.busyAction = ""
+						this.loading = false
+					}
+				}
+			},
+
+			// Retry step 1: the server derives currently failed assets from
+			// the selected job. No target IDs or other created-job fields are
+			// accepted from the browser, and this endpoint creates nothing.
+			async reviewRetry() {
+				if (this.busyAction) return
+				this.errored = false
+				this.errormsg = null
+				const normalized = normalizePositiveIds(this.retryJobId)
+				if (normalized.invalid.length || normalized.ids.length !== 1) {
+					this.errormsg = this.$t("pkgmgr.retry_job_invalid")
+					this.errored = true
+					return
+				}
+				const request = { jobId: normalized.ids[0] }
+				const gen = ++this.previewGen
+				this.step = "targets"
+				this.preview = null
+				this.previewRequest = null
+				this.busyAction = "preview"
+				this.loading = true
+				try {
+					const preview = await this.$api.generic.post(
+						`/pkgmgr/jobs/${request.jobId}/retry-preview/`
+					)
+					if (gen !== this.previewGen) return
+					this.previewRequest = request
+					this.preview = preview
+					this.step = "review"
+				} catch (e) {
+					if (gen !== this.previewGen) return
+					this.errormsg = this.formatError(e)
+					this.errored = true
+				} finally {
+					if (gen === this.previewGen) {
 						this.busyAction = ""
 						this.loading = false
 					}
@@ -323,6 +417,7 @@ export async function createComponent(api) {
 			// preview resolves the targets and computes the exact list of
 			// processes that would be closed.
 			async review() {
+				if (this.isRetry) return this.reviewRetry()
 				if (this.busyAction) return
 				if (this.fixedTargetError) {
 					this.errormsg = this.fixedTargetError
@@ -366,8 +461,60 @@ export async function createComponent(api) {
 					this.step = "review"
 				} catch (e) {
 					if (gen !== this.previewGen) return
-					this.errormsg = formatApiError(e)
+					this.errormsg = this.formatError(e)
 					this.errored = true
+				} finally {
+					if (gen === this.previewGen) {
+						this.busyAction = ""
+						this.loading = false
+					}
+				}
+			},
+
+			// Retry step 2: confirm only the server-computed values from the
+			// reviewed snapshot. Target selection remains server-side.
+			async confirmRetry() {
+				if (this.busyAction) return
+				if (
+					!this.preview ||
+					!Number.isSafeInteger(this.previewRequest?.jobId) ||
+					this.step !== "review"
+				) {
+					this.backToTargets()
+					return
+				}
+				const request = this.previewRequest
+				const preview = this.preview
+				const gen = this.previewGen
+				this.busyAction = "retry"
+				this.loading = true
+				this.errored = false
+				this.errormsg = null
+				try {
+					const createdJob = await this.$api.generic.post(
+						`/pkgmgr/jobs/${request.jobId}/retry/`,
+						{
+							confirmed_asset_ids: preview.asset_ids ?? [],
+							confirmed_close_processes: preview.close_processes ?? [],
+							confirmed_close_processes_by_os: preview.close_processes_by_os ?? {},
+						}
+					)
+					if (gen !== this.previewGen) return
+					this.createdJob = createdJob
+					this.visible = false
+					this.$emit("retry-confirmed", createdJob)
+				} catch (e) {
+					if (gen !== this.previewGen) return
+					if ((e?.response?.status ?? e?.status) === 409) {
+						// The failed set or process map changed. Force a new
+						// server preview; never fall back to direct retry.
+						this.backToTargets()
+						this.errormsg = this.$t("pkgmgr.error_preview_stale")
+						this.errored = true
+					} else {
+						this.errormsg = this.formatError(e)
+						this.errored = true
+					}
 				} finally {
 					if (gen === this.previewGen) {
 						this.busyAction = ""
@@ -381,6 +528,7 @@ export async function createComponent(api) {
 			// answers 409 when any of them is stale/mismatched - then a
 			// fresh review is required.
 			async confirm() {
+				if (this.isRetry) return this.confirmRetry()
 				if (this.busyAction) return
 				if (this.fixedTargetError) {
 					this.errormsg = this.fixedTargetError
@@ -414,7 +562,7 @@ export async function createComponent(api) {
 						this.errormsg = this.$t("pkgmgr.error_preview_stale")
 						this.errored = true
 					} else {
-						this.errormsg = formatApiError(e)
+						this.errormsg = this.formatError(e)
 						this.errored = true
 					}
 				} finally {
@@ -441,6 +589,10 @@ export async function createComponent(api) {
 							<!-- step 1: pick targets; close processes are only
 								 stated after the authoritative server preview -->
 							<template v-if="step === 'targets'">
+								<p v-if="isRetry" class="text-muted">
+									{{ $t('pkgmgr.retry_targets_hint', { id: retryJobId }) }}
+								</p>
+								<template v-else>
 								<p v-if="fixedTarget" class="text-muted">
 									{{ $t('pkgmgr.target_fixed', { type: $t('pkgmgr.target_' + fixedTarget.type), ids: targetIds.join(', ') }) }}
 								</p>
@@ -476,7 +628,7 @@ export async function createComponent(api) {
 										</div>
 									</div>
 									<div v-if="targetsTruncated" class="alert alert-warning py-2">
-										{{ $t('pkgmgr.targets_truncated', { count: currentTargetOptions.length }) }}
+										{{ $t('pkgmgr.targets_truncated', { count: currentTargetOptions.length, limit: maxTargets }) }}
 									</div>
 									<div class="mb-2">
 										<label class="form-label">{{ $t('pkgmgr.target_ids_free') }}</label>
@@ -491,13 +643,17 @@ export async function createComponent(api) {
 											{{ $t('pkgmgr.target_ids_invalid') }}
 										</div>
 									</div>
+									<div v-if="targetLimitExceeded" class="alert alert-warning py-2">
+										{{ $t('pkgmgr.targets_limit_exceeded', { limit: maxTargets }) }}
+									</div>
+								</template>
 								</template>
 							</template>
 
 							<!-- step 2: review the server preview, then confirm -->
 							<template v-else-if="preview">
 								<p>
-									<strong>{{ $t('pkgmgr.preview_targets', { count: previewTargetCount }) }}</strong>
+									<strong>{{ $t(isRetry ? 'pkgmgr.retry_preview_targets' : 'pkgmgr.preview_targets', { count: previewTargetCount }) }}</strong>
 								</p>
 								<div v-if="previewCloseProcesses.length">
 									<p class="mb-1"><strong>{{ $t('pkgmgr.close_processes_confirm') }}</strong></p>
@@ -508,7 +664,7 @@ export async function createComponent(api) {
 								<p v-if="!previewCloseProcesses.length && !previewByOs.length" class="text-muted">
 									{{ $t('pkgmgr.preview_no_processes') }}
 								</p>
-								<div v-if="previewByOs.length > 1 || (previewByOs.length === 1 && !previewCloseProcesses.length)">
+								<div v-if="showPreviewByOs">
 									<p class="mb-1"><strong>{{ $t('pkgmgr.preview_close_by_os') }}</strong></p>
 									<ul class="mb-2">
 										<li v-for="g in previewByOs" :key="g.os">
@@ -516,10 +672,10 @@ export async function createComponent(api) {
 										</li>
 									</ul>
 								</div>
-								<p class="text-muted small">{{ $t('pkgmgr.review_hint') }}</p>
+								<p class="text-muted small">{{ $t(isRetry ? 'pkgmgr.retry_review_hint' : 'pkgmgr.review_hint') }}</p>
 							</template>
 
-							<p v-if="step === 'targets'" class="text-muted small">{{ $t('pkgmgr.job_modal_hint') }}</p>
+							<p v-if="step === 'targets' && !isRetry" class="text-muted small">{{ $t('pkgmgr.job_modal_hint') }}</p>
 						</div>
 						<div class="modal-footer">
 							<Loader v-if="loading" />
@@ -528,7 +684,7 @@ export async function createComponent(api) {
 									{{ $t('pkgmgr.cancel') }}
 								</button>
 								<button class="btn btn-primary" :disabled="loading" @click="review">
-									{{ $t('pkgmgr.review') }}
+									{{ $t(isRetry ? 'pkgmgr.retry_review' : 'pkgmgr.review') }}
 								</button>
 							</template>
 							<template v-else>
@@ -536,7 +692,7 @@ export async function createComponent(api) {
 									{{ $t('pkgmgr.back') }}
 								</button>
 								<button class="btn btn-primary" :disabled="loading" @click="confirm">
-									{{ $t('pkgmgr.confirm') }}
+									{{ $t(isRetry ? 'pkgmgr.retry_confirm' : 'pkgmgr.confirm') }}
 								</button>
 							</template>
 						</div>

@@ -199,7 +199,7 @@
     "preview_no_processes": "No processes will be closed.",
     "preview_close_by_os": "Processes to close, per OS:",
     "error_preview_stale": "The job no longer matches the reviewed preview (targets or processes changed). Please review again.",
-    "targets_truncated": "Only the first {count} targets are listed. Enter additional IDs manually below.",
+    "targets_truncated": "Only the first {count} targets are listed. Manual jobs allow up to {limit} targets; use scheduled automation for larger fleets.",
     "target_ids_free": "Or enter target IDs directly (comma-separated)",
     "target_ids_invalid": "Every target ID must be a positive integer no larger than Number.MAX_SAFE_INTEGER.",
     "target_fixed": "Target: {type} – ID(s): {ids}",
@@ -211,7 +211,16 @@
     "machine_states_title": "Package manager status per provider",
     "automation_load_failed": "Automation status could not be loaded: {error}",
     "schedule_scope_machine": "Machines",
-    "repo_no_managers": "No repository-capable provider is enabled."
+    "repo_no_managers": "No repository-capable provider is enabled.",
+    "retry_job_title": "Retry job #{id}",
+    "retry_job_invalid": "The selected job has an invalid ID. Close this dialog and start the retry again from the job list.",
+    "retry_targets_hint": "Only assets that currently failed in job #{id} are included. Target editing is disabled; review the server-generated count and close-process list.",
+    "retry_review": "Review failed targets",
+    "retry_preview_targets": "{count} currently failed machine(s) will be retried.",
+    "retry_review_hint": "Check the failed targets and exact processes that will be closed, then confirm to create the retry job.",
+    "retry_confirm": "Confirm retry",
+    "targets_limit_exceeded": "Manual jobs are limited to {limit} targets. Reduce the selection or use scheduled automation for larger fleets.",
+    "targets_limit_scheduled": "Use scheduled automation for larger fleets (manual limit: {limit} targets)."
   },
   "category.Package managers": "Package managers"
 }
