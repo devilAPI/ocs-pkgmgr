@@ -53,7 +53,23 @@ export async function createComponent(api) {
 			// prop is ignored by vue3-apexcharts), so each pie gets its own
 			// computed options carrying the label array
 			machinesPieOptions() {
-				return { ...this.pieOptions, labels: this.machinesLabels }
+				// semantic colors, one distinct color per bucket: green (no
+				// updates) over yellow to red (50+) - the default palette
+				// repeats and made "No updates needed" and "50+ updates"
+				// the same color
+				const bucketColors = [
+					"#28a745", // no_updates - green
+					"#17a2b8", // < 5      - teal
+					"#ffc107", // < 10     - yellow
+					"#fd7e14", // < 20     - orange
+					"#e8590c", // < 50     - deep orange
+					"#dc3545", // 50+      - red
+				]
+				return {
+					...this.pieOptions,
+					labels: this.machinesLabels,
+					colors: bucketColors,
+				}
 			},
 			managerPieOptions() {
 				return { ...this.pieOptions, labels: this.managerLabels }
