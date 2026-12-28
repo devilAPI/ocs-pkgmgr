@@ -103,6 +103,22 @@ if (-not $StateDir) {
 }
 $script:LogFile = $null
 
+function ConvertTo-AclSid {
+    # Resolve an IdentityReference or owner to its locale-independent SID
+    # string. Localized group names ("VORDEFINIERT\Administratoren",
+    # "BUILTIN\Users", ...) differ per Windows language and must never be
+    # matched as text; untranslatable references fall back to raw text.
+    param($Reference)
+    try {
+        if ($Reference -is [Security.Principal.SecurityIdentifier]) {
+            return "$Reference"
+        }
+        return "$($Reference.Translate([Security.Principal.SecurityIdentifier]))"
+    } catch {
+        return "$Reference"
+    }
+}
+
 function Initialize-Logging {
     # Best-effort secure log setup. Any failure disables file logging
     # (console-error fallback) - logging must never break the script.
@@ -122,10 +138,13 @@ function Initialize-Logging {
                     [Security.AccessControl.FileSystemRights]::FullControl
                 $unsafe = $false
                 foreach ($rule in $acl.Access) {
-                    $identity = "$($rule.IdentityReference)"
+                    # SID match only: Everyone S-1-1-0, Users S-1-5-32-545,
+                    # Authenticated Users S-1-5-11 - localized group names
+                    # differ per Windows language and must never be matched.
+                    $ruleSid = ConvertTo-AclSid -Reference $rule.IdentityReference
                     if ($rule.AccessControlType -eq 'Allow' -and
                         ($rule.FileSystemRights -band $writeRights) -ne 0 -and
-                        $identity -match 'Everyone|BUILTIN\\Users|Authenticated Users') {
+                        $ruleSid -match '^(S-1-1-0|S-1-5-32-545|S-1-5-11)$') {
                         $unsafe = $true
                         break
                     }

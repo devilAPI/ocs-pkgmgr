@@ -515,6 +515,22 @@ function Invoke-BrewScan {
     }
 }
 
+function ConvertTo-AclSid {
+    # Resolve an IdentityReference or owner to its locale-independent SID
+    # string. Localized group names ("VORDEFINIERT\Administratoren",
+    # "BUILTIN\Users", ...) differ per Windows language and must never be
+    # matched as text; untranslatable references fall back to raw text.
+    param($Reference)
+    try {
+        if ($Reference -is [Security.Principal.SecurityIdentifier]) {
+            return "$Reference"
+        }
+        return "$($Reference.Translate([Security.Principal.SecurityIdentifier]))"
+    } catch {
+        return "$Reference"
+    }
+}
+
 function Test-SecureDirectory {
     # Same contract as the winget collector: the cache is only read from and
     # written to a directory that is not a reparse point, is owned by a
@@ -530,16 +546,24 @@ function Test-SecureDirectory {
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
         if ($env:OS -eq 'Windows_NT') {
             $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
-            $current = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-            if ($acl.Owner -ne $current -and $acl.Owner -notmatch 'Administrators|SYSTEM') { return $false }
+            # Locale-independent ownership proof via well-known SIDs:
+            # S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators). Matching the
+            # localized group NAME fails on non-English Windows and falsely
+            # refuses a perfectly hardened directory.
+            $currentSid = "$([Security.Principal.WindowsIdentity]::GetCurrent().User)"
+            $ownerSid = ConvertTo-AclSid -Reference $acl.Owner
+            if ($ownerSid -ne $currentSid -and $ownerSid -notmatch '^(S-1-5-18|S-1-5-32-544)$') { return $false }
             $writeRights = [Security.AccessControl.FileSystemRights]::Write -bor
                 [Security.AccessControl.FileSystemRights]::Modify -bor
                 [Security.AccessControl.FileSystemRights]::FullControl
             foreach ($rule in $acl.Access) {
-                $identity = "$($rule.IdentityReference)"
+                # SID match only: Everyone S-1-1-0, Users S-1-5-32-545,
+                # Authenticated Users S-1-5-11. Name matching misses localized
+                # groups (e.g. "VORDEFINIERT\Benutzer") on non-English systems.
+                $ruleSid = ConvertTo-AclSid -Reference $rule.IdentityReference
                 if ($rule.AccessControlType -eq 'Allow' -and
                     ($rule.FileSystemRights -band $writeRights) -ne 0 -and
-                    $identity -match 'Everyone|BUILTIN\\Users|Authenticated Users') {
+                    $ruleSid -match '^(S-1-1-0|S-1-5-32-545|S-1-5-11)$') {
                     return $false
                 }
             }
