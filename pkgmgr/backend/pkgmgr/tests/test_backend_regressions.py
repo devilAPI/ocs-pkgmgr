@@ -488,7 +488,7 @@ def test_machine_scope_automation_creates_only_scoped_per_manager_job(assets, mo
         )
     monkeypatch.setattr(ingestion, "ingest_all_stale", lambda *args, **kwargs: 0)
     monkeypatch.setattr(ingestion, "prune_stale", lambda *args, **kwargs: 0)
-    monkeypatch.setattr(services, "runner_entries_for", lambda ids, manager="": {"LIN": None})
+    monkeypatch.setattr(services, "runner_entries_for", lambda ids, manager="", groups=None: {"LIN": None})
     monkeypatch.setattr(
         cleanup,
         "cleanup_packages",
