@@ -6,6 +6,9 @@ export async function createComponent(api) {
 	const updateCheckMod = await api.importModule(
 		"/extensions/pkgmgr/lib/updateCheck.js"
 	)
+	const { CONSOLE_VERSION } = await api.importModule(
+		"/extensions/pkgmgr/lib/version.js"
+	)
 
 	const ALL_MANAGERS = [
 		"winget",
@@ -41,6 +44,7 @@ export async function createComponent(api) {
 				automationMsg: null,
 				automationOk: false,
 				// version + manual update check (diagnoses a silent notice)
+				consoleVersion: CONSOLE_VERSION,
 				checkingUpdate: false,
 				latestRelease: null,
 				updateChecked: false,
@@ -71,10 +75,37 @@ export async function createComponent(api) {
 			// Version card: spoken status for the manual update check. A failed
 			// lookup says so instead of silently showing nothing, which is what
 			// made a silent dashboard notice impossible to diagnose.
+			backendVersion() {
+				return String(this.settings.installed_version || "")
+			},
+			// A deployment that copied the files but never restarted the
+			// application server still serves the previous Python code, so the
+			// backend reports no version (or an older one) while the console
+			// already runs the new build. Name that condition instead of
+			// showing a bare "unknown".
+			backendVersionMissing() {
+				return !this.backendVersion
+			},
+			versionMismatch() {
+				return Boolean(
+					this.backendVersion && this.backendVersion !== String(this.consoleVersion || "")
+				)
+			},
 			updateInfoMessage() {
+				if (this.backendVersionMissing) {
+					return this.$t("pkgmgr.version_backend_missing", {
+						console: this.consoleVersion,
+					})
+				}
+				if (this.versionMismatch) {
+					return this.$t("pkgmgr.version_mismatch", {
+						backend: this.backendVersion,
+						console: this.consoleVersion,
+					})
+				}
 				if (!this.updateChecked || this.checkingUpdate) return ""
 				if (!this.latestRelease) return this.$t("pkgmgr.version_check_failed")
-				const installed = String(this.settings.installed_version || "")
+				const installed = this.backendVersion
 				if (!installed) return this.$t("pkgmgr.version_unknown")
 				return updateCheckMod.isNewerVersion(this.latestRelease.version, installed)
 					? this.$t("pkgmgr.update_available", {
@@ -84,8 +115,9 @@ export async function createComponent(api) {
 					: this.$t("pkgmgr.version_up_to_date")
 			},
 			updateInfoClass() {
+				if (this.backendVersionMissing || this.versionMismatch) return "text-warning"
 				if (!this.latestRelease) return "text-warning"
-				const installed = String(this.settings.installed_version || "")
+				const installed = this.backendVersion
 				return updateCheckMod.isNewerVersion(this.latestRelease.version, installed)
 					? "text-warning"
 					: "text-success"
@@ -300,7 +332,12 @@ export async function createComponent(api) {
 						<div class="card-body">
 							<dl class="row mb-2">
 								<dt class="col-sm-4">{{ $t('pkgmgr.version_installed') }}</dt>
-								<dd class="col-sm-8">{{ settings.installed_version || $t('pkgmgr.version_unknown') }}</dd>
+								<dd class="col-sm-8">
+									{{ backendVersion || $t('pkgmgr.version_unknown') }}
+									<span class="text-muted small d-block">{{ $t('pkgmgr.version_backend_hint') }}</span>
+								</dd>
+								<dt class="col-sm-4">{{ $t('pkgmgr.version_console') }}</dt>
+								<dd class="col-sm-8">{{ consoleVersion || $t('pkgmgr.version_unknown') }}</dd>
 								<dt class="col-sm-4">{{ $t('pkgmgr.version_latest') }}</dt>
 								<dd class="col-sm-8">
 									<span v-if="checkingUpdate" class="text-muted">{{ $t('pkgmgr.version_checking') }}</span>

@@ -1792,6 +1792,49 @@ test("settings shows the installed version and can check on demand", async () =>
 	assert.match(source, /fetchLatestRelease/)
 })
 
+test("console and backend version constants stay in step", async () => {
+	const { CONSOLE_VERSION } = await loadFrontend("lib/version.js")
+	const manifest = JSON.parse(
+		readFileSync(
+			join(ROOT, "pkgmgr", "backend", "pkgmgr", "extension.json"),
+			"utf8"
+		)
+	)
+	assert.equal(
+		CONSOLE_VERSION,
+		manifest.version,
+		"lib/version.js and extension.json must be bumped together"
+	)
+})
+
+test("settings names a stale backend instead of showing a bare unknown", async () => {
+	const comp = await component("components/PkgSettingsPanel.js")
+	// backend reported nothing (files copied, service never restarted)
+	const stale = instantiate(comp, { data: { settings: { installed_version: "" } } })
+	assert.equal(stale.backendVersion, "")
+	assert.equal(stale.backendVersionMissing, true)
+	assert.match(stale.updateInfoMessage, /version_backend_missing/)
+	assert.equal(stale.updateInfoClass, "text-warning")
+
+	// backend and console disagree
+	const behind = instantiate(comp, {
+		data: { settings: { installed_version: "1.0.0" } },
+	})
+	assert.equal(behind.versionMismatch, true)
+	assert.match(behind.updateInfoMessage, /version_mismatch/)
+
+	// in step and up to date
+	const current = instantiate(comp, {
+		data: {
+			settings: { installed_version: comp.data().consoleVersion },
+			latestRelease: { version: comp.data().consoleVersion, url: "u" },
+			updateChecked: true,
+		},
+	})
+	assert.equal(current.versionMismatch, false)
+	assert.equal(current.updateInfoMessage, "pkgmgr.version_up_to_date")
+})
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

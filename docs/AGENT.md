@@ -157,8 +157,10 @@ deployment packages — no agent-side scheduled task is needed.
   browser (`lib/updateCheck.js`), caches the answer in `localStorage` for an
   hour, and never surfaces an error — a malformed tag or a rate-limited API
   means "no banner", not a broken dashboard. Keep the version in
-  `backend/pkgmgr/extension.json` and the Git tag in step, or the notice
-  fires (or fails to fire) wrongly. The banner is intentionally **not
+  `backend/pkgmgr/extension.json`, `frontend/pkgmgr/lib/version.js`
+  (CONSOLE_VERSION) and the Git tag in step, or the notice fires (or fails
+  to fire) wrongly - a frontend test asserts the two files agree, and the
+  Settings card names a mismatch as "restart the backend service". The banner is intentionally **not
   dismissible** - it clears only when the newer release is installed - and
   Settings carries a version card with the installed version, the latest
   release and an explicit failure reason plus a cache-bypassing "Check now",
