@@ -212,6 +212,54 @@ class TestRunnerCommand:
         assert "PDF24,pdf24-Printer" in cmd
         assert len(cmd) <= 200
 
+    def test_store_package_actions_name_the_store_source(self, assets, db):
+        # A Store package is only addressable through the msstore source; the
+        # runner defaults to the winget repo, so the job command must switch
+        # the shop when the package row says msstore.
+        assets[0].osname = "Microsoft Windows 11 Pro"
+        assets[0].save()
+        job = create_job(
+            "upgrade", "9NBLGGH4NNS1", "machine", [assets[0].id], manager="winget"
+        )
+        assert "-Source" not in runner_command(job, "WIN")
+
+        package = PkgPackage.objects.create(
+            package_id="9NBLGGH4NNS1", manager="winget", name="Store App"
+        )
+        PkgInstalled.objects.create(
+            asset=assets[0],
+            package=package,
+            package_identifier="9NBLGGH4NNS1",
+            manager="winget",
+            source="msstore",
+            name="Store App",
+            installed_version="1.2.3",
+        )
+        cmd = runner_command(job, "WIN")
+        assert "-Source msstore" in cmd
+        assert len(cmd) <= 200
+
+    def test_mixed_targets_keep_the_winget_repo_source(self, assets, db):
+        for asset in assets[:2]:
+            asset.osname = "Microsoft Windows 11 Pro"
+            asset.save()
+        job = create_job(
+            "upgrade", "9NBLGGH4NNS1", "machine", [assets[0].id, assets[1].id],
+            manager="winget",
+        )
+        package = PkgPackage.objects.create(
+            package_id="9NBLGGH4NNS1", manager="winget", name="Store App"
+        )
+        PkgInstalled.objects.create(
+            asset=assets[0], package=package, package_identifier="9NBLGGH4NNS1",
+            manager="winget", source="msstore", name="Store App",
+        )
+        PkgInstalled.objects.create(
+            asset=assets[1], package=package, package_identifier="9NBLGGH4NNS1",
+            manager="winget", source="winget", name="Store App",
+        )
+        assert "-Source" not in runner_command(job, "WIN")
+
 
 class TestJobPackages:
     def test_job_creates_package_actions_and_results(self, assets, user):

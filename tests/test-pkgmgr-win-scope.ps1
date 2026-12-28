@@ -2,7 +2,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $path = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-collector.ps1'
 $source = Get-Content -LiteralPath $path -Raw
-$start = $source.IndexOf('function Invoke-WingetScan')
+$start = $source.IndexOf('function Get-WingetListProbe')
+if ($start -lt 0) { $start = $source.IndexOf('function Invoke-WingetScan') }
 $end = $source.IndexOf('function Test-CachePayload', $start)
 if ($start -lt 0 -or $end -le $start) { throw 'Invoke-WingetScan not found' }
 Invoke-Expression $source.Substring($start, $end - $start)
@@ -21,6 +22,8 @@ function Write-Log { param([string]$Message, [string]$Level = 'Info') }
 $script:LastTableHeaderIndex = -1
 $script:LastTableColumnsResolved = $false
 $script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date'
+$script:WingetSources = @('winget', 'msstore')
+$script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
 function Find-WingetTableHeader {
     param([string[]]$Lines)
     return 0

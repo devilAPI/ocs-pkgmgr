@@ -160,6 +160,18 @@ deployment packages — no agent-side scheduled task is needed.
   ASCII**: they ship as UTF-8 without BOM and Windows PowerShell 5.1
   decodes them with the ANSI code page, so a literal like `Verfügbar`
   would be corrupted before it could match anything.
+- **winget sources**: the winget repo and the Microsoft Store are separate
+  sources and a package is only addressable through the one that owns it,
+  so the collector probes `winget list --source winget` **and**
+  `--source msstore` and merges by id (the row keeps its source). The
+  `winget upgrade` probe is deliberately unrestricted by source: it is
+  the set of packages winget can upgrade regardless of who installed
+  them. Store rows that carry no actionable id (raw `ARP\`/`MSIX\`
+  paths) are skipped and logged; only an unusable id in the primary
+  winget-repo source still fails the scan closed. Actions carry
+  `-Source winget|msstore` (the backend resolves it from the package
+  row), because naming the wrong shop makes winget report "no package
+  found".
 - **brew (WSL)**: `brew list --versions <id>` exits 0 (found) or 1 (not
   found) on a working brew; both are authoritative. Codes > 1 (crash,
   missing brew, watchdog timeout) are treated as "state unproven" and the

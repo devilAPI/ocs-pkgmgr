@@ -376,8 +376,70 @@ Assert-That ($collectorSource -notmatch 'winget_available') 'collector no longer
 Assert-That ($collectorSource -notmatch 'winget_version') 'collector no longer emits winget_version keys'
 Assert-That ($collectorSource -match [regex]::Escape('OCSInventory\pkgmgr')) 'collector references the pkgmgr cache dir'
 Assert-That ($collectorSource -match 'ConvertTo-Json -InputObject') 'collector serializes with -InputObject (a 1-row array stays an array)'
-Assert-That ($collectorSource -match [regex]::Escape('winget table header not recognized')) 'collector sets a visible error when the table header is not recognized'
+Assert-That ($collectorSource -match [regex]::Escape('table header not recognized')) 'collector sets a visible error when the table header is not recognized'
 Assert-That ($collectorSource -match '65535') 'collector treats winget upgrade exit 65535 as no-upgrades (not an error)'
+
+Write-Host "== collector: winget-repo and Store sources are merged by id =="
+# The scan probes both sources because a package is only addressable through
+# the source that owns it. Store rows that carry no actionable id (MSIX or ARP
+# paths) are skipped, while an unsafe id in the primary source stays fatal.
+$scanSource = Get-Content $collector -Raw
+$scanStart = $scanSource.IndexOf('function Get-WingetListProbe')
+$scanEnd = $scanSource.IndexOf('function Test-CachePayload', $scanStart)
+Assert-That ($scanStart -ge 0 -and $scanEnd -gt $scanStart) 'collector exposes the per-source list probe'
+Invoke-Expression $scanSource.Substring($scanStart, $scanEnd - $scanStart)
+function Write-Log { param([string]$Message, [string]$Level = 'Info') }
+function Get-WingetVersion { return 'v1.30.320' }
+function Get-WingetScopeMap { return @{ Map = @{}; Complete = $true; Conflict = $false } }
+$script:WingetSources = @('winget', 'msstore')
+$script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
+$script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Keine'
+$script:InvalidPackageIdCount = 0
+
+$wingetRowsFixture = New-Table -Headers @('Name', 'ID', 'Version', $germanAvail, $germanSource) -Columns $lcols -Rows @(
+    @('Microsoft Edge', 'Microsoft.Edge', '159.0.4402.78', '', 'winget')
+)
+$storeRowsFixture = New-Table -Headers @($jpName, 'ID', $jpVersion, $jpAvail, $jpSource) -Columns $lcols -Rows @(
+    @('Store App', '9NBLGGH4NNS1', '1.2.3', '', 'msstore'),
+    @('MSIX Entry', 'MSIX\Microsoft.Foo_1.0.0.0', '1.0.0', '', '')
+)
+function Invoke-WingetCapture {
+    param([string[]]$WingetArgs, [int]$TimeoutSec)
+    if ($WingetArgs -contains 'upgrade') {
+        return @{ Code = 0; Output = @('Keine verfuegbaren Upgrades gefunden.') }
+    }
+    $pos = [array]::IndexOf($WingetArgs, '--source')
+    $source = if ($pos -ge 0) { "$($WingetArgs[$pos + 1])" } else { '' }
+    if ($source -eq 'msstore') { return @{ Code = 0; Output = $storeRowsFixture } }
+    return @{ Code = 0; Output = $wingetRowsFixture }
+}
+$multiSourceScan = Invoke-WingetScan
+Assert-That ($multiSourceScan.installed.Count -eq 2) 'both sources contribute rows'
+Assert-That (@($multiSourceScan.installed | Where-Object { $_.source -eq 'msstore' }).Count -eq 1) 'store row is tagged msstore'
+Assert-That (@($multiSourceScan.installed | Where-Object { $_.id -eq 'Microsoft.Edge' }).Count -eq 1) 'winget row is kept'
+Assert-That (@($multiSourceScan.installed | Where-Object { $_.id -like 'MSIX*' }).Count -eq 0) 'store row without an actionable id is skipped'
+Assert-That ([string]::IsNullOrEmpty($multiSourceScan.error)) 'a skipped store row is not an inventory error'
+Assert-That ($multiSourceScan.cacheable) 'a skipped store row keeps the payload cacheable'
+Assert-That ($multiSourceScan.pm_available) 'winget stays available with store rows present'
+
+# The primary source keeps the fail-closed rule: an unsafe id there means the
+# parse is ambiguous, so the payload is neither cached nor trusted.
+# One good row keeps the layout resolvable; the second row carries an id the
+# extension can never dispatch, which must still fail the scan closed.
+$badPrimaryFixture = New-Table -Headers @('Name', 'ID', 'Version', $germanAvail, $germanSource) -Columns $lcols -Rows @(
+    @('Microsoft Edge', 'Microsoft.Edge', '159.0.4402.78', '', 'winget'),
+    @('Bad Entry', 'MSIX\Microsoft.Bar_1.0.0.0', '1.0.0', '', '')
+)
+function Invoke-WingetCapture {
+    param([string[]]$WingetArgs, [int]$TimeoutSec)
+    if ($WingetArgs -contains 'upgrade') {
+        return @{ Code = 0; Output = @('Keine verfuegbaren Upgrades gefunden.') }
+    }
+    return @{ Code = 0; Output = $badPrimaryFixture }
+}
+$unsafeScan = Invoke-WingetScan
+Assert-That ($unsafeScan.error -match 'unsafe package id') 'unsafe id in the primary source stays a visible error'
+Assert-That (-not $unsafeScan.cacheable) 'unsafe id in the primary source blocks caching'
 
 Write-Host "== collector without winget: inventory never breaks =="
 # run the collector with the same interpreter running this test

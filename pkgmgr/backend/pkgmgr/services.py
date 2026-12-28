@@ -507,6 +507,35 @@ def _close_processes_for(job):
     return sorted({name for names in by_os.values() for name in names})
 
 
+# winget sources the extension addresses by id. The source a package belongs
+# to decides which shop an action must name; Store apps are not reachable
+# through the winget-repo source and vice versa.
+WINGET_SOURCES = ("winget", "msstore")
+
+
+def winget_package_source(job):
+    """Return the winget source that owns this job's package, or ""."""
+
+    package_id = (job.package_id or "").strip()
+    if not package_id:
+        return ""
+    asset_ids = [value for value in (job.asset_ids or []) if isinstance(value, int)]
+    if not asset_ids:
+        return ""
+    sources = {
+        str(value or "").strip().lower()
+        for value in PkgInstalled.objects.filter(
+            asset_id__in=asset_ids, manager="winget", package_identifier=package_id
+        ).values_list("source", flat=True)
+    }
+    sources.discard("")
+    # Mixed targets: keep the historical winget-repo behaviour rather than
+    # guessing a shop.
+    if sources == {"msstore"}:
+        return "msstore"
+    return ""
+
+
 def _runner_command(job, os_key, close, settings_obj):
     if os_key not in OS_KEYS:
         raise ValueError("unknown runner OS")
@@ -544,6 +573,12 @@ def _runner_command(job, os_key, close, settings_obj):
         stop_flag = "-StopServices"
     if job.type in ("install", "upgrade", "uninstall", "reinstall"):
         parts.extend(["-PackageId", job.package_id])
+        # Store packages exist only in the msstore source; naming the wrong
+        # shop makes winget report "no package found". The runner defaults to
+        # the winget-repo source, so only the Store case is spelled out.
+        if os_key == OS_WIN and job.manager in ("", "winget"):
+            if winget_package_source(job) == "msstore":
+                parts.extend(["-Source", "msstore"])
     # A per-manager UpgradeAll job must retain its provider hint too; without
     # it the Linux runner may select a different provider with the same ID.
     if os_key == OS_LIN and job.manager:

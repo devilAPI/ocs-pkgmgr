@@ -146,9 +146,15 @@ per-tag restriction layer.
   `C:\ProgramData\OCSInventory\pkgmgr\`; the `PkgMgr WIN`
   template section invokes the combined `pkgmgr-collector.ps1` wrapper,
   which runs the winget collector and the WSL2 brew collector as separate
-  bounded processes. Per-user-only packages are
-  flagged (`user_scope_only`) for GUI warnings; msstore source rows are
-  ignored by default.
+  bounded processes. Both winget sources are inventoried — the winget
+  repo and the Microsoft Store (`msstore`) — because a package is only
+  addressable through the source that owns it; rows are merged by id and
+  carry their source. Entries winget cannot address (raw `ARP\`/`MSIX\`
+  paths, which winget also truncates to column width) are skipped and
+  logged, never published. Per-user-only packages are flagged
+  (`user_scope_only`) for GUI warnings. Actions name the owning source
+  (`-Source msstore` for Store apps), so upgrade/uninstall reach Store
+  packages too.
 - **apt (Debian)** — uses `apt list --installed` /
   `apt-get -s upgrade` (root agent: real upgrade via
   `apt-get -y --only-upgrade`); unattended-upgrades is not required.

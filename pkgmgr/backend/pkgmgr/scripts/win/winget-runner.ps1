@@ -15,6 +15,11 @@ param(
     [ValidateSet('Install', 'Upgrade', 'UpgradeAll', 'Uninstall', 'Reinstall')]
     [string]$Mode,
     [string]$PackageId = '',
+    # Winget source that owns the package: winget-repo or Microsoft Store.
+    # Store packages are addressed by their store id, so the action must name
+    # the right shop instead of always pinning '--source winget'.
+    [ValidateSet('winget', 'msstore')]
+    [string]$Source = 'winget',
     [string]$CloseProcesses = '',
     [ValidateRange(0, 3600)]
     [int]$CloseGracePeriodSeconds = 30,
@@ -902,7 +907,7 @@ $script:WingetExe = Find-WingetExe
 Write-Log "winget resolved to: $script:WingetExe"
 
 $commonArgs = @(
-    '--silent', '--source', 'winget', '--accept-package-agreements',
+    '--silent', '--source', $Source, '--accept-package-agreements',
     '--accept-source-agreements', '--disable-interactivity'
 )
 
@@ -929,7 +934,7 @@ if ($PackageId -and ($Mode -eq 'Install' -or $Mode -eq 'Uninstall' -or $Mode -eq
     # List is timed just like actions.  A failed/ambiguous list is not proof
     # of absence and must not trigger an uninstall or a fresh install.
     $listResult = Invoke-WingetCommand -WingetArgs @('list', '--id', $PackageId, '--exact',
-        '--source', 'winget', '--disable-interactivity')
+        '--source', $Source, '--disable-interactivity')
     $listLines = @($listResult.Output | ForEach-Object { "$_" })
     # winget list exits nonzero when the id is NOT installed (the same
     # "not found" family the upgrade path treats as no-update). Tolerating

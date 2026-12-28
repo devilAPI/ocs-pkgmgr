@@ -36,6 +36,11 @@ $script:InvalidPackageIdCount = 0
 # literals here would be corrupted before they could ever match winget output.
 $script:LastTableHeaderIndex = -1
 $script:LastTableColumnsResolved = $false
+# winget-repo and Microsoft Store packages live in separate sources and each
+# source reports only its own actionable package id, so both are inventoried.
+$script:WingetSources = @('winget', 'msstore')
+# APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND: an empty source is not an error.
+$script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
 $script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Keine|Aucune|No hay|Nessun|Ning|Nenhum|Non ci sono|Brak|Niczego|Yok|Yukseltme|Nincs|Ingen|Ei paiv'
 if (-not $LogDir) {
     $LogDir = if ($env:PKG_LOG_DIR) { $env:PKG_LOG_DIR } else { Join-Path $CacheDir 'logs' }
@@ -610,11 +615,20 @@ function Convert-WingetUpgrade {
             continue
         }
         $installed = ($line.Substring($cols.Version, $idxAvail - $cols.Version).Trim() -split '\s+')[0]
-        $available = ($line.Substring($idxAvail).Trim() -split '\s+')[0]
+        $availableTokens = @($line.Substring($idxAvail).Trim() -split '\s+' | Where-Object { $_ })
+        $available = ''
+        if ($availableTokens.Count -ge 1) { $available = "$($availableTokens[0])" }
+        # The owning source is the last token of an upgrade row when present.
+        $source = ''
+        if ($availableTokens.Count -ge 2) {
+            $last = "$($availableTokens[$availableTokens.Count - 1])"
+            if ($last -eq 'winget' -or $last -eq 'msstore') { $source = $last }
+        }
         $rows += [pscustomobject]@{
             id = $id; name = $name
             installed_version = $installed
             available_version = $available
+            source = $source
         }
     }
     return $rows
@@ -655,6 +669,35 @@ function Get-WingetScopeMap {
     return @{ Map = $map; Complete = $complete; Conflict = $conflict }
 }
 
+function Get-WingetListProbe {
+    # One `winget list` probe for a single source. An empty source is not an
+    # error (APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND), and output that
+    # cannot be parsed is reported instead of silently yielding no rows.
+    param([string]$Source)
+    $result = Invoke-WingetCapture -WingetArgs @('list', '--source', $Source,
+        '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
+    $probe = @{ Rows = @(); Ok = $true; Error = '' }
+    if ($result.Code -eq 0) {
+        $lines = @($result.Output | ForEach-Object { "$_" })
+        $probe.Rows = @(Convert-WingetList -Lines $lines)
+        if ($script:LastTableHeaderIndex -lt 0) {
+            $meaningful = @($lines | Where-Object { "$($_.Trim())" })
+            $unrecognized = @($meaningful | Where-Object { $_ -notmatch $script:NoTableNoisePattern })
+            if ($unrecognized.Count -gt 0) {
+                $probe.Ok = $false
+                $probe.Error = "winget list ($Source) table header not recognized (unsupported locale?)"
+            }
+        } elseif (-not $script:LastTableColumnsResolved) {
+            $probe.Ok = $false
+            $probe.Error = "winget list ($Source) columns not resolved (unsupported locale?)"
+        }
+    } elseif ($script:NoAppsFoundCodes -notcontains $result.Code) {
+        $probe.Ok = $false
+        $probe.Error = "winget list ($Source) exit $($result.Code): $(@($result.Output)[0])"
+    }
+    return $probe
+}
+
 function Invoke-WingetScan {
     $script:InvalidPackageIdCount = 0
     $version = Get-WingetVersion
@@ -671,24 +714,40 @@ function Invoke-WingetScan {
     $cacheable = $true
     $partial = $false
 
-    $listRes = Invoke-WingetCapture -WingetArgs @('list', '--source', 'winget',
-        '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
-    if ($listRes.Code -eq 0) {
-        $listLines = @($listRes.Output | ForEach-Object { "$_" })
-        $installed = @(Convert-WingetList -Lines $listLines)
-        if ($script:LastTableHeaderIndex -lt 0) {
-            $errorText = 'winget table header not recognized (unsupported locale?)'
-            $cacheable = $false; $partial = $true
-        } elseif (-not $script:LastTableColumnsResolved) {
-            $errorText = 'winget list columns not resolved (unsupported locale?)'
+    $merged = New-Object System.Collections.ArrayList
+    $mergedIds = @{}
+    foreach ($source in $script:WingetSources) {
+        $countBefore = $script:InvalidPackageIdCount
+        $probe = Get-WingetListProbe -Source $source
+        if (-not $probe.Ok) {
+            if ($errorText) { $errorText += '; ' }
+            $errorText += $probe.Error
             $cacheable = $false; $partial = $true
         }
-    } else {
-        $errorText = "winget list exit $($listRes.Code): $(@($listRes.Output)[0])"
-        $cacheable = $false; $partial = $true
+        foreach ($row in $probe.Rows) {
+            if (-not $row.id -or $mergedIds.ContainsKey($row.id)) { continue }
+            $mergedIds[$row.id] = $true
+            $row.source = $source
+            [void]$merged.Add($row)
+        }
+        $skipped = $script:InvalidPackageIdCount - $countBefore
+        if ($source -ne 'winget') {
+            # A secondary source can legitimately report entries that carry no
+            # actionable id (MSIX or ARP paths). Those rows are skipped, not a
+            # parse failure; only the primary source stays fail-closed.
+            $script:InvalidPackageIdCount = $countBefore
+            if ($skipped -gt 0) {
+                Write-Log "$skipped row(s) from source '$source' had no actionable package id; skipped" 'Warning'
+            }
+        }
     }
+    $installed = @($merged)
 
-    $upRes = Invoke-WingetCapture -WingetArgs @('upgrade', '--include-unknown', '--source', 'winget',
+    $countBeforeUpgrade = $script:InvalidPackageIdCount
+    # Unrestricted by source: this is the set of packages winget can actually
+    # upgrade, whether or not winget installed them and whichever shop owns
+    # them. Rows without an actionable id are dropped below.
+    $upRes = Invoke-WingetCapture -WingetArgs @('upgrade', '--include-unknown',
         '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
     $noUpdateCodes = @(65535, -1, -1978335189, 0x8A15002B)
     if ($upRes.Code -eq 0) {
@@ -713,6 +772,11 @@ function Invoke-WingetScan {
         $errorText += "winget upgrade exit $($upRes.Code): $(@($upRes.Output)[0])"
         $cacheable = $false; $partial = $true
     }
+    $skippedUpgrade = $script:InvalidPackageIdCount - $countBeforeUpgrade
+    $script:InvalidPackageIdCount = $countBeforeUpgrade
+    if ($skippedUpgrade -gt 0) {
+        Write-Log "$skippedUpgrade upgrade row(s) had no actionable package id; skipped" 'Warning'
+    }
 
     $scopeInfo = @{ Map = @{}; Complete = $true; Conflict = $false }
     if ($installed.Count -gt 0) { $scopeInfo = Get-WingetScopeMap }
@@ -722,6 +786,9 @@ function Invoke-WingetScan {
         Write-Log 'winget installation scope is ambiguous; using scope=unknown metadata' 'Warning'
     }
     foreach ($entry in $installed) {
+        # Store packages are per-user by construction and the scope probe only
+        # covers the winget-repo source, so do not warn for them.
+        if ("$($entry.source)" -eq 'msstore') { continue }
         if (-not $scopeInfo.Map.ContainsKey($entry.id)) {
             Write-Log "winget scope unknown for $($entry.id); using scope=unknown metadata" 'Warning'
         }
@@ -830,7 +897,8 @@ try {
         $rows += [pscustomobject]@{
             id = "$($entry.id)"; name = "$($entry.name)"; version = "$($entry.version)"
             available_version = $(if ($upgrade) { "$($upgrade.available_version)" } else { '' })
-            is_upgradable = [bool]$upgrade; source = 'winget'; manager = 'winget'; scope = $scope
+            is_upgradable = [bool]$upgrade; source = "$(if ("$($entry.source)" -eq 'msstore') { 'msstore' } else { 'winget' })"
+            manager = 'winget'; scope = $scope
             pm_available = [bool]$scan.pm_available; pm_version = "$($scan.pm_version)"; error = "$($scan.error)"
             manager_available = [bool]$scan.pm_available; manager_version = "$($scan.pm_version)"
             manager_error = "$($scan.error)"
@@ -843,7 +911,8 @@ try {
         $rows += [pscustomobject]@{
             id = "$($u.id)"; name = "$($u.name)"; version = "$($u.installed_version)"
             available_version = "$($u.available_version)"; is_upgradable = $true
-            source = 'winget'; manager = 'winget'; scope = $scope
+            source = "$(if ("$($u.source)" -eq 'msstore') { 'msstore' } else { 'winget' })"
+            manager = 'winget'; scope = $scope
             pm_available = [bool]$scan.pm_available; pm_version = "$($scan.pm_version)"; error = "$($scan.error)"
             manager_available = [bool]$scan.pm_available; manager_version = "$($scan.pm_version)"
             manager_error = "$($scan.error)"
