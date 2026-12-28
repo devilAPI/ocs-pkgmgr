@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/OCS%20Inventory-3.x-blue" alt="OCS v3"></a>
   <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/type-v3%20extension-informational" alt="v3 extension"></a>
-  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-1985%20checks-success" alt="tests"></a>
+  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-1987%20checks-success" alt="tests"></a>
   <a href="https://github.com/devilAPI/ocs-pkgmgr/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="license"></a>
 </p>
 
@@ -153,7 +153,7 @@ updates): [`docs/DEPLOY.md`](docs/DEPLOY.md) — full usage documentation:
 bash tests/test-pkgmgr-linux.sh       # provider scripts     (464 checks)
 bash tests/test-pkgmgr-macos.sh       # brew/macOS scripts   (312 checks)
 bash tests/test-pkgmgr-repos.sh       # repo registration    (239 checks)
-bash tests/test-pkgmgr-install.sh     # install.sh           ( 98 checks)
+bash tests/test-pkgmgr-install.sh     # install.sh           (100 checks)
 python3 tests/test-pkgmgr-rollout.py  # rollout bundle       (167 checks)
 node tests/test-frontend-fixes.mjs    # frontend regressions ( 43 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win.ps1          # winget runner (268 checks)
@@ -165,7 +165,7 @@ pwsh -NoProfile -File tests/test-pkgmgr-win-scope.ps1     # scope fallback (  5 
 python -m pytest extensions/pkgmgr -q
 ```
 
-The current integrated state passes **1,985 checks** across these suites,
+The current integrated state passes **1,987 checks** across these suites,
 plus the locale-key verification (`node tests/verify_locales.mjs`). All
 provider suites are fixture-based — no root, no VM, no live package manager
 needed (the backend suite runs against a PostgreSQL-backed OCS server).

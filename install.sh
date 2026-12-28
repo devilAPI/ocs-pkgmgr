@@ -291,7 +291,9 @@ if [ -z "$PYTHON" ]; then
   #    with) over /proc/PID/exe, which resolves symlinks and can select
   #    the BASE interpreter instead of the server's venv
   for pid in $(pgrep -f 'gunicorn|uvicorn|daphne|runserver|ocsinventory' 2>/dev/null || true); do
-    cmd0="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n1)"
+    # race-safe: the process may vanish between pgrep and the read
+    [ -r "/proc/$pid/cmdline" ] || continue
+    cmd0="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n1 || true)"
     exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
     cand0=""
     case "$cmd0" in
@@ -311,11 +313,32 @@ if [ -z "$PYTHON" ]; then
 fi
 if [ -z "$PYTHON" ]; then
   # b0) the interpreter manage.py itself was installed for (its shebang)
-  #     is the most authoritative source on non-standard layouts.
+  #     is the most authoritative source on non-standard layouts. Both a
+  #     direct path and the '#!/usr/bin/env python3' form are resolved.
   shebang="$(head -n1 "$MANAGEPY" 2>/dev/null || true)"
+  cand=""
   case "$shebang" in
-    '#!'*) cand="${shebang#??}"; cand="${cand%% *}"; cand="${cand%\ }" ;;
-    *) cand="" ;;
+    '#!'*)
+      rest="${shebang#??}"
+      interp="${rest%%[[:space:]]*}"
+      rest="${rest#"$interp"}"
+      case "${interp##*/}" in
+        env)
+          # /usr/bin/env [-S] python3 ...: resolve the first non-option
+          # word via PATH (the shebang is a root-owned install artifact)
+          for w in $rest; do
+            case "$w" in
+              -*) continue ;;
+            esac
+            cand="$(command -v "$w" 2>/dev/null || true)"
+            break
+          done
+          ;;
+        python*|pypy*)
+          cand="$interp"
+          ;;
+      esac
+      ;;
   esac
   if [ -n "$cand" ] && [ -x "$cand" ] && is_python_bin "$cand" \
     && "$cand" -c 'import django' >/dev/null 2>&1; then

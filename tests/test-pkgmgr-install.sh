@@ -555,6 +555,28 @@ else
   bad "shebang python not discovered: $(grep -i python "$FIX/out" | head -3)"
 fi
 
+# = 11c. python discovery resolves '#!/usr/bin/env python3' shebangs
+echo '== 11c. python discovery resolves an env-style manage.py shebang =='
+new_fixture t11c
+cat > "$FIX/bin/pgrep" <<'SHIM'
+#!/bin/bash
+exit 0
+SHIM
+chmod +x "$FIX/bin/pgrep"
+# PATH-provided python3 is the fixture interpreter
+write_fake_python "$FIX/bin/python3"
+printf '#!/usr/bin/env python3\nimport os\n' > "$BACKEND/manage.py"
+env FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" FAKE_BACKEND="$BACKEND" \
+  PATH="$FIX/bin:$PATH" \
+  bash "$INSTALL" --backend "$BACKEND" --console "$CONSOLE" --yes >"$FIX/out" 2>"$FIX/err"
+RC=$?
+assert_exit 0 'install with env-style shebang discovery exits 0'
+if grep -qF "found via manage.py shebang: $FIX/bin/python3" "$FIX/out"; then
+  ok 'env-style manage.py shebang resolved via PATH'
+else
+  bad "env-style shebang not resolved: $(grep -i python "$FIX/out" | head -3)"
+fi
+
 # ======================================================= 12. static guarantees
 echo '== 12. static guarantees in install.sh =='
 if grep -q 'need tar' "$INSTALL"; then bad 'unused tar requirement still present'; else ok 'no unused tar requirement'; fi
