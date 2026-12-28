@@ -55,53 +55,33 @@ Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* 
 
 ### Provider feature matrix
 
-What each provider actually supports today. Everything marked ✓ works in the
-shipped runners; the notes under the table name the exact mechanism, so you can
-see what the runner does on the machine before you deploy to it.
-
-| Feature | winget | apt | pacman + yay | flatpak | snap | dnf | pkg | brew |
+| | winget | apt | pacman + yay | flatpak | snap | dnf | pkg | brew |
 |---|---|---|---|---|---|---|---|---|
-| Status | stable | stable | stable | stable | stable | beta | beta | beta |
-| Inventory scan (id, name, installed version) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Pending-upgrade detection | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Install | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Upgrade one package | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Upgrade all (job + schedule) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Uninstall | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Reinstall | ✓ | ✓ | ✓ | ✓ | ✓¹ | ✓ | ✓² | ✓ |
-| Upstream search | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Repository rollout | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — |
-| UpgradeAll blacklist honoured | ✓ pin | ✓ hold | ✓ `--ignore` | ✓ mask | ✓ hold³ | ✓ versionlock⁴ | ✗ refuse⁵ | ✓ pin⁶ |
-| Reboot-required signal | ✓ | ✓ | ✓ | —⁷ | —⁷ | ✓ | ✓ | ✓ |
-| Scope reported | machine / user / unknown | machine | machine | machine + user | machine | machine | machine | machine (macOS/Linux), user (WSL) |
-| AUR / build-from-source | — | — | ✓ yay | — | — | — | — | — |
-| Extra source with own terms | ✓ msstore | — | — | — | — | — | — | — |
+| Inventory + pending upgrades | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Install / upgrade / uninstall | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Reinstall | ✓ | ✓ | ✓ | ✓ | ✓ ¹ | ✓ | ✓ ² | ✓ |
+| Upgrade all + schedule | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Repository rollout | ✓ | ✓ | ✓ | ✓ | – | ✓ | – | – |
+| Blacklist lock | pin | hold | `--ignore` | mask | hold ³ | versionlock ⁴ | – ⁵ | pin ⁶ |
+| Reboot-required signal | 3010 ⁷ | file ⁷ | kernel ⁷ | – | – | file ⁷ | file ⁷ | text ⁷ |
+| AUR build support | – | – | ✓ | – | – | – | – | – |
 
-¹ snap has no reinstall verb — `snap refresh <id>` re-deploys the snap. ²
-`pkg install -f` reinstalls the same version. ³ needs a snapd with
-`refresh --hold`; on an older snapd the runner refuses the refresh instead of
-ignoring the blacklist. ⁴ needs the `dnf versionlock` plugin; missing plugin ⇒
-refusal, not a silent upgrade. ⁵ FreeBSD `pkg` has no per-package exclusion, so
-one blacklisted installed package makes the runner refuse the whole `pkg`
-upgrade-all. ⁶ formulas only — a blacklisted **cask** cannot be pinned, so the
-runner refuses the brew upgrade-all. ⁷ flatpak and snap report reboots through
-the job log only, not through the 3010 reboot state.
+¹ `snap refresh <id>` — snap has no reinstall verb. ² `pkg install -f` reinstalls
+the same version. ³ needs a snapd with `refresh --hold`; ⁴ needs the
+`dnf versionlock` plugin — without it the upgrade-all is refused. ⁵ FreeBSD `pkg`
+has no per-package exclusion, ⁶ brew can pin formulas but never a cask: both
+refuse the upgrade-all instead of ignoring the blacklist. ⁷ `file` =
+`/var/run/reboot-required`, `kernel` = a kernel package was in the upgraded set,
+`text` = brew output states that a reboot is required, winget maps exit 3010 /
+`0x8A150109`; flatpak and snap only log the restart hint.
 
-How the rows are produced:
-
-| Feature | winget | apt | pacman + yay | flatpak | snap | dnf | pkg | brew |
-|---|---|---|---|---|---|---|---|---|
-| Pending upgrades read from | `winget upgrade` (locale-tolerant parser) | `apt list --upgradable` (held packages never count) | `checkupdates` + `yay -Qua` | dry-run `flatpak update --app --no-deploy --no-pull` | `snap refresh --list` | `dnf -q check-update` | dry-run `pkg upgrade -n` | `brew outdated` |
-| Blacklist lock | `winget pin add --blocking` | `apt-mark hold` | `--ignore` on the upgrade line | `flatpak mask` | `snap refresh --hold` | `dnf versionlock add` | none (refuse) | `brew pin` |
-| Reboot signal | exit 3010 / `0x8A150109` | `/var/run/reboot-required` | kernel package in the upgraded set | — | — | `/var/run/reboot-required` | `/var/run/reboot-required` | output states reboot/restart required ⇒ 3010 |
-| Action scope | `--scope machine`, retried without `--scope` | system | system | `--system`, retried with `--user` for user installs | system | system | system | WSL2 user brew in a dedicated distro; macOS/Linux host brew |
-
-Locks are applied for the duration of one action and released afterwards, so a
-blacklisted package stays installable and upgradeable by hand. A lock the
-runner finds already in place (administrator's own `apt-mark hold`, `brew pin`,
-…) is never removed. pkgmgr itself does not query CVE feeds — see
-[`cve-feasability.md`](cve-feasability.md) for why the core scanner is not
-wired in.
+Locks are applied for one action and released afterwards, so a blacklisted
+package stays installable and upgradeable by hand; a lock found already in place
+(your own `apt-mark hold`, `brew pin`, …) is never removed. apt, pacman, dnf,
+pkg and snap are system-wide; flatpak deploys `--system` and retries with
+`--user`; winget installs `--scope machine` and retries without a scope; brew on
+Windows is a per-user WSL2 distro, on macOS/Linux the host brew. pkgmgr itself
+does not query CVE feeds — see [`cve-feasability.md`](cve-feasability.md).
 
 ### Microsoft Store source and its terms of acceptance
 
