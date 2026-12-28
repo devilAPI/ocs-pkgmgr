@@ -37,7 +37,7 @@ function Get-FunctionSource {
 }
 
 Write-Host "== extracting parser functions =="
-$parserSource = Get-FunctionSource -Path $collector -Names @('Find-TableHeader', 'Convert-WingetList', 'Convert-WingetUpgrade')
+$parserSource = Get-FunctionSource -Path $collector -Names @('Find-TableHeader', 'Find-HeaderIndex', 'Get-HeaderColumnStarts', 'Convert-WingetList', 'Convert-WingetUpgrade')
 Invoke-Expression ($parserSource -join "`n")
 
 Write-Host "== fixture: winget list with installed + msstore entries =="

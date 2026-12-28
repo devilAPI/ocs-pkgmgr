@@ -60,6 +60,7 @@ Assert-AstParses -Path $runner
 Write-Host "== extracting parser functions =="
 $parserSource = Get-FunctionSource -Path $collector -Names @(
     'Test-PackageSegment', 'Test-PackageToken', 'Find-TableHeader',
+    'Find-HeaderIndex', 'Get-HeaderColumnStarts',
     'Convert-WingetList', 'Convert-WingetUpgrade', 'Test-CachePayload'
 )
 Invoke-Expression ($parserSource -join "`n")

@@ -308,15 +308,45 @@ function Get-WingetVersion {
 }
 
 function Find-TableHeader {
+    # Case-insensitive: localized winget output prints e.g. German "ID"
+    # instead of "Id", which a case-sensitive IndexOf would never find.
     param([string[]]$Lines, [string[]]$Columns)
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         $misses = 0
         foreach ($col in $Columns) {
-            if ($Lines[$i].IndexOf($col) -lt 0) { $misses++ }
+            if ($Lines[$i].IndexOf($col, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { $misses++ }
         }
         if ($misses -eq 0) { return $i }
     }
     return -1
+}
+
+function Find-HeaderIndex {
+    # Locale-tolerant column lookup: the earliest case-insensitive position
+    # of any localized spelling of a winget table column header.
+    param([string]$Header, [string[]]$Synonyms)
+    $best = -1
+    foreach ($word in $Synonyms) {
+        $idx = $Header.IndexOf($word, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($idx -ge 0 -and ($best -lt 0 -or $idx -lt $best)) { $best = $idx }
+    }
+    return $best
+}
+
+function Get-HeaderColumnStarts {
+    # Structural (locale-independent) column detection: every position where
+    # a run of >= 2 spaces is followed by a non-space, plus position 0. Used
+    # as a fallback when no localized synonym matches, mirroring the spirit
+    # of OpenUEM's approach: never depend on localized display text when a
+    # structural property can carry the information instead.
+    param([string]$Header)
+    $starts = @(0)
+    for ($i = 2; $i -lt $Header.Length; $i++) {
+        if ($Header[$i] -ne ' ' -and $Header[$i - 1] -eq ' ' -and $Header[$i - 2] -eq ' ') {
+            $starts += $i
+        }
+    }
+    return $starts
 }
 
 function Test-PackageSegment {
@@ -351,11 +381,19 @@ function Convert-WingetList {
     $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
     if ($start -lt 0) { return $rows }
     $header = $Lines[$start]
-    $idxName = $header.IndexOf('Name')
-    $idxId = $header.IndexOf('Id')
-    $idxVersion = $header.IndexOf('Version')
-    $idxSource = $header.IndexOf('Source')
-    if ($idxName -lt 0 -or $idxId -lt 0 -or $idxVersion -lt 0) { return $rows }
+    $idxName = Find-HeaderIndex -Header $header -Synonyms @('Name', 'Nom', 'Nombre')
+    $idxId = Find-HeaderIndex -Header $header -Synonyms @('Id', 'Identifiant')
+    $idxVersion = Find-HeaderIndex -Header $header -Synonyms @('Version', 'Versi[oó]n')
+    $idxSource = Find-HeaderIndex -Header $header -Synonyms @('Source', 'Quelle', 'Origen', 'Origine')
+    if ($idxName -lt 0 -or $idxId -lt 0 -or $idxVersion -lt 0) {
+        # structural fallback for unknown locales: fixed winget column order
+        $starts = @(Get-HeaderColumnStarts -Header $header)
+        if ($starts.Count -lt 3) { return $rows }
+        $idxName = $starts[0]
+        $idxId = $starts[1]
+        $idxVersion = $starts[2]
+        $idxSource = if ($starts.Count -ge 5) { $starts[$starts.Count - 1] } else { -1 }
+    }
     for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if (-not $line -or $line.Trim().Length -eq 0) { continue }
@@ -390,11 +428,19 @@ function Convert-WingetUpgrade {
     $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version', 'Available')
     if ($start -lt 0) { return $rows }
     $header = $Lines[$start]
-    $idxName = $header.IndexOf('Name')
-    $idxId = $header.IndexOf('Id')
-    $idxVersion = $header.IndexOf('Version')
-    $idxAvail = $header.IndexOf('Available')
-    if ($idxName -lt 0 -or $idxId -lt 0 -or $idxVersion -lt 0 -or $idxAvail -lt 0) { return $rows }
+    $idxName = Find-HeaderIndex -Header $header -Synonyms @('Name', 'Nom', 'Nombre')
+    $idxId = Find-HeaderIndex -Header $header -Synonyms @('Id', 'Identifiant')
+    $idxVersion = Find-HeaderIndex -Header $header -Synonyms @('Version', 'Versi[oó]n')
+    $idxAvail = Find-HeaderIndex -Header $header -Synonyms @('Available', 'Verf[uü]gbar', 'Disponible', 'Disponibile', 'Dispon[ií]vel')
+    if ($idxName -lt 0 -or $idxId -lt 0 -or $idxVersion -lt 0 -or $idxAvail -lt 0) {
+        # structural fallback: upgrade table order Name, Id, Version, Available[, Source]
+        $starts = @(Get-HeaderColumnStarts -Header $header)
+        if ($starts.Count -lt 4) { return $rows }
+        $idxName = $starts[0]
+        $idxId = $starts[1]
+        $idxVersion = $starts[2]
+        $idxAvail = $starts[3]
+    }
     for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if (-not $line -or $line.Trim().Length -eq 0) { continue }
@@ -434,7 +480,7 @@ function Get-WingetScopeMap {
         if ((Find-TableHeader -Lines $lines -Columns @('Name', 'Id', 'Version')) -lt 0) {
             $meaningful = @($lines | Where-Object { "$($_.Trim())" })
             if ($meaningful.Count -gt 0 -and
-                @($meaningful | Where-Object { $_ -notmatch 'No installed package|No package|no applicable' }).Count -gt 0) {
+                @($meaningful | Where-Object { $_ -notmatch 'No installed package|No package|no applicable|Keine|Aucune|No hay|Nessun|Ning' }).Count -gt 0) {
                 $complete = $false
             }
             continue
@@ -492,7 +538,7 @@ function Invoke-WingetScan {
             $upgrades = @(Convert-WingetUpgrade -Lines $upLines)
         } else {
             $meaningful = @($upLines | Where-Object { "$($_.Trim())" })
-            $unrecognized = @($meaningful | Where-Object { $_ -notmatch 'No available upgrade|No applicable|already up.to.date' })
+            $unrecognized = @($meaningful | Where-Object { $_ -notmatch 'No available upgrade|No applicable|already up.to.date|Keine|Aucune|No hay|Ning' })
             if ($unrecognized.Count -gt 0) {
                 if ($errorText) { $errorText += '; ' }
                 $errorText += 'winget upgrade output not recognized'
