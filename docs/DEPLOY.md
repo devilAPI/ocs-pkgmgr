@@ -245,5 +245,8 @@ folder itself.
   supported path: backup → staged atomic swap → `apply-migrations` →
   re-`pkgmgr_setup` → smoke checks, with rollback on any failure.
 - After an install on a built-SPA console, **reload the web server**
-  (and possibly clear the browser cache): the installer never restarts
-  services unless told to (`--restart` / `--restart-unit`).
+  (and possibly clear the browser cache). Interactive runs are now
+  **asked** whether to restart the verified units right after the
+  install (answering `y` restarts only units that demonstrably belong
+  to this backend); unattended `--yes` runs never restart without an
+  explicit `--restart` / `--restart-unit`.

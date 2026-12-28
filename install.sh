@@ -40,6 +40,8 @@
 #                       server, e.g. its systemd EnvironmentFile)
 #     --no-frontend     skip the console part
 #     --restart         restart detected OCS systemd services afterwards
+#                       (interactive runs without flags are ASKED first;
+#                       --yes never restarts without an explicit flag)
 #                       (only units VERIFIED to belong to this backend:
 #                       their ExecStart/WorkingDirectory/Environment must
 #                       reference the backend or python path)
@@ -397,6 +399,23 @@ if [ -e "$(dirname "$(dirname "$PYTHON")")/pyvenv.cfg" ]; then
   PYTHON_UNIQUE=1
 fi
 
+# Units that demonstrably belong to THIS backend (same ownership proof as
+# the restart step below uses): listed for the interactive restart prompt.
+detect_verified_units() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  while IFS= read -r u; do
+    [ -n "$u" ] || continue
+    systemctl show "$u" >/dev/null 2>&1 || continue
+    props="$(systemctl show "$u" -p ExecStart -p WorkingDirectory -p Environment --no-pager 2>/dev/null || true)"
+    if printf '%s' "$props" | grep -qF "$BACKEND" \
+      || { [ "$PYTHON_UNIQUE" -eq 1 ] && printf '%s' "$props" | grep -qF "$PYTHON"; }; then
+      printf '%s\n' "$u"
+    fi
+  done < <(systemctl list-units --type=service --no-legend --no-pager 2>/dev/null \
+    | awk '{print $1}' | grep -iE '(^|[^a-z])ocs([^a-z]|$)|gunicorn|uvicorn|daphne|uwsgi' || true)
+  return 0
+}
+
 # sanity: manage.py runs with this interpreter. DB env vars may come from
 # the service unit; --env-file covers that. A failing full 'check' is only a
 # warning: a PRE-EXISTING broken third-party extension must not block a
@@ -516,19 +535,27 @@ else
 fi
 if [ "$DO_RESTART" -eq 1 ] || [ "${#RESTART_UNITS[@]}" -gt 0 ]; then
   echo "  server restart : yes (verified units only)"
+elif [ "$ASSUME_YES" -eq 1 ]; then
+  echo "  server restart : no - restart manually afterwards (pass --restart-unit to automate)"
 else
-  echo "  server restart : no - restart manually afterwards"
+  echo "  server restart : ask after install (verified units only)"
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then echo; echo "dry run - nothing was touched."; exit 0; fi
 if [ "$ASSUME_YES" -ne 1 ]; then
   printf 'Proceed? [y/N] '
-  if ! read -r reply; then
+  if ! read -r ANSWER; then
     echo
-    echo "cancelled - no interactive stdin (use --yes for automation)."
-    exit 3
+    echo "cancelled - no interactive stdin (use --yes for automation)." >&2
+    exit 1
   fi
-  case "$reply" in y|Y|yes|YES) ;; *) echo "cancelled."; exit 3 ;; esac
+  case "$ANSWER" in
+    y|Y|yes|YES|j|J) : ;; # accept German "ja" too
+    *)
+      echo "cancelled."
+      exit 1
+      ;;
+  esac
 fi
 
 # ---------------------------------------------------------- 6. do it
@@ -834,6 +861,31 @@ else
 fi
 echo
 echo "Next steps:"
+# Interactive default: offer to restart verified services (ask before
+# restarting anything). Explicit flags skip the prompt; --yes never
+# restarts without an explicit flag (unattended runs must not take
+# downtime the operator did not sign up for).
+if [ "$DO_RESTART" -ne 1 ] && [ "${#RESTART_UNITS[@]}" -eq 0 ] && [ "$ASSUME_YES" -ne 1 ] \
+  && [ -t 0 ] && command -v systemctl >/dev/null 2>&1; then
+  mapfile -t ASK_CANDS < <(detect_verified_units)
+  if [ "${#ASK_CANDS[@]}" -gt 0 ]; then
+    echo "Restart these services now so the new code is loaded?"
+    printf '  - %s\n' "${ASK_CANDS[@]}"
+    printf 'Restart? [y/N] '
+    if ! read -r ANSWER; then
+      echo
+      echo "no answer - skipping the restart (restart manually)."
+    else
+      case "$ANSWER" in
+        y|Y|yes|YES|j|J) DO_RESTART=1 ;;
+        *) echo "skipped - restart the application server manually." ;;
+      esac
+    fi
+  else
+    echo "  (no systemd unit verifiably belongs to this backend;"
+    echo "   restart the application server manually, or pass --restart-unit <unit>)"
+  fi
+fi
 if [ "$DO_RESTART" -eq 1 ] || [ "${#RESTART_UNITS[@]}" -gt 0 ]; then
   # Restart ONLY explicit or verified units: auto-detected candidates
   # must demonstrably belong to THIS backend (ExecStart /
@@ -859,7 +911,7 @@ if [ "$DO_RESTART" -eq 1 ] || [ "${#RESTART_UNITS[@]}" -gt 0 ]; then
     while IFS= read -r u; do
       [ -n "$u" ] && RESTART_LIST+=("$u")
     done < <(systemctl list-units --type=service --no-legend --no-pager 2>/dev/null \
-      | awk '{print $1}' | grep -iE '(^|[^a-z])ocs([^a-z]|$)|gunicorn|uvicorn|daphne' || true)
+      | awk '{print $1}' | grep -iE '(^|[^a-z])ocs([^a-z]|$)|gunicorn|uvicorn|daphne|uwsgi' || true)
   fi
   declare -A SEEN=()
   RESTARTED_ANY=0

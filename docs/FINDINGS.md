@@ -195,7 +195,7 @@ three blockers and a set of should-fix findings, all fixed in this pass:
   verifies the kill, frontend stale-results/generation-guard fixes, and
   bounded/decoded output reads on Windows.
 
-The integrated state now passes **1,992 checks** (the installer suite
+The integrated state now passes **1,997 checks** (the installer suite
 grew from 91 to 96 checks covering the new safety behavior). Live rig
 re-verification: 148 backend PostgreSQL tests plus API smoke on the
 deployed code.

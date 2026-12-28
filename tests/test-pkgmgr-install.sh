@@ -710,6 +710,51 @@ else
   bad 'extension-owned cleanup function missing'
 fi
 
+
+# ================ 13. interactive restart prompt (ask before restarting)
+echo '== 13. interactive runs offer to restart verified units =='
+if command -v script >/dev/null 2>&1; then
+  new_fixture t13
+  printf '#!/bin/bash\nexit 0\n' > "$FIX/bin/pgrep"; chmod +x "$FIX/bin/pgrep"
+  # two answers on stdin: 'y' for Proceed, 'y' for the restart prompt
+  rm -f "$FIX/answers"; printf 'y\ny\n' > "$FIX/answers"
+  env FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" FAKE_BACKEND="$BACKEND" \
+    FAKE_PYTHON="$FIX/bin/python" PATH="$FIX/bin:$PATH" \
+    script -qec "bash '$INSTALL' --backend '$BACKEND' --python '$FIX/bin/python' --console '$CONSOLE'" /dev/null \
+    < "$FIX/answers" > "$FIX/out" 2>&1
+  RC=$?
+  assert_exit 0 'interactive install with restart prompt exits 0'
+  if grep -qF 'Restart these services now so the new code is loaded?' "$FIX/out" \
+    && grep -qF 'ocs-backend.service' "$FIX/out"; then
+    ok 'restart prompt lists the verified unit'
+  else
+    bad "restart prompt missing: $(grep -iE 'restart' "$FIX/out" | head -3)"
+  fi
+  if grep -qF 'systemctl restart ocs-backend.service' "$FIX/calls.log" \
+    && ! grep -qF 'systemctl restart other-ocs.service' "$FIX/calls.log"; then
+    ok 'confirmed restart restarts ONLY the verified unit'
+  else
+    bad "restart set wrong: $(grep 'systemctl restart' "$FIX/calls.log" | head -3)"
+  fi
+  # answering 'n' must NOT restart anything
+  new_fixture t13n
+  printf '#!/bin/bash\nexit 0\n' > "$FIX/bin/pgrep"; chmod +x "$FIX/bin/pgrep"
+  rm -f "$FIX/answers"; printf 'y\nn\n' > "$FIX/answers"
+  env FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" FAKE_BACKEND="$BACKEND" \
+    FAKE_PYTHON="$FIX/bin/python" PATH="$FIX/bin:$PATH" \
+    script -qec "bash '$INSTALL' --backend '$BACKEND' --python '$FIX/bin/python' --console '$CONSOLE'" /dev/null \
+    < "$FIX/answers" > "$FIX/out" 2>&1
+  RC=$?
+  assert_exit 0 'interactive install with restart declined exits 0'
+  if ! grep -qF 'systemctl restart' "$FIX/calls.log"; then
+    ok 'declined restart restarts nothing'
+  else
+    bad "restart happened despite 'n': $(grep 'systemctl restart' "$FIX/calls.log" | head -3)"
+  fi
+else
+  ok 'script(1) not available - interactive prompt test skipped'
+fi
+
 # -------------------------------------------------------------------- summary
 echo
 echo "$PASS passed, $FAIL failed"
