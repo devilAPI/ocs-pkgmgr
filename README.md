@@ -53,6 +53,56 @@ Every provider can be disabled in Settings — its tabs and dashboard/search cho
 
 Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* and the automatic upgrade. The runner applies each provider's own lock (winget pin, apt-mark hold, brew pin, flatpak mask, snap hold, pacman `--ignore`) for that run and releases it afterwards, so nothing stays pinned on the machine.
 
+### Provider feature matrix
+
+What each provider actually supports today. Everything marked ✓ works in the
+shipped runners; the notes under the table name the exact mechanism, so you can
+see what the runner does on the machine before you deploy to it.
+
+| Feature | winget | apt | pacman + yay | flatpak | snap | dnf | pkg | brew |
+|---|---|---|---|---|---|---|---|---|
+| Status | stable | stable | stable | stable | stable | beta | beta | beta |
+| Inventory scan (id, name, installed version) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Pending-upgrade detection | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Install | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Upgrade one package | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Upgrade all (job + schedule) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Uninstall | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Reinstall | ✓ | ✓ | ✓ | ✓ | ✓¹ | ✓ | ✓² | ✓ |
+| Upstream search | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Repository rollout | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — |
+| UpgradeAll blacklist honoured | ✓ pin | ✓ hold | ✓ `--ignore` | ✓ mask | ✓ hold³ | ✓ versionlock⁴ | ✗ refuse⁵ | ✓ pin⁶ |
+| Reboot-required signal | ✓ | ✓ | ✓ | —⁷ | —⁷ | ✓ | ✓ | ✓ |
+| Scope reported | machine / user / unknown | machine | machine | machine + user | machine | machine | machine | machine (macOS/Linux), user (WSL) |
+| AUR / build-from-source | — | — | ✓ yay | — | — | — | — | — |
+| Extra source with own terms | ✓ msstore | — | — | — | — | — | — | — |
+
+¹ snap has no reinstall verb — `snap refresh <id>` re-deploys the snap. ²
+`pkg install -f` reinstalls the same version. ³ needs a snapd with
+`refresh --hold`; on an older snapd the runner refuses the refresh instead of
+ignoring the blacklist. ⁴ needs the `dnf versionlock` plugin; missing plugin ⇒
+refusal, not a silent upgrade. ⁵ FreeBSD `pkg` has no per-package exclusion, so
+one blacklisted installed package makes the runner refuse the whole `pkg`
+upgrade-all. ⁶ formulas only — a blacklisted **cask** cannot be pinned, so the
+runner refuses the brew upgrade-all. ⁷ flatpak and snap report reboots through
+the job log only, not through the 3010 reboot state.
+
+How the rows are produced:
+
+| Feature | winget | apt | pacman + yay | flatpak | snap | dnf | pkg | brew |
+|---|---|---|---|---|---|---|---|---|
+| Pending upgrades read from | `winget upgrade` (locale-tolerant parser) | `apt list --upgradable` (held packages never count) | `checkupdates` + `yay -Qua` | dry-run `flatpak update --app --no-deploy --no-pull` | `snap refresh --list` | `dnf -q check-update` | dry-run `pkg upgrade -n` | `brew outdated` |
+| Blacklist lock | `winget pin add --blocking` | `apt-mark hold` | `--ignore` on the upgrade line | `flatpak mask` | `snap refresh --hold` | `dnf versionlock add` | none (refuse) | `brew pin` |
+| Reboot signal | exit 3010 / `0x8A150109` | `/var/run/reboot-required` | kernel package in the upgraded set | — | — | `/var/run/reboot-required` | `/var/run/reboot-required` | output states reboot/restart required ⇒ 3010 |
+| Action scope | `--scope machine`, retried without `--scope` | system | system | `--system`, retried with `--user` for user installs | system | system | system | WSL2 user brew in a dedicated distro; macOS/Linux host brew |
+
+Locks are applied for the duration of one action and released afterwards, so a
+blacklisted package stays installable and upgradeable by hand. A lock the
+runner finds already in place (administrator's own `apt-mark hold`, `brew pin`,
+…) is never removed. pkgmgr itself does not query CVE feeds — see
+[`cve-feasability.md`](cve-feasability.md) for why the core scanner is not
+wired in.
+
 ### Microsoft Store source and its terms of acceptance
 
 The Windows collector inventories two winget sources: the community `winget`
