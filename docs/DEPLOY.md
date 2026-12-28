@@ -108,6 +108,19 @@ needed for it. Housekeeping that is not covered by the platform scheduler:
 0  4 * * 0   cd /opt/ocs-backend && /opt/venv/bin/python manage.py pkgmgr_refresh_index >> /var/log/ocs-pkgmgr-index.log 2>&1
 ```
 
+### Assigning the collector bootstrap
+
+- `manage.py pkgmgr_setup --bootstrap-only --assign-to-group <id>` assigns
+  the collector bootstrap packages to one machine group.
+- `manage.py pkgmgr_setup --bootstrap-only --assign-to-all` assigns them to
+  **every OS-matching asset** — deliberately explicit, since it pushes
+  executable scripts through the deployment engine.
+- **New agents are covered automatically**: the hourly
+  `pkgmgrInventoryIngest` task reconciles the bootstrap packages against
+  all assets after every ingest, so machines that join the fleet later
+  receive the collectors without any manual step. The reconcile is
+  idempotent — existing successful Results are never reset.
+
 ## 6. Agent fleet rollout (optional)
 
 `pkgmgr_rollout` builds a self-contained bundle for Windows/Linux machines:

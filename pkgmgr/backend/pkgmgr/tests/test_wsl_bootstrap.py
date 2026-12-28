@@ -100,7 +100,7 @@ def test_bootstrap_preserves_unchanged_results_and_rearms_real_changes(bootstrap
 def test_bootstrap_only_does_not_touch_templates_or_schedulers(monkeypatch):
     calls = []
 
-    def fake_assign(self, group_id):
+    def fake_assign(self, group_id, assign_all=False):
         calls.append(group_id)
 
     def forbidden(self, *args, **kwargs):

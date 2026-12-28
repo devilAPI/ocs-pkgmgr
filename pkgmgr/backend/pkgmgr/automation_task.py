@@ -91,6 +91,8 @@ def run_inventory_ingest():
 
     from .ingestion import ingest_all_stale
 
+    from deployment.result.models import Result
+
     ingested = ingest_all_stale()
     # Orphaned runner/repo-definition FileManager rows are collected here,
     # not on every store call (see storage.store_script).
@@ -100,7 +102,31 @@ def run_inventory_ingest():
         collect_orphan_file_entries()
     except Exception:
         logger.exception("pkgmgr: orphaned file entry collection failed")
-    return {"ingested": ingested, "task": INVENTORY_TASK_NAME}
+    # New agents: reconcile the collector bootstrap packages against every
+    # OS-matching asset so machines that joined the fleet after the last
+    # manual setup run receive the collectors automatically. Idempotent by
+    # design: existing successful Results are never reset, only missing
+    # pending rows are created (pkgmgr_setup --bootstrap-only --assign-to-all).
+    bootstrap_assigned = 0
+    try:
+        from django.core.management import call_command
+
+        before, after = Result.objects.count(), None
+        call_command("pkgmgr_setup", "--bootstrap-only", "--assign-to-all")
+        after = Result.objects.count()
+        bootstrap_assigned = max(0, (after or before) - before)
+        if bootstrap_assigned:
+            logger.info(
+                "pkgmgr: bootstrap auto-assignment created %d Result row(s)",
+                bootstrap_assigned,
+            )
+    except Exception:
+        logger.exception("pkgmgr: bootstrap auto-assignment failed")
+    return {
+        "ingested": ingested,
+        "bootstrap_assigned": bootstrap_assigned,
+        "task": INVENTORY_TASK_NAME,
+    }
 
 
 def _scope_asset_ids(settings):

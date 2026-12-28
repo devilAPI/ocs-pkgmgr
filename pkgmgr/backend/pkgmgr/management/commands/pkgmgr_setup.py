@@ -82,13 +82,25 @@ class Command(BaseCommand):
             action="store_true",
             help="Reconcile/assign bootstrap scripts without changing templates or schedulers",
         )
+        parser.add_argument(
+            "--assign-to-all",
+            action="store_true",
+            help=(
+                "Assign the collector bootstrap packages to EVERY matching "
+                "asset (OS-matched), not just one group. Deliberately "
+                "explicit: this pushes executable scripts to the whole "
+                "fleet through the deployment engine."
+            ),
+        )
 
     def handle(self, *args, **options):
         config = load_config()
         # Stage updated scripts before pointing templates at them.  With
         # --bootstrap-only, wait for successful deployment Results before a
         # second normal setup run changes the template command.
-        self._assign_bootstrap_packages(options.get("assign_to_group"))
+        self._assign_bootstrap_packages(
+            options.get("assign_to_group"), assign_all=options.get("assign_to_all")
+        )
         if options.get("bootstrap_only"):
             self.stdout.write(self.style.SUCCESS("pkgmgr bootstrap reconciliation done."))
             return
@@ -213,7 +225,7 @@ class Command(BaseCommand):
         sync_scheduler_row(settings)
         self.stdout.write("inventory + automation scheduler rows synced")
 
-    def _assign_bootstrap_packages(self, group_id):
+    def _assign_bootstrap_packages(self, group_id, assign_all=False):
         """Reconcile bootstrap actions/files and assign them when requested.
 
         Existing successful Results are left untouched when script content is
@@ -313,8 +325,8 @@ class Command(BaseCommand):
 
         for name, os_key, scripts, dest_dir in bootstrap_specs:
             package = Package.objects.filter(name=name).first()
-            if package is None and group is None:
-                # A no-group setup reconciles existing bootstraps only; it
+            if package is None and group is None and not assign_all:
+                # A no-target setup reconciles existing bootstraps only; it
                 # must not create unassigned packages as a side effect.
                 continue
             changed = package is None
@@ -440,11 +452,17 @@ class Command(BaseCommand):
                 changed = True
 
             keep_ids = None
-            if group is not None:
+            if group is not None or assign_all:
+                if group is not None:
+                    assets_qs = group.assets.all()
+                else:
+                    from asset.inventory_base.models import InventoryBase
+
+                    assets_qs = InventoryBase.objects.all()
                 keep_ids = [
-                    asset.id for asset in group.assets.all() if _matches(asset, os_key)
+                    asset.id for asset in assets_qs if _matches(asset, os_key)
                 ]
-                for asset in group.assets.filter(id__in=keep_ids):
+                for asset in assets_qs.filter(id__in=keep_ids):
                     row, created = Result.objects.get_or_create(
                         package=package,
                         asset=asset,
@@ -456,7 +474,7 @@ class Command(BaseCommand):
                         )
                     else:
                         metadata = {}
-                        if row.group_id != group.id:
+                        if group is not None and row.group_id != group.id:
                             row.group = group
                             metadata["group"] = group
                         if row.name != name:
