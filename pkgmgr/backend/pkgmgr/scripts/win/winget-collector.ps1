@@ -57,15 +57,19 @@ function ConvertTo-AclSid {
 }
 
 function Test-SecureDirectory {
+    # $script:SecureDirReason records WHY a directory was refused so error
+    # messages can name the exact failing condition instead of a generic
+    # "unavailable or unsafe".
     param([string]$Path)
+    $script:SecureDirReason = ''
     try {
         if (-not (Test-Path -LiteralPath $Path)) {
             $null = New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop
         }
         $item = Get-Item -LiteralPath $Path -ErrorAction Stop
-        if (-not $item.PSIsContainer) { return $false }
-        if ($item.LinkType) { return $false }
-        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        if (-not $item.PSIsContainer) { $script:SecureDirReason = 'not a directory'; return $false }
+        if ($item.LinkType) { $script:SecureDirReason = "link type $($item.LinkType)"; return $false }
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { $script:SecureDirReason = 'reparse point'; return $false }
         if ($script:IsWindowsPlatform) {
             $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
             # Locale-independent ownership proof via well-known SIDs:
@@ -74,7 +78,10 @@ function Test-SecureDirectory {
             # refuses a perfectly hardened directory.
             $currentSid = "$([Security.Principal.WindowsIdentity]::GetCurrent().User)"
             $ownerSid = ConvertTo-AclSid -Reference $acl.Owner
-            if ($ownerSid -ne $currentSid -and $ownerSid -notmatch '^(S-1-5-18|S-1-5-32-544)$') { return $false }
+            if ($ownerSid -ne $currentSid -and $ownerSid -notmatch '^(S-1-5-18|S-1-5-32-544)$') {
+                $script:SecureDirReason = "owner SID $ownerSid (current $currentSid)"
+                return $false
+            }
             $writeRights = [Security.AccessControl.FileSystemRights]::Write -bor
                 [Security.AccessControl.FileSystemRights]::Modify -bor
                 [Security.AccessControl.FileSystemRights]::FullControl
@@ -86,12 +93,14 @@ function Test-SecureDirectory {
                 if ($rule.AccessControlType -eq 'Allow' -and
                     ($rule.FileSystemRights -band $writeRights) -ne 0 -and
                     $ruleSid -match '^(S-1-1-0|S-1-5-32-545|S-1-5-11)$') {
+                    $script:SecureDirReason = "unsafe write ACE for SID $ruleSid"
                     return $false
                 }
             }
         }
         return $true
     } catch {
+        $script:SecureDirReason = "exception: $($_.Exception.Message)"
         return $false
     }
 }
@@ -99,7 +108,7 @@ function Test-SecureDirectory {
 function Initialize-Logging {
     param([string]$Directory, [string]$Prefix)
     if (-not (Test-SecureDirectory -Path $Directory)) {
-        throw "secure log directory is unavailable or unsafe: $Directory"
+        throw "secure log directory is unavailable or unsafe: $Directory ($($script:SecureDirReason))"
     }
     $name = '{0}-{1:yyyyMMdd-HHmmss}-{2}-{3}.log' -f $Prefix, (Get-Date), $PID, ([guid]::NewGuid().ToString('N'))
     $path = Join-Path $Directory $name
