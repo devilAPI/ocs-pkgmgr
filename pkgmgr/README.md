@@ -49,7 +49,9 @@ rollout and Settings.
   last-run status and optional email-on-failure notifications. Runs
   through the v3 automation scheduler; this is the v3 replacement of the
   v2 scheduledTasks PHP plugin.
-- **Analytics** — Dashboard with per-package-manager pie, update-status
+- **Analytics** — Dashboard with per-package-manager pie (only machines
+  where that manager is actually available are counted, so a provider that
+  is missing on a host does not inflate its slice), update-status
   pie and top-10 pending packages; clicking the "updates missing" slice
   drills down to the affected machines with per-machine pending-upgrade
   counts and an "Upgrade all" button.

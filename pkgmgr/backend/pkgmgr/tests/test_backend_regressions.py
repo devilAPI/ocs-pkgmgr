@@ -1248,3 +1248,41 @@ def test_settings_payload_includes_the_installed_version(api_rf, user, db):
     response = view.patch(patch_request)
     assert response.status_code == 200
     assert response.data["installed_version"] == views._installed_extension_version()
+
+
+def test_by_manager_chart_counts_only_available_managers(assets, user, api_rf, monkeypatch):
+    """A provider that is "not available" on a machine has no packages there.
+
+    Counting those machines overstates coverage in the dashboard pie, so the
+    aggregate only includes states whose manager is actually available. Assets
+    without a manager keep their existing none/unknown buckets.
+    """
+
+    PkgMachineState.objects.create(
+        asset=assets[0], manager="apt", pm_available=True, pending_upgrade_count=1
+    )
+    PkgMachineState.objects.create(
+        asset=assets[1], manager="apt", pm_available=False, last_error="apt missing"
+    )
+    PkgMachineState.objects.create(
+        asset=assets[2], manager="apt", pm_available=False, last_error="apt missing"
+    )
+    PkgMachineState.objects.create(
+        asset=assets[0], manager="flatpak", pm_available=True
+    )
+    PkgMachineState.objects.create(
+        asset=assets[1], manager="", pm_available=False
+    )
+
+    monkeypatch.setattr(views, "visible_asset_ids_for", lambda request: None)
+    view = views.PkgmgrDashboardView()
+    request = _get_request(view, api_rf, "/pkgmgr/dashboard/", user)
+    response = view.get(request)
+
+    by_manager = response.data["by_manager"]
+    assert by_manager["apt"] == 1, "only the machine where apt is available counts"
+    assert by_manager["flatpak"] == 1
+    # An unknown manager keeps its legacy bucket instead of vanishing.
+    assert by_manager["none"] == 1
+    # The frontend plots exactly these keys.
+    assert set(by_manager) == {"apt", "flatpak", "none"}

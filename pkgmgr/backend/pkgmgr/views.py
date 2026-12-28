@@ -915,7 +915,15 @@ class PkgmgrDashboardView(APIView):
         )
         for row in manager_rows:
             manager = row["manager"]
-            key = manager or ("unknown" if row["pm_available"] else "none")
+            if manager:
+                # A machine where this package manager is not available has no
+                # packages for it, so counting it would overstate provider
+                # coverage in the pie chart.
+                if not row["pm_available"]:
+                    continue
+                key = manager
+            else:
+                key = "unknown" if row["pm_available"] else "none"
             if key in disabled:
                 continue
             by_manager[key] = by_manager.get(key, 0) + row["count"]
