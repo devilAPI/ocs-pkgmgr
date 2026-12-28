@@ -310,8 +310,41 @@ if [ -z "$PYTHON" ]; then
   if [ -n "$PYTHON" ]; then ok "found via running process: $PYTHON"; fi
 fi
 if [ -z "$PYTHON" ]; then
-  for cand in "$BACKEND/../venv/bin/python" "$BACKEND/venv/bin/python" /opt/venv/bin/python /opt/*/venv/bin/python; do
+  # b0) the interpreter manage.py itself was installed for (its shebang)
+  #     is the most authoritative source on non-standard layouts.
+  shebang="$(head -n1 "$MANAGEPY" 2>/dev/null || true)"
+  case "$shebang" in
+    '#!'*) cand="${shebang#??}"; cand="${cand%% *}"; cand="${cand%\ }" ;;
+    *) cand="" ;;
+  esac
+  if [ -n "$cand" ] && [ -x "$cand" ] && is_python_bin "$cand" \
+    && "$cand" -c 'import django' >/dev/null 2>&1; then
+    PYTHON="$cand"
+    ok "found via manage.py shebang: $PYTHON"
+  fi
+fi
+if [ -z "$PYTHON" ]; then
+  for cand in "$BACKEND/../venv/bin/python" "$BACKEND/venv/bin/python" \
+    "$BACKEND/.venv/bin/python" "$BACKEND/env/bin/python" \
+    "$BACKEND/../.venv/bin/python" "$BACKEND/../env/bin/python" \
+    "$BACKEND/../ocs-venv/bin/python" \
+    /opt/venv/bin/python /opt/*/venv/bin/python /opt/*/*/venv/bin/python \
+    /usr/share/ocsinventory*/venv/bin/python /usr/share/ocsinventory*/.venv/bin/python \
+    /srv/venv/bin/python /srv/*/venv/bin/python; do
     if [ -x "$cand" ] && "$cand" -c 'import django' >/dev/null 2>&1; then PYTHON="$cand"; break; fi
+  done
+fi
+if [ -z "$PYTHON" ]; then
+  # b2) bounded sweep for any venv near the backend or under the common
+  #     roots (only venvs whose python can import django count).
+  for root in "$(dirname "$BACKEND")" "$BACKEND" /opt /srv /usr/share; do
+    [ -d "$root" ] || continue
+    while IFS= read -r cfg; do
+      cand="$(dirname "$cfg")/bin/python"
+      if [ -x "$cand" ] && "$cand" -c 'import django' >/dev/null 2>&1; then
+        PYTHON="$cand"; break 2
+      fi
+    done < <(find "$root" -maxdepth 4 -name pyvenv.cfg 2>/dev/null)
   done
 fi
 if [ -z "$PYTHON" ]; then
@@ -319,7 +352,12 @@ if [ -z "$PYTHON" ]; then
     if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import django' >/dev/null 2>&1; then PYTHON="$(command -v "$cand")"; break; fi
   done
 fi
-[ -n "$PYTHON" ] || die "backend Python not found. Pass --python <venv python> (it must be able to import django)."
+if [ -z "$PYTHON" ]; then
+  hint="$(head -n1 "$MANAGEPY" 2>/dev/null || true)"
+  echo "  tried: running server process, manage.py shebang (${hint:-none})," >&2
+  echo "        venv candidates next to the backend, pyvenv.cfg sweep, python3" >&2
+  die "backend Python not found. Pass --python <venv python> (it must be able to import django)."
+fi
 "$PYTHON" -c 'import django' >/dev/null 2>&1 || die "$PYTHON cannot import django - wrong interpreter for this backend?"
 ok "python: $PYTHON"
 

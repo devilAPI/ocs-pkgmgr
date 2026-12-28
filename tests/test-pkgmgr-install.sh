@@ -531,6 +531,30 @@ else
   bad "cmdline python not discovered: $(grep -i python "$FIX/out" | head -3)"
 fi
 
+# ============ 11b. python discovery falls back to the manage.py shebang
+echo '== 11b. python discovery reads the manage.py shebang (non-standard layout) =='
+new_fixture t11b
+cat > "$FIX/bin/pgrep" <<'SHIM'
+#!/bin/bash
+# fixture pgrep: never reports anything - no server is running
+exit 0
+SHIM
+chmod +x "$FIX/bin/pgrep"
+# non-standard venv location: only the manage.py shebang names it
+mkdir -p "$FIX/srv/weird-venv/bin"
+write_fake_python "$FIX/srv/weird-venv/bin/python"
+printf '#!%s\nimport os\n' "$FIX/srv/weird-venv/bin/python" > "$BACKEND/manage.py"
+env FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" FAKE_BACKEND="$BACKEND" \
+  PATH="$FIX/bin:$PATH" \
+  bash "$INSTALL" --backend "$BACKEND" --console "$CONSOLE" --yes >"$FIX/out" 2>"$FIX/err"
+RC=$?
+assert_exit 0 'install with shebang-discovered python exits 0'
+if grep -qF "found via manage.py shebang: $FIX/srv/weird-venv/bin/python" "$FIX/out"; then
+  ok 'python discovered from the manage.py shebang'
+else
+  bad "shebang python not discovered: $(grep -i python "$FIX/out" | head -3)"
+fi
+
 # ======================================================= 12. static guarantees
 echo '== 12. static guarantees in install.sh =='
 if grep -q 'need tar' "$INSTALL"; then bad 'unused tar requirement still present'; else ok 'no unused tar requirement'; fi
