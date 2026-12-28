@@ -55,33 +55,42 @@ Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* 
 
 ### Provider feature matrix
 
-| | winget | apt | pacman + yay | flatpak | snap | dnf | pkg | brew |
+| Feature | winget | apt | pacman + yay | flatpak | snap | dnf | pkg | brew |
 |---|---|---|---|---|---|---|---|---|
-| Inventory + pending upgrades | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Install / upgrade / uninstall | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Reinstall | ✓ | ✓ | ✓ | ✓ | ✓ ¹ | ✓ | ✓ ² | ✓ |
-| Upgrade all + schedule | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Repository rollout | ✓ | ✓ | ✓ | ✓ | – | ✓ | – | – |
-| Blacklist lock | pin | hold | `--ignore` | mask | hold ³ | versionlock ⁴ | – ⁵ | pin ⁶ |
-| Reboot-required signal | 3010 ⁷ | file ⁷ | kernel ⁷ | – | – | file ⁷ | file ⁷ | text ⁷ |
-| AUR build support | – | – | ✓ | – | – | – | – | – |
+| Inventory + pending upgrades | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Install / upgrade / uninstall | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Upgrade all + schedule | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Reinstall | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 ¹ | 🟢 | 🟡 ² | 🟢 |
+| Repository rollout | 🟢 | 🟢 | 🟢 | 🟢 | ⚪ | 🟢 | ⚪ | ⚪ |
+| UpgradeAll blacklist lock | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 ³ | 🟡 ⁴ | 🔴 ⁵ | 🟡 ⁶ |
+| Reboot-required signal | 🟢 | 🟢 | 🟢 | ⚪ | ⚪ | 🟢 | 🟢 | 🟢 |
+| AUR build support | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ | ⚪ |
 
-¹ `snap refresh <id>` — snap has no reinstall verb. ² `pkg install -f` reinstalls
-the same version. ³ needs a snapd with `refresh --hold`; ⁴ needs the
-`dnf versionlock` plugin — without it the upgrade-all is refused. ⁵ FreeBSD `pkg`
-has no per-package exclusion, ⁶ brew can pin formulas but never a cask: both
-refuse the upgrade-all instead of ignoring the blacklist. ⁷ `file` =
-`/var/run/reboot-required`, `kernel` = a kernel package was in the upgraded set,
-`text` = brew output states that a reboot is required, winget maps exit 3010 /
-`0x8A150109`; flatpak and snap only log the restart hint.
+| Legend | Meaning |
+|---|---|
+| 🟢 | Full support — works out of the box, no prerequisite |
+| 🟡 | Works with a prerequisite or a provider-specific verb (see footnote) |
+| 🔴 | The blacklist cannot be enforced for this provider, so the runner **refuses** the upgrade-all instead of upgrading a blacklisted package |
+| ⚪ | Not applicable — the provider has no such concept |
 
-Locks are applied for one action and released afterwards, so a blacklisted
-package stays installable and upgradeable by hand; a lock found already in place
-(your own `apt-mark hold`, `brew pin`, …) is never removed. apt, pacman, dnf,
-pkg and snap are system-wide; flatpak deploys `--system` and retries with
-`--user`; winget installs `--scope machine` and retries without a scope; brew on
-Windows is a per-user WSL2 distro, on macOS/Linux the host brew. pkgmgr itself
-does not query CVE feeds — see [`cve-feasability.md`](cve-feasability.md).
+¹ `snap refresh <id>` — snap has no reinstall verb, refresh re-deploys the snap.
+² `pkg install -f` reinstalls the same version. ³ needs a snapd with
+`refresh --hold`; ⁴ needs the `dnf versionlock` plugin — without the prerequisite
+the upgrade-all is refused. ⁵ FreeBSD `pkg` has no per-package exclusion,
+⁶ brew can pin formulas but never a cask: both refuse the upgrade-all instead of
+ignoring the blacklist. `pin` / `hold` / `--ignore` / `mask` / `versionlock` are
+the locks the runner applies for one action and releases afterwards, so a
+blacklisted package stays installable and upgradeable by hand; a lock found
+already in place (your own `apt-mark hold`, `brew pin`, …) is never removed.
+
+Reboot signals: apt/dnf/pkg read `/var/run/reboot-required`, pacman treats a
+kernel package in the upgraded set as a reboot, brew only when its output states
+that a reboot is required, winget maps exit 3010 / `0x8A150109`. flatpak and
+snap log a restart hint only. apt, pacman, dnf, pkg and snap act system-wide;
+flatpak deploys `--system` and retries with `--user`; winget installs
+`--scope machine` and retries without a scope; brew on Windows is a per-user WSL2
+distro, on macOS/Linux the host brew. pkgmgr itself does not query CVE feeds —
+see [`cve-feasability.md`](cve-feasability.md).
 
 ### Microsoft Store source and its terms of acceptance
 
