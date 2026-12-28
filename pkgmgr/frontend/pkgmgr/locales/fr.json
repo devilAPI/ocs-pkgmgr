@@ -220,7 +220,13 @@
     "retry_review_hint": "Vérifiez les cibles en échec et les processus exacts qui seront fermés, puis confirmez pour créer la nouvelle tentative.",
     "retry_confirm": "Confirmer la nouvelle tentative",
     "targets_limit_exceeded": "Les tâches manuelles sont limitées à {limit} cibles. Réduisez la sélection ou utilisez l'automatisation planifiée pour les flottes plus importantes.",
-    "targets_limit_scheduled": "Utilisez l'automatisation planifiée pour les flottes plus importantes (limite manuelle : {limit} cibles)."
+    "targets_limit_scheduled": "Utilisez l'automatisation planifiée pour les flottes plus importantes (limite manuelle : {limit} cibles).",
+    "maintenance_title": "Maintenance",
+    "maintenance_hint": "Exécuter immédiatement l'ingestion horaire de l'inventaire ou la mise à niveau automatique planifiée au lieu d'attendre leur prochaine exécution.",
+    "maintenance_ingest_now": "Exécuter l'ingestion maintenant",
+    "maintenance_ingest_done": "Ingestion terminée : {count} machine(s) traitée(s).",
+    "maintenance_automation_now": "Exécuter la mise à niveau maintenant",
+    "maintenance_automation_done": "Exécution de la mise à niveau terminée. {detail}"
   },
   "category.Package managers": "Gestionnaires de paquets"
 }

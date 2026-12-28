@@ -30,6 +30,12 @@ export async function createComponent(api) {
 				refreshing: false,
 				refreshMsg: null,
 				refreshOk: false,
+				ingesting: false,
+				ingestMsg: null,
+				ingestOk: false,
+				runningAutomation: false,
+				automationMsg: null,
+				automationOk: false,
 				allManagers: ALL_MANAGERS,
 				settings: {
 					auto_upgrade_enabled: false,
@@ -144,6 +150,47 @@ export async function createComponent(api) {
 				}
 			},
 
+			// run the hourly inventory-ingest task (ingest changed
+			// assets + reconcile collector bootstraps) right now
+			async runIngest() {
+				if (this.ingesting) return
+				this.ingesting = true
+				this.ingestMsg = null
+				this.ingestOk = false
+				try {
+					const res = await this.$api.generic.post("/pkgmgr/ingest/")
+					this.ingestMsg = this.$t("pkgmgr.maintenance_ingest_done", {
+						count: res?.ingested ?? 0,
+					})
+					this.ingestOk = true
+				} catch (e) {
+					this.ingestMsg = formatApiError(e)
+					this.ingestOk = false
+				} finally {
+					this.ingesting = false
+				}
+			},
+
+			// run the scheduled auto-upgrade task right now (off-schedule)
+			async runAutomation() {
+				if (this.runningAutomation) return
+				this.runningAutomation = true
+				this.automationMsg = null
+				this.automationOk = false
+				try {
+					const res = await this.$api.generic.post("/pkgmgr/automation/run/")
+					this.automationMsg = this.$t("pkgmgr.maintenance_automation_done", {
+						detail: res?.detail || res?.summary || "",
+					})
+					this.automationOk = true
+				} catch (e) {
+					this.automationMsg = formatApiError(e)
+					this.automationOk = false
+				} finally {
+					this.runningAutomation = false
+				}
+			},
+
 			formatDate(value) {
 				if (!value) return "-"
 				return new Date(value).toLocaleString(this.$i18n.locale)
@@ -159,6 +206,8 @@ export async function createComponent(api) {
 				<Alert v-if="errored" variant="danger" :message="errormsg" />
 				<Alert v-if="saved" variant="success" :message="$t('pkgmgr.settings_saved')" />
 				<Alert v-if="refreshMsg" :variant="refreshOk ? 'success' : 'danger'" :message="refreshMsg" />
+		<Alert v-if="ingestMsg" :variant="ingestOk ? 'success' : 'danger'" :message="ingestMsg" />
+		<Alert v-if="automationMsg" :variant="automationOk ? 'success' : 'danger'" :message="automationMsg" />
 				<Loader v-if="loading" />
 				<div v-else>
 					<div class="card mb-3">
@@ -198,6 +247,28 @@ export async function createComponent(api) {
 								{{ formatDate(settings.last_index_refresh) }}
 							</div>
 							<div class="text-muted small">{{ $t('pkgmgr.settings_sources_hint') }}</div>
+						</div>
+					</div>
+					<div class="card mb-3">
+						<div class="card-header">{{ $t('pkgmgr.maintenance_title') }}</div>
+						<div class="card-body">
+							<p class="text-muted small">{{ $t('pkgmgr.maintenance_hint') }}</p>
+							<div class="d-flex gap-2 flex-wrap">
+								<button
+									class="btn btn-primary"
+									:disabled="ingesting"
+									@click="runIngest"
+								>
+									{{ $t('pkgmgr.maintenance_ingest_now') }}
+								</button>
+								<button
+									class="btn btn-secondary"
+									:disabled="runningAutomation"
+									@click="runAutomation"
+								>
+									{{ $t('pkgmgr.maintenance_automation_now') }}
+								</button>
+							</div>
 						</div>
 					</div>
 					<div class="card">

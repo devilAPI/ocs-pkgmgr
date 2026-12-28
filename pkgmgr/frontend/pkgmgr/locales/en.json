@@ -220,7 +220,13 @@
     "retry_review_hint": "Check the failed targets and exact processes that will be closed, then confirm to create the retry job.",
     "retry_confirm": "Confirm retry",
     "targets_limit_exceeded": "Manual jobs are limited to {limit} targets. Reduce the selection or use scheduled automation for larger fleets.",
-    "targets_limit_scheduled": "Use scheduled automation for larger fleets (manual limit: {limit} targets)."
+    "targets_limit_scheduled": "Use scheduled automation for larger fleets (manual limit: {limit} targets).",
+    "maintenance_title": "Maintenance",
+    "maintenance_hint": "Run the hourly inventory ingest or the scheduled auto-upgrade immediately instead of waiting for their next scheduled run.",
+    "maintenance_ingest_now": "Run inventory ingest now",
+    "maintenance_ingest_done": "Inventory ingest finished: {count} machine(s) processed.",
+    "maintenance_automation_now": "Run auto-upgrade now",
+    "maintenance_automation_done": "Auto-upgrade run finished. {detail}"
   },
   "category.Package managers": "Package managers"
 }
