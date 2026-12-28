@@ -431,9 +431,21 @@ if [ "$NO_FRONTEND" -eq 1 ]; then
   warn "frontend part skipped (--no-frontend)"
 else
   if [ -n "$CONSOLE" ]; then
-    [ -d "$CONSOLE/public/extensions" ] || die "$CONSOLE has no public/extensions/ - pass the console root that has it"
-    CONSOLE_EXT_DIR="$CONSOLE/public/extensions"
-    ok "console: $CONSOLE (via --console)"
+    # three accepted forms: the console root with public/extensions/
+    # (dev-repo layout), the console root with extensions/ directly
+    # (built SPA / apt package layout), or the extensions folder itself
+    if [ -d "$CONSOLE/public/extensions" ]; then
+      CONSOLE_EXT_DIR="$CONSOLE/public/extensions"
+      ok "console: $CONSOLE (via --console)"
+    elif [ -d "$CONSOLE/extensions" ]; then
+      CONSOLE_EXT_DIR="$CONSOLE/extensions"
+      ok "console: $CONSOLE (built-SPA layout, via --console)"
+    elif [ "$(basename "$CONSOLE")" = "extensions" ] && [ -d "$CONSOLE" ]; then
+      CONSOLE_EXT_DIR="${CONSOLE%/}"
+      ok "console extensions folder: $CONSOLE_EXT_DIR (via --console)"
+    else
+      die "$CONSOLE has no public/extensions/ and no extensions/ - pass the console root (or its extensions folder)"
+    fi
   else
     collect_console_candidates() { # prints every distinct public/extensions dir
       local d root
@@ -447,11 +459,15 @@ else
               if [ -d "$d/extensions" ]; then printf '%s\n' "$d/extensions"; fi
             done || true
       done < <(split_roots "$WEBCONF_DIRS")
-      # b) common console locations under the discovery roots
+      # b) common console locations under the discovery roots: both the
+      #    dev-repo layout (*/public/extensions) and the built-SPA /
+      #    apt-package layout (*/extensions directly under the root)
       while IFS= read -r root; do
         [ -d "$root" ] || continue
-        for d in "$root"/*/public "$root"/ocs*/public "$root"/OCS*/public; do
-          if [ -d "$d/extensions" ]; then printf '%s\n' "$d/extensions"; fi
+        for d in "$root"/*/public "$root"/*/extensions \
+          "$root"/ocs*/public "$root"/ocs*/extensions \
+          "$root"/OCS*/public "$root"/OCS*/extensions; do
+          [ -d "$d/extensions" ] && printf '%s\n' "$d/extensions"
         done
       done < <(split_roots "$DISCOVERY_ROOTS")
     }

@@ -618,6 +618,45 @@ else
   bad 'copy is not atomic (no staging + mv swap)'
 fi
 
+# ================== 12a. built-SPA / apt console layout (extensions/ directly)
+echo '== 12a. apt console layout: extensions/ directly under the console root =='
+new_fixture t12a
+printf '#!/bin/bash\nexit 0\n' > "$FIX/bin/pgrep"; chmod +x "$FIX/bin/pgrep"
+# apt layout: console root has extensions/ directly (no public/), and the
+# extensions dir is OUTSIDE the backend EXTENSIONS_DIR candidate glob
+APTCONSOLE="$FIX/usr-share/ocsinventory-frontend"
+mkdir -p "$APTCONSOLE/extensions"
+env FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" FAKE_BACKEND="$BACKEND" \
+  PATH="$FIX/bin:$PATH" \
+  bash "$INSTALL" --backend "$BACKEND" --python "$FIX/bin/python" --console "$APTCONSOLE" --yes >"$FIX/out" 2>"$FIX/err"
+RC=$?
+assert_exit 0 'install with the apt console layout (--console root) exits 0'
+if grep -qF "console: $APTCONSOLE (built-SPA layout, via --console)" "$FIX/out"; then
+  ok 'apt console root accepted (built-SPA layout)'
+else
+  bad "apt console root not accepted: $(grep -i console "$FIX/out" | head -3)"
+fi
+# the extensions folder itself must also be accepted
+new_fixture t12a2
+printf '#!/bin/bash\nexit 0\n' > "$FIX/bin/pgrep"; chmod +x "$FIX/bin/pgrep"
+APTCONSOLE="$FIX/usr-share/ocsinventory-frontend"
+mkdir -p "$APTCONSOLE/extensions"
+env FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" FAKE_BACKEND="$BACKEND" \
+  PATH="$FIX/bin:$PATH" \
+  bash "$INSTALL" --backend "$BACKEND" --python "$FIX/bin/python" --console "$APTCONSOLE/extensions" --yes >"$FIX/out" 2>"$FIX/err"
+RC=$?
+assert_exit 0 'install with --console <extensions folder> exits 0'
+if grep -qF "console extensions folder: $APTCONSOLE/extensions (via --console)" "$FIX/out"; then
+  ok 'extensions folder accepted directly via --console'
+else
+  bad "extensions folder via --console rejected: $(grep -i console "$FIX/out" | head -3)"
+fi
+if grep -q '"$root"\/*/extensions' "$INSTALL" 2>/dev/null; then
+  bad 'discovery glob unescaped'
+else
+  ok 'apt console layout in the auto-discovery glob'
+fi
+
 # ============================================ 12b. uninstall scheduler cleanup
 echo '== 12b. uninstall cleans ONLY pkgmgr scheduler rows before removing the app =='
 new_fixture t12b
