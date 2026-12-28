@@ -384,7 +384,7 @@ Write-Host "== collector: winget-repo and Store sources are merged by id =="
 # the source that owns it. Store rows that carry no actionable id (MSIX or ARP
 # paths) are skipped, while an unsafe id in the primary source stays fatal.
 $scanSource = Get-Content $collector -Raw
-$scanStart = $scanSource.IndexOf('function Get-WingetListProbe')
+$scanStart = $scanSource.IndexOf('function Resolve-NoTableMeaning')
 $scanEnd = $scanSource.IndexOf('function Test-CachePayload', $scanStart)
 Assert-That ($scanStart -ge 0 -and $scanEnd -gt $scanStart) 'collector exposes the per-source list probe'
 Invoke-Expression $scanSource.Substring($scanStart, $scanEnd - $scanStart)
@@ -393,7 +393,9 @@ function Get-WingetVersion { return 'v1.30.320' }
 function Get-WingetScopeMap { return @{ Map = @{}; Complete = $true; Conflict = $false } }
 $script:WingetSources = @('winget', 'msstore')
 $script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
-$script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Keine'
+# use the pattern shipped by the collector so the locale coverage under
+# test is the one that runs in production
+$script:NoTableNoisePattern = ([regex]::Match($scanSource, '\$script:NoTableNoisePattern = ''([^'']*)''')).Groups[1].Value
 $script:InvalidPackageIdCount = 0
 
 $wingetRowsFixture = New-Table -Headers @('Name', 'ID', 'Version', $germanAvail, $germanSource) -Columns $lcols -Rows @(
@@ -440,6 +442,53 @@ function Invoke-WingetCapture {
 $unsafeScan = Invoke-WingetScan
 Assert-That ($unsafeScan.error -match 'unsafe package id') 'unsafe id in the primary source stays a visible error'
 Assert-That (-not $unsafeScan.cacheable) 'unsafe id in the primary source blocks caching'
+
+
+Write-Host "== collector: a localized 'nothing installed' notice is not a parse failure =="
+# `winget list --source msstore` on a machine without Store packages prints a
+# single localized sentence and no table at all. That is an empty source, not
+# an unsupported locale; it must not poison the cache or the error text.
+function Invoke-WingetCapture {
+    param([string[]]$WingetArgs, [int]$TimeoutSec)
+    if ($WingetArgs -contains 'upgrade') {
+        return @{ Code = 0; Output = @('Keine verfuegbaren Upgrades gefunden.') }
+    }
+    if (($WingetArgs -join ' ') -match '--source msstore') {
+        return @{ Code = 0; Output = @('Kein installiertes Paket gefunden, das den Eingabekriterien entspricht.') }
+    }
+    if (($WingetArgs -join ' ') -match '--scope') {
+        return @{ Code = 0; Output = @($t1RowsFixture) }
+    }
+    return @{ Code = 0; Output = @($t1RowsFixture) }
+}
+$t1RowsFixture = New-Table -Headers @('Name', 'ID', 'Version', $germanAvail, $germanSource) -Columns $lcols -Rows @(
+    @('Microsoft Edge', 'Microsoft.Edge', '159.0.4402.78', '', 'winget')
+)
+$emptyStoreScan = Invoke-WingetScan
+Assert-That ([string]::IsNullOrEmpty($emptyStoreScan.error)) "an empty msstore source is not an inventory error (was '$($emptyStoreScan.error)')"
+Assert-That ($emptyStoreScan.cacheable) 'an empty msstore source keeps the payload cacheable'
+Assert-That ($emptyStoreScan.installed.Count -eq 1) 'winget rows survive an empty msstore source'
+Assert-That (-not $emptyStoreScan.partial) 'an empty msstore source does not mark the scan partial'
+
+# A genuinely unparseable table is still reported, and now names the line.
+function Invoke-WingetCapture {
+    param([string[]]$WingetArgs, [int]$TimeoutSec)
+    if ($WingetArgs -contains 'upgrade') {
+        return @{ Code = 0; Output = @('Keine verfuegbaren Upgrades gefunden.') }
+    }
+    if (($WingetArgs -join ' ') -match '--source msstore') {
+        return @{ Code = 0; Output = @(
+            'Spalte Eins     Spalte Zwei   Spalte Drei',
+            'foo             bar           baz',
+            'alpha           beta          gamma'
+        ) }
+    }
+    return @{ Code = 0; Output = @($t1RowsFixture) }
+}
+$brokenStoreScan = Invoke-WingetScan
+Assert-That ($brokenStoreScan.error -match 'table header not recognized') 'a table-like unparsed output is still an error'
+Assert-That ($brokenStoreScan.error -match 'Spalte Eins') 'the error names the offending line'
+Assert-That (-not $brokenStoreScan.cacheable) 'an unparsed table blocks caching'
 
 Write-Host "== collector without winget: inventory never breaks =="
 # run the collector with the same interpreter running this test

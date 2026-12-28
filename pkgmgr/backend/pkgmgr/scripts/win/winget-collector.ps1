@@ -41,7 +41,7 @@ $script:LastTableColumnsResolved = $false
 $script:WingetSources = @('winget', 'msstore')
 # APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND: an empty source is not an error.
 $script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
-$script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Keine|Aucune|No hay|Nessun|Ning|Nenhum|Non ci sono|Brak|Niczego|Yok|Yukseltme|Nincs|Ingen|Ei paiv'
+$script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Kein|Aucun|Aucune|No hay|No se |Nessun|Non ci sono|Ning|Nenhum|Geen|Brak|Niczego|Yok|Yukseltme|Nincs|Ingen|Ei paiv|Keine Pakete|Geen pakket'
 if (-not $LogDir) {
     $LogDir = if ($env:PKG_LOG_DIR) { $env:PKG_LOG_DIR } else { Join-Path $CacheDir 'logs' }
 }
@@ -386,6 +386,25 @@ function Find-WingetTableHeader {
     return Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
 }
 
+function Resolve-NoTableMeaning {
+    # No dashed rule means winget printed no table at all.  With exit code 0
+    # that is normally a one-line "nothing found" notice in the console
+    # language (German: "Kein installiertes Paket gefunden ..."), which must
+    # not be reported as a parse failure - and must not poison the scan cache.
+    # Only output that still looks tabular is a genuine parse failure.
+    param([string[]]$Lines)
+    $meaningful = @($Lines | ForEach-Object { "$_" } | Where-Object { "$($_.Trim())" })
+    $unrecognized = @($meaningful | Where-Object { $_ -notmatch $script:NoTableNoisePattern })
+    if ($unrecognized.Count -eq 0) {
+        return @{ Empty = $true; Detail = '' }
+    }
+    # Two column-ish lines or three unknown lines mean a table we failed to
+    # recognise rather than a notice.
+    $columnish = @($unrecognized | Where-Object { $_ -match '\S\s{2,}\S' })
+    $looksTabular = ($unrecognized.Count -ge 3) -or ($columnish.Count -ge 2)
+    return @{ Empty = (-not $looksTabular); Detail = "$($unrecognized[0])" }
+}
+
 function Get-HeaderColumnStarts {
     # Structural, locale-independent column detection: the first non-space,
     # then every position where a run of >= MinGap spaces is followed by a
@@ -648,10 +667,12 @@ function Get-WingetScopeMap {
         $lines = @($result.Output | ForEach-Object { "$_" })
         $probe = @(Convert-WingetList -Lines $lines)
         if ($script:LastTableHeaderIndex -lt 0) {
-            $meaningful = @($lines | Where-Object { "$($_.Trim())" })
-            if ($meaningful.Count -gt 0 -and
-                @($meaningful | Where-Object { $_ -notmatch $script:NoTableNoisePattern }).Count -gt 0) {
+            $meaning = Resolve-NoTableMeaning -Lines $lines
+            if (-not $meaning.Empty) {
                 $complete = $false
+            } elseif ($meaning.Detail) {
+                # A one-line "nothing found" notice is informational only.
+                Write-Log "winget list --scope $scope reported: $($meaning.Detail)"
             }
             continue
         }
@@ -681,11 +702,14 @@ function Get-WingetListProbe {
         $lines = @($result.Output | ForEach-Object { "$_" })
         $probe.Rows = @(Convert-WingetList -Lines $lines)
         if ($script:LastTableHeaderIndex -lt 0) {
-            $meaningful = @($lines | Where-Object { "$($_.Trim())" })
-            $unrecognized = @($meaningful | Where-Object { $_ -notmatch $script:NoTableNoisePattern })
-            if ($unrecognized.Count -gt 0) {
+            $meaning = Resolve-NoTableMeaning -Lines $lines
+            if (-not $meaning.Empty) {
                 $probe.Ok = $false
-                $probe.Error = "winget list ($Source) table header not recognized (unsupported locale?)"
+                $probe.Error = ("winget list ($Source) table header not recognized " +
+                    "(unsupported locale?): $($meaning.Detail)")
+            } elseif ($meaning.Detail) {
+                # Source has nothing installed: a notice, not a parse failure.
+                Write-Log "winget list --source $Source reported: $($meaning.Detail)"
             }
         } elseif (-not $script:LastTableColumnsResolved) {
             $probe.Ok = $false
@@ -759,12 +783,13 @@ function Invoke-WingetScan {
             $cacheable = $false; $partial = $true
         } elseif ($script:LastTableHeaderIndex -lt 0) {
             # No table at all: either "nothing to upgrade" or unparseable output.
-            $meaningful = @($upLines | Where-Object { "$($_.Trim())" })
-            $unrecognized = @($meaningful | Where-Object { $_ -notmatch $script:NoTableNoisePattern })
-            if ($unrecognized.Count -gt 0) {
+            $meaning = Resolve-NoTableMeaning -Lines $upLines
+            if (-not $meaning.Empty) {
                 if ($errorText) { $errorText += '; ' }
-                $errorText += 'winget upgrade output not recognized'
+                $errorText += "winget upgrade output not recognized: $($meaning.Detail)"
                 $cacheable = $false; $partial = $true
+            } elseif ($meaning.Detail) {
+                Write-Log "winget upgrade reported: $($meaning.Detail)"
             }
         }
     } elseif ($noUpdateCodes -notcontains $upRes.Code) {
