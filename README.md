@@ -61,10 +61,11 @@ Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* 
 | Install / upgrade / uninstall | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
 | Upgrade all + schedule | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
 | Reinstall | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 ¹ | 🟢 | 🟡 ² | 🟢 |
+| Upstream search | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
 | Repository rollout | 🟢 | 🟢 | 🟢 | 🟢 | ⚪ | 🟢 | ⚪ | ⚪ |
 | UpgradeAll blacklist lock | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 ³ | 🟡 ⁴ | 🔴 ⁵ | 🟡 ⁶ |
+| Per-user packages | 🟢 | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | 🟡 ⁷ |
 | Reboot-required signal | 🟢 | 🟢 | 🟢 | ⚪ | ⚪ | 🟢 | 🟢 | 🟢 |
-| AUR build support | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ | ⚪ |
 
 | Legend | Meaning |
 |---|---|
@@ -78,19 +79,20 @@ Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* 
 `refresh --hold`; ⁴ needs the `dnf versionlock` plugin — without the prerequisite
 the upgrade-all is refused. ⁵ FreeBSD `pkg` has no per-package exclusion,
 ⁶ brew can pin formulas but never a cask: both refuse the upgrade-all instead of
-ignoring the blacklist. `pin` / `hold` / `--ignore` / `mask` / `versionlock` are
-the locks the runner applies for one action and releases afterwards, so a
-blacklisted package stays installable and upgradeable by hand; a lock found
-already in place (your own `apt-mark hold`, `brew pin`, …) is never removed.
+ignoring the blacklist. ⁷ brew on Windows is a per-user WSL2 distro (on
+macOS/Linux the host brew); winget scans and upgrades machine **and** user
+installs, flatpak deploys `--system` and retries with `--user`, apt/pacman/dnf/
+pkg/snap are system-wide.
 
-Reboot signals: apt/dnf/pkg read `/var/run/reboot-required`, pacman treats a
-kernel package in the upgraded set as a reboot, brew only when its output states
-that a reboot is required, winget maps exit 3010 / `0x8A150109`. flatpak and
-snap log a restart hint only. apt, pacman, dnf, pkg and snap act system-wide;
-flatpak deploys `--system` and retries with `--user`; winget installs
-`--scope machine` and retries without a scope; brew on Windows is a per-user WSL2
-distro, on macOS/Linux the host brew. pkgmgr itself does not query CVE feeds —
-see [`cve-feasability.md`](cve-feasability.md).
+`pin` / `hold` / `--ignore` / `mask` / `versionlock` are the locks the runner
+applies for one action and releases afterwards, so a blacklisted package stays
+installable and upgradeable by hand; a lock found already in place (your own
+`apt-mark hold`, `brew pin`, …) is never removed. Reboot signals: apt/dnf/pkg
+read `/var/run/reboot-required`, pacman treats a kernel package in the upgraded
+set as a reboot, brew only when its output states that a reboot is required,
+winget maps exit 3010 / `0x8A150109`; flatpak and snap log a restart hint only.
+pkgmgr itself does not query CVE feeds — see
+[`cve-feasability.md`](cve-feasability.md).
 
 ### Microsoft Store source and its terms of acceptance
 
