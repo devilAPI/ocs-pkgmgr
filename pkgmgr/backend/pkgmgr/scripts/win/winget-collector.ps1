@@ -29,6 +29,14 @@ $script:IsWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::
 $script:LogFile = $null
 $script:LogReady = $false
 $script:InvalidPackageIdCount = 0
+# Set by Convert-WingetList / Convert-WingetUpgrade so callers can tell a
+# genuinely empty table (header found, zero rows) from output that could not
+# be parsed at all. Kept ASCII-only on purpose: this file is UTF-8 without BOM
+# and Windows PowerShell 5.1 decodes it with the ANSI code page, so non-ASCII
+# literals here would be corrupted before they could ever match winget output.
+$script:LastTableHeaderIndex = -1
+$script:LastTableColumnsResolved = $false
+$script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Keine|Aucune|No hay|Nessun|Ning|Nenhum|Non ci sono|Brak|Niczego|Yok|Yukseltme|Nincs|Ingen|Ei paiv'
 if (-not $LogDir) {
     $LogDir = if ($env:PKG_LOG_DIR) { $env:PKG_LOG_DIR } else { Join-Path $CacheDir 'logs' }
 }
@@ -322,31 +330,161 @@ function Find-TableHeader {
 }
 
 function Find-HeaderIndex {
-    # Locale-tolerant column lookup: the earliest case-insensitive position
-    # of any localized spelling of a winget table column header.
+    # Locale-tolerant column lookup: the earliest case-insensitive position of
+    # any spelling of a winget table column header.
+    # Synonyms must stay pure ASCII. This script ships as UTF-8 without BOM and
+    # Windows PowerShell 5.1 decodes it with the ANSI code page, so a literal
+    # like 'Verfuegbar' typed with an umlaut would be corrupted at parse time
+    # and could never match. Non-Latin locales are covered structurally below.
     param([string]$Header, [string[]]$Synonyms)
+    if (-not $Header) { return -1 }
     $best = -1
     foreach ($word in $Synonyms) {
+        if (-not $word) { continue }
         $idx = $Header.IndexOf($word, [System.StringComparison]::OrdinalIgnoreCase)
         if ($idx -ge 0 -and ($best -lt 0 -or $idx -lt $best)) { $best = $idx }
     }
     return $best
 }
 
+function Get-DashOnlyLineIndex {
+    # winget prints a dashed rule directly under every table header. The rule
+    # is pure punctuation, so it is the one locale-independent anchor in the
+    # output: German "ID/Verfuegbar/Quelle", Japanese or Cyrillic headers all
+    # sit right above it. Returns the rule's line index, or -1.
+    param([string[]]$Lines)
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $text = "$($Lines[$i])".Trim()
+        if ($text.Length -lt 3) { continue }
+        if ($text -match '^[-\u2010-\u2015\u2500-\u257F]+$') { return $i }
+    }
+    return -1
+}
+
+function Get-TableHeaderIndex {
+    # The table header is the nearest non-empty line above the dashed rule.
+    param([string[]]$Lines)
+    $rule = Get-DashOnlyLineIndex -Lines $Lines
+    if ($rule -lt 1) { return -1 }
+    for ($i = $rule - 1; $i -ge 0; $i--) {
+        if ("$($Lines[$i])".Trim()) { return $i }
+    }
+    return -1
+}
+
+function Find-WingetTableHeader {
+    # Locale-independent detection first (dashed-rule anchor), then the English
+    # keyword search as a legacy fallback for output printed without a rule.
+    param([string[]]$Lines)
+    $idx = Get-TableHeaderIndex -Lines $Lines
+    if ($idx -ge 0) { return $idx }
+    return Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
+}
+
 function Get-HeaderColumnStarts {
-    # Structural (locale-independent) column detection: every position where
-    # a run of >= 2 spaces is followed by a non-space, plus position 0. Used
-    # as a fallback when no localized synonym matches, mirroring the spirit
-    # of OpenUEM's approach: never depend on localized display text when a
-    # structural property can carry the information instead.
-    param([string]$Header)
-    $starts = @(0)
-    for ($i = 2; $i -lt $Header.Length; $i++) {
-        if ($Header[$i] -ne ' ' -and $Header[$i - 1] -eq ' ' -and $Header[$i - 2] -eq ' ') {
-            $starts += $i
-        }
+    # Structural, locale-independent column detection: the first non-space,
+    # then every position where a run of >= MinGap spaces is followed by a
+    # non-space. Mirrors OpenUEM's rule of never depending on localized text
+    # when a structural property can carry the information; winget's column
+    # order (Name, Id, Version[, Available][, Source]) is stable upstream.
+    param([string]$Header, [int]$MinGap = 2)
+    $starts = @()
+    if (-not $Header) { return $starts }
+    $first = 0
+    while ($first -lt $Header.Length -and $Header[$first] -eq ' ') { $first++ }
+    if ($first -ge $Header.Length) { return $starts }
+    $starts += $first
+    for ($i = $first + 1; $i -lt $Header.Length; $i++) {
+        if ($Header[$i] -eq ' ') { continue }
+        $gap = 0
+        $p = $i - 1
+        while ($p -ge 0 -and $Header[$p] -eq ' ') { $gap++; $p-- }
+        if ($gap -ge $MinGap) { $starts += $i }
     }
     return $starts
+}
+
+function Get-HeaderStarts {
+    # Column starts for any locale: prefer real column gaps (>= 2 spaces) and
+    # fall back to single-space gaps for locales whose headers are packed.
+    param([string]$Header, [int]$MinColumns = 3)
+    $starts = @(Get-HeaderColumnStarts -Header $Header -MinGap 2)
+    if ($starts.Count -lt $MinColumns) {
+        $starts = @(Get-HeaderColumnStarts -Header $Header -MinGap 1)
+    }
+    return $starts
+}
+
+function Get-DataLineCount {
+    param([string[]]$Lines, [int]$DataStart)
+    $count = 0
+    for ($i = $DataStart; $i -lt $Lines.Count; $i++) {
+        $line = "$($Lines[$i])"
+        if (-not $line.Trim()) { continue }
+        if ($line -match '^[-\s]+$') { continue }
+        $count++
+    }
+    return $count
+}
+
+function Measure-IdColumnHits {
+    # Scores a candidate layout by how many data rows carry a syntactically
+    # valid package id in the proposed Id column.
+    param([string[]]$Lines, [int]$DataStart, [int]$IdStart, [int]$IdEnd)
+    if ($IdEnd -le $IdStart) { return 0 }
+    $hits = 0
+    for ($i = $DataStart; $i -lt $Lines.Count; $i++) {
+        $line = "$($Lines[$i])"
+        if (-not $line.Trim()) { continue }
+        if ($line -match '^[-\s]+$') { continue }
+        if ($line.Length -lt $IdEnd) { continue }
+        if (Test-PackageToken -Token $line.Substring($IdStart, $IdEnd - $IdStart).Trim()) { $hits++ }
+    }
+    return $hits
+}
+
+function Resolve-TableColumns {
+    # Chooses the Name/Id/Version columns for an arbitrary locale. Candidates
+    # are the ASCII synonyms and the structural split; the layout that yields
+    # the most valid package ids wins, so a wrong guess can never silently
+    # produce garbage rows - it fails loudly instead.
+    param(
+        [string]$Header,
+        [string[]]$Lines,
+        [int]$DataStart,
+        [string[]]$NameSynonyms,
+        [string[]]$IdSynonyms,
+        [string[]]$VersionSynonyms
+    )
+    $candidates = @()
+    $synName = Find-HeaderIndex -Header $Header -Synonyms $NameSynonyms
+    $synId = Find-HeaderIndex -Header $Header -Synonyms $IdSynonyms
+    $synVersion = Find-HeaderIndex -Header $Header -Synonyms $VersionSynonyms
+    if ($synName -ge 0 -and $synId -gt $synName -and $synVersion -gt $synId) {
+        $candidates += , @($synName, $synId, $synVersion)
+    }
+    $starts = @(Get-HeaderStarts -Header $Header -MinColumns 3)
+    if ($starts.Count -ge 3 -and $starts[1] -gt $starts[0] -and $starts[2] -gt $starts[1]) {
+        $candidates += , @($starts[0], $starts[1], $starts[2])
+    }
+    if ($candidates.Count -eq 0) { return $null }
+    if ((Get-DataLineCount -Lines $Lines -DataStart $DataStart) -eq 0) {
+        # Header-only table (nothing installed / nothing to upgrade): the
+        # layout cannot be scored, so take the first candidate.
+        return [pscustomobject]@{
+            Name = $candidates[0][0]; Id = $candidates[0][1]; Version = $candidates[0][2]
+        }
+    }
+    $best = $null
+    $bestHits = 0
+    foreach ($candidate in $candidates) {
+        $hits = Measure-IdColumnHits -Lines $Lines -DataStart $DataStart -IdStart $candidate[1] -IdEnd $candidate[2]
+        if ($hits -gt $bestHits) { $bestHits = $hits; $best = $candidate }
+    }
+    if (-not $best) { return $null }
+    return [pscustomobject]@{
+        Name = $best[0]; Id = $best[1]; Version = $best[2]
+    }
 }
 
 function Test-PackageSegment {
@@ -376,43 +514,56 @@ function Test-PackageToken {
 
 function Convert-WingetList {
     param([string[]]$Lines)
+    $script:LastTableHeaderIndex = -1
+    $script:LastTableColumnsResolved = $false
     $rows = @()
-    if ($Lines.Count -lt 3) { return $rows }
-    $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
+    if ($Lines.Count -lt 2) { return $rows }
+    $start = Find-WingetTableHeader -Lines $Lines
     if ($start -lt 0) { return $rows }
+    $script:LastTableHeaderIndex = $start
     $header = $Lines[$start]
-    $idxName = Find-HeaderIndex -Header $header -Synonyms @('Name', 'Nom', 'Nombre')
-    $idxId = Find-HeaderIndex -Header $header -Synonyms @('Id', 'Identifiant')
-    $idxVersion = Find-HeaderIndex -Header $header -Synonyms @('Version', 'Versi[oó]n')
-    $idxSource = Find-HeaderIndex -Header $header -Synonyms @('Source', 'Quelle', 'Origen', 'Origine')
-    if ($idxName -lt 0 -or $idxId -lt 0 -or $idxVersion -lt 0) {
-        # structural fallback for unknown locales: fixed winget column order
-        $starts = @(Get-HeaderColumnStarts -Header $header)
-        if ($starts.Count -lt 3) { return $rows }
-        $idxName = $starts[0]
-        $idxId = $starts[1]
-        $idxVersion = $starts[2]
-        $idxSource = if ($starts.Count -ge 5) { $starts[$starts.Count - 1] } else { -1 }
+    $cols = Resolve-TableColumns -Header $header -Lines $Lines -DataStart ($start + 1) `
+        -NameSynonyms @('Name', 'Nom', 'Nombre', 'Nome', 'Naam', 'Namn', 'Nazwa', 'Nev', 'Nimi', 'Ad') `
+        -IdSynonyms @('Id', 'Identifiant', 'Identificador', 'Identyfikator', 'Kennung') `
+        -VersionSynonyms @('Vers')
+    if (-not $cols) { return $rows }
+    $script:LastTableColumnsResolved = $true
+    $idxName = $cols.Name
+    $idxId = $cols.Id
+    $idxVersion = $cols.Version
+    $idxSource = -1
+    $starts = @(Get-HeaderStarts -Header $header -MinColumns 3)
+    if ($starts.Count -ge 5 -and $starts[$starts.Count - 1] -gt $idxVersion) {
+        $idxSource = $starts[$starts.Count - 1]
     }
     for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if (-not $line -or $line.Trim().Length -eq 0) { continue }
         if ($line -match '^[-\s]+$') { continue }
-        if ($line.Length -lt $idxVersion) { continue }
+        if ($line.Length -le $idxVersion) { continue }
         $name = $line.Substring(0, $idxId).Trim()
         $id = $line.Substring($idxId, $idxVersion - $idxId).Trim()
         if (-not (Test-PackageToken -Token $id)) {
             $script:InvalidPackageIdCount = $script:InvalidPackageIdCount + 1
             continue
         }
-        $rest = $line.Substring($idxVersion)
+        # A version never contains whitespace, so the first token after the
+        # version column is the installed version for every locale. The
+        # remaining columns (Available, Source) are optional and may be absent.
+        $rest = @($line.Substring($idxVersion).Trim() -split '\s+' | Where-Object { $_ })
+        $version = ''
+        if ($rest.Count -ge 1) { $version = "$($rest[0])" }
         $source = ''
-        if ($idxSource -ge 0 -and $line.Length -gt $idxSource) {
-            $source = $line.Substring($idxSource).Trim()
+        if ($idxSource -ge 0 -and $idxSource -lt $line.Length) {
+            $sourceTokens = @($line.Substring($idxSource).Trim() -split '\s+' | Where-Object { $_ })
+            if ($sourceTokens.Count -ge 1) { $source = "$($sourceTokens[0])" }
         }
-        $version = if ($idxSource -gt $idxVersion) {
-            $line.Substring($idxVersion, $idxSource - $idxVersion).Trim()
-        } else { $rest.Trim() }
+        if (-not $source -and $rest.Count -ge 2) {
+            # No Source column in this header: winget sources are the only
+            # tokens that can end a list row.
+            $last = "$($rest[$rest.Count - 1])"
+            if ($last -eq 'winget' -or $last -eq 'msstore') { $source = $last }
+        }
         $rows += [pscustomobject]@{
             id = $id; name = $name; version = $version
             source = $source; scope = 'unknown'
@@ -423,39 +574,43 @@ function Convert-WingetList {
 
 function Convert-WingetUpgrade {
     param([string[]]$Lines)
+    $script:LastTableHeaderIndex = -1
+    $script:LastTableColumnsResolved = $false
     $rows = @()
-    if ($Lines.Count -lt 3) { return $rows }
-    $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version', 'Available')
+    if ($Lines.Count -lt 2) { return $rows }
+    $start = Find-WingetTableHeader -Lines $Lines
     if ($start -lt 0) { return $rows }
+    $script:LastTableHeaderIndex = $start
     $header = $Lines[$start]
-    $idxName = Find-HeaderIndex -Header $header -Synonyms @('Name', 'Nom', 'Nombre')
-    $idxId = Find-HeaderIndex -Header $header -Synonyms @('Id', 'Identifiant')
-    $idxVersion = Find-HeaderIndex -Header $header -Synonyms @('Version', 'Versi[oó]n')
-    $idxAvail = Find-HeaderIndex -Header $header -Synonyms @('Available', 'Verf[uü]gbar', 'Disponible', 'Disponibile', 'Dispon[ií]vel')
-    if ($idxName -lt 0 -or $idxId -lt 0 -or $idxVersion -lt 0 -or $idxAvail -lt 0) {
-        # structural fallback: upgrade table order Name, Id, Version, Available[, Source]
-        $starts = @(Get-HeaderColumnStarts -Header $header)
-        if ($starts.Count -lt 4) { return $rows }
-        $idxName = $starts[0]
-        $idxId = $starts[1]
-        $idxVersion = $starts[2]
+    $cols = Resolve-TableColumns -Header $header -Lines $Lines -DataStart ($start + 1) `
+        -NameSynonyms @('Name', 'Nom', 'Nombre', 'Nome', 'Naam', 'Namn', 'Nazwa', 'Nev', 'Nimi', 'Ad') `
+        -IdSynonyms @('Id', 'Identifiant', 'Identificador', 'Identyfikator', 'Kennung') `
+        -VersionSynonyms @('Vers')
+    if (-not $cols) { return $rows }
+    # The Available column is the next column after Version; winget keeps the
+    # order Name, Id, Version, Available[, Source] in every locale.
+    $idxAvail = -1
+    $starts = @(Get-HeaderStarts -Header $header -MinColumns 4)
+    if ($starts.Count -ge 4 -and $starts[3] -gt $cols.Version) {
         $idxAvail = $starts[3]
+    } else {
+        $idxAvail = Find-HeaderIndex -Header $header -Synonyms @('Avail', 'Verf', 'Disponib', 'Dostup')
     }
+    if ($idxAvail -le $cols.Version) { return $rows }
+    $script:LastTableColumnsResolved = $true
     for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if (-not $line -or $line.Trim().Length -eq 0) { continue }
         if ($line -match '^[-\s]+$') { continue }
         if ($line.Length -le $idxAvail) { continue }
-        $name = $line.Substring(0, $idxId).Trim()
-        $id = $line.Substring($idxId, $idxVersion - $idxId).Trim()
+        $name = $line.Substring(0, $cols.Id).Trim()
+        $id = $line.Substring($cols.Id, $cols.Version - $cols.Id).Trim()
         if (-not (Test-PackageToken -Token $id)) {
             $script:InvalidPackageIdCount = $script:InvalidPackageIdCount + 1
             continue
         }
-        $installed = $line.Substring($idxVersion, $idxAvail - $idxVersion).Trim()
-        $installed = ($installed -split '\s+')[0]
-        $available = $line.Substring($idxAvail).Trim()
-        $available = ($available -split '\s+')[0]
+        $installed = ($line.Substring($cols.Version, $idxAvail - $cols.Version).Trim() -split '\s+')[0]
+        $available = ($line.Substring($idxAvail).Trim() -split '\s+')[0]
         $rows += [pscustomobject]@{
             id = $id; name = $name
             installed_version = $installed
@@ -477,15 +632,17 @@ function Get-WingetScopeMap {
             continue
         }
         $lines = @($result.Output | ForEach-Object { "$_" })
-        if ((Find-TableHeader -Lines $lines -Columns @('Name', 'Id', 'Version')) -lt 0) {
+        $probe = @(Convert-WingetList -Lines $lines)
+        if ($script:LastTableHeaderIndex -lt 0) {
             $meaningful = @($lines | Where-Object { "$($_.Trim())" })
             if ($meaningful.Count -gt 0 -and
-                @($meaningful | Where-Object { $_ -notmatch 'No installed package|No package|no applicable|Keine|Aucune|No hay|Nessun|Ning' }).Count -gt 0) {
+                @($meaningful | Where-Object { $_ -notmatch $script:NoTableNoisePattern }).Count -gt 0) {
                 $complete = $false
             }
             continue
         }
-        foreach ($entry in @(Convert-WingetList -Lines $lines)) {
+        if (-not $script:LastTableColumnsResolved) { $complete = $false; continue }
+        foreach ($entry in $probe) {
             if (-not $entry.id) { continue }
             if ($map.ContainsKey($entry.id) -and $map[$entry.id] -ne $scope) {
                 $map[$entry.id] = 'unknown'
@@ -518,10 +675,12 @@ function Invoke-WingetScan {
         '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
     if ($listRes.Code -eq 0) {
         $listLines = @($listRes.Output | ForEach-Object { "$_" })
-        if ((Find-TableHeader -Lines $listLines -Columns @('Name', 'Id', 'Version')) -ge 0) {
-            $installed = @(Convert-WingetList -Lines $listLines)
-        } else {
+        $installed = @(Convert-WingetList -Lines $listLines)
+        if ($script:LastTableHeaderIndex -lt 0) {
             $errorText = 'winget table header not recognized (unsupported locale?)'
+            $cacheable = $false; $partial = $true
+        } elseif (-not $script:LastTableColumnsResolved) {
+            $errorText = 'winget list columns not resolved (unsupported locale?)'
             $cacheable = $false; $partial = $true
         }
     } else {
@@ -534,11 +693,15 @@ function Invoke-WingetScan {
     $noUpdateCodes = @(65535, -1, -1978335189, 0x8A15002B)
     if ($upRes.Code -eq 0) {
         $upLines = @($upRes.Output | ForEach-Object { "$_" })
-        if ((Find-TableHeader -Lines $upLines -Columns @('Name', 'Id', 'Version', 'Available')) -ge 0) {
-            $upgrades = @(Convert-WingetUpgrade -Lines $upLines)
-        } else {
+        $upgrades = @(Convert-WingetUpgrade -Lines $upLines)
+        if ($script:LastTableHeaderIndex -ge 0 -and -not $script:LastTableColumnsResolved) {
+            if ($errorText) { $errorText += '; ' }
+            $errorText += 'winget upgrade columns not resolved (unsupported locale?)'
+            $cacheable = $false; $partial = $true
+        } elseif ($script:LastTableHeaderIndex -lt 0) {
+            # No table at all: either "nothing to upgrade" or unparseable output.
             $meaningful = @($upLines | Where-Object { "$($_.Trim())" })
-            $unrecognized = @($meaningful | Where-Object { $_ -notmatch 'No available upgrade|No applicable|already up.to.date|Keine|Aucune|No hay|Ning' })
+            $unrecognized = @($meaningful | Where-Object { $_ -notmatch $script:NoTableNoisePattern })
             if ($unrecognized.Count -gt 0) {
                 if ($errorText) { $errorText += '; ' }
                 $errorText += 'winget upgrade output not recognized'

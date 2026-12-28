@@ -15,16 +15,28 @@ function Assert-That([bool]$Condition, [string]$Name) {
 }
 function Get-WingetVersion { return '1.0-test' }
 function Write-Log { param([string]$Message, [string]$Level = 'Info') }
-function Find-TableHeader {
-    param([string[]]$Lines, [string[]]$Columns)
-    if ($Columns -contains 'Available') { return -1 }
+# Stubs for the locale-independent table detection the scan now relies on.
+# The converters publish these script-scope flags; a stub must do the same or
+# Invoke-WingetScan cannot tell "empty table" from "unparsed output".
+$script:LastTableHeaderIndex = -1
+$script:LastTableColumnsResolved = $false
+$script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date'
+function Find-WingetTableHeader {
+    param([string[]]$Lines)
     return 0
 }
 function Convert-WingetList {
     param([string[]]$Lines)
+    $script:LastTableHeaderIndex = 0
+    $script:LastTableColumnsResolved = $true
     return @([pscustomobject]@{ id = 'Test.Package'; name = 'Test Package'; version = '1.0'; source = 'winget' })
 }
-function Convert-WingetUpgrade { param([string[]]$Lines) return @() }
+function Convert-WingetUpgrade {
+    param([string[]]$Lines)
+    $script:LastTableHeaderIndex = -1
+    $script:LastTableColumnsResolved = $false
+    return @()
+}
 function Test-PackageToken { param([string]$Token) return $true }
 function Invoke-WingetCapture {
     param([string[]]$WingetArgs, [int]$TimeoutSec)

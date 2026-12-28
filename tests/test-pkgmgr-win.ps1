@@ -60,7 +60,9 @@ Assert-AstParses -Path $runner
 Write-Host "== extracting parser functions =="
 $parserSource = Get-FunctionSource -Path $collector -Names @(
     'Test-PackageSegment', 'Test-PackageToken', 'Find-TableHeader',
-    'Find-HeaderIndex', 'Get-HeaderColumnStarts',
+    'Find-HeaderIndex', 'Get-DashOnlyLineIndex', 'Get-TableHeaderIndex',
+    'Find-WingetTableHeader', 'Get-HeaderColumnStarts', 'Get-HeaderStarts',
+    'Get-DataLineCount', 'Measure-IdColumnHits', 'Resolve-TableColumns',
     'Convert-WingetList', 'Convert-WingetUpgrade', 'Test-CachePayload'
 )
 Invoke-Expression ($parserSource -join "`n")
@@ -123,6 +125,99 @@ Assert-That ((Convert-WingetUpgrade -Lines $emptyUpgrade).Count -eq 0) 'empty up
 Write-Host "== fixture: malformed table is tolerated =="
 Assert-That ((Convert-WingetList -Lines @('one line')).Count -eq 0) 'short input yields no rows, no throw'
 
+Write-Host "== fixture: localized headers parse without English keywords =="
+# Header detection is anchored on winget's dashed rule, which is pure
+# punctuation and therefore locale-independent; column positions come from the
+# header's spacing. Non-ASCII text is built from code points so this file stays
+# readable and encoding-proof.
+function New-Text([int[]]$Codes) { return (-join ($Codes | ForEach-Object { [char]$_ })) }
+function New-Table {
+    param([string[]]$Headers, [int[]]$Columns, [object[]]$Rows)
+    # A single row arrives unwrapped (PowerShell flattens one inner array).
+    if ($Rows.Count -gt 0 -and $Rows[0] -isnot [array]) { $Rows = @(, $Rows) }
+    $headerLine = ''
+    for ($i = 0; $i -lt $Headers.Count; $i++) {
+        if ($i -eq $Headers.Count - 1) { $headerLine += $Headers[$i] }
+        else { $headerLine += (Pad-Cell $Headers[$i] $Columns[$i] $Columns) }
+    }
+    $out = @($headerLine, ('-' * ($Columns[$Columns.Count - 1] + 12)))
+    foreach ($row in $Rows) {
+        $line = ''
+        for ($i = 0; $i -lt $row.Count; $i++) {
+            if ($i -eq $row.Count - 1) { $line += $row[$i] }
+            else { $line += (Pad-Cell ([string]$row[$i]) $Columns[$i] $Columns) }
+        }
+        $out += $line
+    }
+    return $out
+}
+
+$lcols = @(0, 42, 76, 96, 112)
+$germanAvail = New-Text @(0x56, 0x65, 0x72, 0x66, 0xFC, 0x67, 0x62, 0x61, 0x72)   # Verfuegbar
+$germanSource = New-Text @(0x51, 0x75, 0x65, 0x6C, 0x6C, 0x65)                    # Quelle
+$deList = New-Table -Headers @('Name', 'ID', 'Version', $germanAvail, $germanSource) -Columns $lcols -Rows @(
+    @('7-Zip 24.08 (x64)', '7zip.7zip', '24.08', '', 'winget'),
+    @('Microsoft Edge', 'Microsoft.Edge', '129.0.2792.65', '', 'msstore')
+)
+$deRows = Convert-WingetList -Lines $deList
+Assert-That ($deRows.Count -eq 2) 'german list header parses 2 packages'
+Assert-That ($deRows[0].id -eq '7zip.7zip') 'german list id column'
+Assert-That ($deRows[0].version -eq '24.08') 'german list version column'
+Assert-That ($deRows[1].source -eq 'msstore') 'german list source column'
+
+$deUp = New-Table -Headers @('Name', 'ID', 'Version', $germanAvail, $germanSource) -Columns $lcols -Rows @(
+    @('PDF24 Creator', 'PDF24.PDF24Creator', '11.15.1', '11.20.0', 'winget')
+)
+$deUpRows = Convert-WingetUpgrade -Lines $deUp
+Assert-That ($deUpRows.Count -eq 1) 'german upgrade header parses 1 upgrade (no English "Available")'
+Assert-That ($deUpRows[0].installed_version -eq '11.15.1') 'german upgrade installed version'
+Assert-That ($deUpRows[0].available_version -eq '11.20.0') 'german upgrade available version'
+
+$jpName = New-Text @(0x540D, 0x524D)                                             # namae
+$jpVersion = New-Text @(0x30D0, 0x30FC, 0x30B8, 0x30E7, 0x30F3)                   # ba-jo-n
+$jpAvail = New-Text @(0x5229, 0x7528, 0x53EF, 0x80FD)                            # riyou-kanou
+$jpSource = New-Text @(0x30BD, 0x30FC, 0x30B9)                                   # so-su
+$jpList = New-Table -Headers @($jpName, 'ID', $jpVersion, $jpAvail, $jpSource) -Columns $lcols -Rows @(
+    @('Mozilla Firefox', 'Mozilla.Firefox', '128.0', '', 'winget')
+)
+$jpRows = Convert-WingetList -Lines $jpList
+Assert-That ($jpRows.Count -eq 1) 'japanese list header parses without any English keyword'
+Assert-That ($jpRows[0].id -eq 'Mozilla.Firefox') 'japanese list id column'
+$jpUp = New-Table -Headers @($jpName, 'ID', $jpVersion, $jpAvail, $jpSource) -Columns $lcols -Rows @(
+    @('Mozilla Firefox', 'Mozilla.Firefox', '128.0', '129.0', 'winget')
+)
+$jpUpRows = Convert-WingetUpgrade -Lines $jpUp
+Assert-That ($jpUpRows.Count -eq 1) 'japanese upgrade header parses'
+Assert-That ($jpUpRows[0].available_version -eq '129.0') 'japanese upgrade available version'
+
+$ruName = New-Text @(0x418, 0x43C, 0x44F)                                        # imya
+$ruVersion = New-Text @(0x412, 0x435, 0x440, 0x441, 0x438, 0x44F)                # versiya
+$ruAvail = New-Text @(0x414, 0x43E, 0x441, 0x442, 0x443, 0x43F, 0x43D, 0x43E)    # dostupno
+$ruSource = New-Text @(0x418, 0x441, 0x442, 0x43E, 0x447, 0x43D, 0x438, 0x43A)   # istochnik
+$ruList = New-Table -Headers @($ruName, 'ID', $ruVersion, $ruAvail, $ruSource) -Columns $lcols -Rows @(
+    @('Notepad++', 'Notepad++.Notepad++', '8.6.9', '', 'winget')
+)
+$ruRows = Convert-WingetList -Lines $ruList
+Assert-That ($ruRows.Count -eq 1) 'cyrillic list header parses'
+Assert-That ($ruRows[0].id -eq 'Notepad++.Notepad++') 'cyrillic list id column'
+Assert-That ($ruRows[0].source -eq 'winget') 'cyrillic list source column'
+
+Write-Host "== fixture: single-space packed header (MinGap fallback) =="
+$packedHeader = 'Nom Identifiant Version Disponible Source'
+$packedRow = 'Abc ' + 'X.Y'.PadRight(12) + '1.0'.PadRight(8) + '1.1'.PadRight(11) + 'winget'
+$packedRows = Convert-WingetList -Lines @($packedHeader, ('-' * 50), $packedRow)
+Assert-That ($packedRows.Count -eq 1) 'single-space header still resolves columns'
+Assert-That ($packedRows[0].id -eq 'X.Y') 'single-space header id column'
+Assert-That ($packedRows[0].version -eq '1.0') 'single-space header version column'
+
+Write-Host "== fixture: header-less localized output fails loudly =="
+$noRule = @($jpName + ' ID ' + $jpVersion, 'irgendein text')
+Assert-That ((Convert-WingetList -Lines $noRule).Count -eq 0) 'header without a dashed rule yields no rows'
+Assert-That ($script:LastTableHeaderIndex -eq -1) 'header without a dashed rule reports no header'
+$deBroken = @('Name ID Version', 'kaputte zeile ohne spalten')
+[void](Convert-WingetList -Lines $deBroken)
+Assert-That ($script:LastTableHeaderIndex -eq 0) 'legacy English header without rule is still detected'
+
 function Get-TokenLabel {
     param([object]$Value)
     if ($null -eq $Value) { return '<null>' }
@@ -173,6 +268,29 @@ function Assert-ProcessContractVectors {
     Assert-That (-not (Test-ProcessToken -Value $null)) "$Label rejects a null process name"
     Assert-That (-not (Test-ProcessToken -Value 7)) "$Label rejects a non-string process name"
 }
+
+Write-Host "== runner: localized installed-info lookup =="
+$runnerParser = Get-FunctionSource -Path $runner -Names @(
+    'Test-PackageSegment', 'Test-PackageToken', 'Find-TableHeader',
+    'Find-HeaderIndex', 'Get-DashOnlyLineIndex', 'Get-TableHeaderIndex',
+    'Find-WingetTableHeader', 'Get-HeaderColumnStarts', 'Get-HeaderStarts',
+    'Get-DataLineCount', 'Measure-IdColumnHits', 'Resolve-TableColumns',
+    'Get-WingetInstalledInfo'
+)
+Invoke-Expression ($runnerParser -join "`n")
+$runnerDeList = New-Table -Headers @('Name', 'ID', 'Version', $germanAvail, $germanSource) -Columns $lcols -Rows @(
+    @('7-Zip 24.08 (x64)', '7zip.7zip', '24.08', '24.09', 'winget')
+)
+$runnerInfo = Get-WingetInstalledInfo -Lines $runnerDeList -Id '7zip.7zip'
+Assert-That ($null -ne $runnerInfo) 'runner finds an installed package in a german list'
+Assert-That ($runnerInfo.version -eq '24.08') 'runner reads the installed version in a german list'
+$runnerJpList = New-Table -Headers @($jpName, 'ID', $jpVersion, $jpAvail, $jpSource) -Columns $lcols -Rows @(
+    @('Mozilla Firefox', 'Mozilla.Firefox', '128.0', '129.0', 'winget')
+)
+$runnerJpInfo = Get-WingetInstalledInfo -Lines $runnerJpList -Id 'Mozilla.Firefox'
+Assert-That ($null -ne $runnerJpInfo) 'runner finds an installed package in a japanese list'
+Assert-That ($runnerJpInfo.version -eq '128.0') 'runner reads the installed version in a japanese list'
+Assert-That ($null -eq (Get-WingetInstalledInfo -Lines $runnerDeList -Id 'Absent.App')) 'runner reports a missing package as absent'
 
 Write-Host "== collector: shared package contract and unsafe-row fixtures =="
 Assert-PackageContractVectors 'Windows collector'

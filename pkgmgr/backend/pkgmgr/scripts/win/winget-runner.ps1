@@ -652,64 +652,215 @@ function Find-TableHeader {
 }
 
 function Find-HeaderIndex {
-    # Locale-tolerant column lookup: the earliest case-insensitive position
-    # of any localized spelling of a winget table column header.
+    # Locale-tolerant column lookup: the earliest case-insensitive position of
+    # any spelling of a winget table column header.
+    # Synonyms must stay pure ASCII. This script ships as UTF-8 without BOM and
+    # Windows PowerShell 5.1 decodes it with the ANSI code page, so a literal
+    # like 'Verfuegbar' typed with an umlaut would be corrupted at parse time
+    # and could never match. Non-Latin locales are covered structurally below.
     param([string]$Header, [string[]]$Synonyms)
+    if (-not $Header) { return -1 }
     $best = -1
     foreach ($word in $Synonyms) {
+        if (-not $word) { continue }
         $idx = $Header.IndexOf($word, [System.StringComparison]::OrdinalIgnoreCase)
         if ($idx -ge 0 -and ($best -lt 0 -or $idx -lt $best)) { $best = $idx }
     }
     return $best
 }
 
+function Get-DashOnlyLineIndex {
+    # winget prints a dashed rule directly under every table header. The rule
+    # is pure punctuation, so it is the one locale-independent anchor in the
+    # output: German "ID/Verfuegbar/Quelle", Japanese or Cyrillic headers all
+    # sit right above it. Returns the rule's line index, or -1.
+    param([string[]]$Lines)
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $text = "$($Lines[$i])".Trim()
+        if ($text.Length -lt 3) { continue }
+        if ($text -match '^[-\u2010-\u2015\u2500-\u257F]+$') { return $i }
+    }
+    return -1
+}
+
+function Get-TableHeaderIndex {
+    # The table header is the nearest non-empty line above the dashed rule.
+    param([string[]]$Lines)
+    $rule = Get-DashOnlyLineIndex -Lines $Lines
+    if ($rule -lt 1) { return -1 }
+    for ($i = $rule - 1; $i -ge 0; $i--) {
+        if ("$($Lines[$i])".Trim()) { return $i }
+    }
+    return -1
+}
+
+function Find-WingetTableHeader {
+    # Locale-independent detection first (dashed-rule anchor), then the English
+    # keyword search as a legacy fallback for output printed without a rule.
+    param([string[]]$Lines)
+    $idx = Get-TableHeaderIndex -Lines $Lines
+    if ($idx -ge 0) { return $idx }
+    return Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
+}
+
 function Get-HeaderColumnStarts {
-    # Structural (locale-independent) column detection: every position where
-    # a run of >= 2 spaces is followed by a non-space, plus position 0. Used
-    # as a fallback when no localized synonym matches, mirroring the spirit
-    # of OpenUEM's approach: never depend on localized display text when a
-    # structural property can carry the information instead.
-    param([string]$Header)
-    $starts = @(0)
-    for ($i = 2; $i -lt $Header.Length; $i++) {
-        if ($Header[$i] -ne ' ' -and $Header[$i - 1] -eq ' ' -and $Header[$i - 2] -eq ' ') {
-            $starts += $i
-        }
+    # Structural, locale-independent column detection: the first non-space,
+    # then every position where a run of >= MinGap spaces is followed by a
+    # non-space. Mirrors OpenUEM's rule of never depending on localized text
+    # when a structural property can carry the information; winget's column
+    # order (Name, Id, Version[, Available][, Source]) is stable upstream.
+    param([string]$Header, [int]$MinGap = 2)
+    $starts = @()
+    if (-not $Header) { return $starts }
+    $first = 0
+    while ($first -lt $Header.Length -and $Header[$first] -eq ' ') { $first++ }
+    if ($first -ge $Header.Length) { return $starts }
+    $starts += $first
+    for ($i = $first + 1; $i -lt $Header.Length; $i++) {
+        if ($Header[$i] -eq ' ') { continue }
+        $gap = 0
+        $p = $i - 1
+        while ($p -ge 0 -and $Header[$p] -eq ' ') { $gap++; $p-- }
+        if ($gap -ge $MinGap) { $starts += $i }
     }
     return $starts
 }
 
+function Get-HeaderStarts {
+    # Column starts for any locale: prefer real column gaps (>= 2 spaces) and
+    # fall back to single-space gaps for locales whose headers are packed.
+    param([string]$Header, [int]$MinColumns = 3)
+    $starts = @(Get-HeaderColumnStarts -Header $Header -MinGap 2)
+    if ($starts.Count -lt $MinColumns) {
+        $starts = @(Get-HeaderColumnStarts -Header $Header -MinGap 1)
+    }
+    return $starts
+}
+
+function Get-DataLineCount {
+    param([string[]]$Lines, [int]$DataStart)
+    $count = 0
+    for ($i = $DataStart; $i -lt $Lines.Count; $i++) {
+        $line = "$($Lines[$i])"
+        if (-not $line.Trim()) { continue }
+        if ($line -match '^[-\s]+$') { continue }
+        $count++
+    }
+    return $count
+}
+
+function Measure-IdColumnHits {
+    # Scores a candidate layout by how many data rows carry a syntactically
+    # valid package id in the proposed Id column.
+    param([string[]]$Lines, [int]$DataStart, [int]$IdStart, [int]$IdEnd)
+    if ($IdEnd -le $IdStart) { return 0 }
+    $hits = 0
+    for ($i = $DataStart; $i -lt $Lines.Count; $i++) {
+        $line = "$($Lines[$i])"
+        if (-not $line.Trim()) { continue }
+        if ($line -match '^[-\s]+$') { continue }
+        if ($line.Length -lt $IdEnd) { continue }
+        if (Test-PackageToken -Token $line.Substring($IdStart, $IdEnd - $IdStart).Trim()) { $hits++ }
+    }
+    return $hits
+}
+
+function Resolve-TableColumns {
+    # Chooses the Name/Id/Version columns for an arbitrary locale. Candidates
+    # are the ASCII synonyms and the structural split; the layout that yields
+    # the most valid package ids wins, so a wrong guess can never silently
+    # produce garbage rows - it fails loudly instead.
+    param(
+        [string]$Header,
+        [string[]]$Lines,
+        [int]$DataStart,
+        [string[]]$NameSynonyms,
+        [string[]]$IdSynonyms,
+        [string[]]$VersionSynonyms
+    )
+    $candidates = @()
+    $synName = Find-HeaderIndex -Header $Header -Synonyms $NameSynonyms
+    $synId = Find-HeaderIndex -Header $Header -Synonyms $IdSynonyms
+    $synVersion = Find-HeaderIndex -Header $Header -Synonyms $VersionSynonyms
+    if ($synName -ge 0 -and $synId -gt $synName -and $synVersion -gt $synId) {
+        $candidates += , @($synName, $synId, $synVersion)
+    }
+    $starts = @(Get-HeaderStarts -Header $Header -MinColumns 3)
+    if ($starts.Count -ge 3 -and $starts[1] -gt $starts[0] -and $starts[2] -gt $starts[1]) {
+        $candidates += , @($starts[0], $starts[1], $starts[2])
+    }
+    if ($candidates.Count -eq 0) { return $null }
+    if ((Get-DataLineCount -Lines $Lines -DataStart $DataStart) -eq 0) {
+        # Header-only table (nothing installed / nothing to upgrade): the
+        # layout cannot be scored, so take the first candidate.
+        return [pscustomobject]@{
+            Name = $candidates[0][0]; Id = $candidates[0][1]; Version = $candidates[0][2]
+        }
+    }
+    $best = $null
+    $bestHits = 0
+    foreach ($candidate in $candidates) {
+        $hits = Measure-IdColumnHits -Lines $Lines -DataStart $DataStart -IdStart $candidate[1] -IdEnd $candidate[2]
+        if ($hits -gt $bestHits) { $bestHits = $hits; $best = $candidate }
+    }
+    if (-not $best) { return $null }
+    return [pscustomobject]@{
+        Name = $best[0]; Id = $best[1]; Version = $best[2]
+    }
+}
+
+function Test-PackageSegment {
+    param([object]$Value)
+    if ($null -eq $Value -or $Value -isnot [string]) { return $false }
+    $text = [string]$Value
+    if ($text.Length -lt 1 -or $text.Length -gt 255 -or $text -eq '.' -or $text -eq '..') { return $false }
+    if ($text.StartsWith('-') -or $text.StartsWith('~') -or
+        $text.StartsWith('/') -or $text.StartsWith('@')) { return $false }
+    return $text -match '^[A-Za-z0-9._+:~@-]+\z'
+}
+
+function Test-PackageToken {
+    param([object]$Token)
+    if ($null -eq $Token -or $Token -isnot [string]) { return $false }
+    $text = [string]$Token
+    if ($text.Length -lt 1 -or $text.Length -gt 255 -or $text.Contains('\')) { return $false }
+    $slashCount = @($text.ToCharArray() | Where-Object { $_ -eq '/' }).Count
+    if ($slashCount -eq 0) { return Test-PackageSegment -Value $text }
+    if ($slashCount -ne 1 -or -not $text.StartsWith('@')) { return $false }
+    $parts = $text.Substring(1).Split('/')
+    if ($parts.Count -ne 2) { return $false }
+    $scopeOk = Test-PackageSegment -Value $parts[0]
+    $packageOk = Test-PackageSegment -Value $parts[1]
+    return ($scopeOk -and $packageOk)
+}
+
 function Get-WingetInstalledInfo {
     param([string[]]$Lines, [string]$Id)
-    $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
+    $start = Find-WingetTableHeader -Lines $Lines
     if ($start -lt 0) { return $null }
     $header = $Lines[$start]
-    $idxId = Find-HeaderIndex -Header $header -Synonyms @('Id', 'Identifiant')
-    $idxVersion = Find-HeaderIndex -Header $header -Synonyms @('Version', 'Versi[oó]n')
-    $idxSource = Find-HeaderIndex -Header $header -Synonyms @('Source', 'Quelle', 'Origen', 'Origine')
-    if ($idxId -lt 0 -or $idxVersion -le $idxId) {
-        $starts = @(Get-HeaderColumnStarts -Header $header)
-        if ($starts.Count -lt 3) { return $null }
-        $idxId = $starts[1]
-        $idxVersion = $starts[2]
-        $idxSource = if ($starts.Count -ge 5) { $starts[$starts.Count - 1] } else { -1 }
-    }
-    if ($idxVersion -le $idxId) { return $null }
+    $cols = Resolve-TableColumns -Header $header -Lines $Lines -DataStart ($start + 1) `
+        -NameSynonyms @('Name', 'Nom', 'Nombre', 'Nome', 'Naam', 'Namn', 'Nazwa', 'Nev', 'Nimi', 'Ad') `
+        -IdSynonyms @('Id', 'Identifiant', 'Identificador', 'Identyfikator', 'Kennung') `
+        -VersionSynonyms @('Vers')
+    if (-not $cols) { return $null }
     for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
         $line = $Lines[$i]
         if (-not $line -or $line.Trim().Length -eq 0 -or $line -match '^[-\s]+$') { continue }
-        if ($line.Length -le $idxId) { continue }
-        $rowId = if ($line.Length -gt $idxVersion) {
-            $line.Substring($idxId, $idxVersion - $idxId).Trim()
-        } else { $line.Substring($idxId).Trim() }
+        if ($line.Length -le $cols.Id) { continue }
+        $rowId = if ($line.Length -gt $cols.Version) {
+            $line.Substring($cols.Id, $cols.Version - $cols.Id).Trim()
+        } else { $line.Substring($cols.Id).Trim() }
         if ($rowId -ne $Id) { continue }
+        # A version never contains whitespace, so the first token after the
+        # version column is the installed version in every locale.
         $version = ''
-        if ($line.Length -gt $idxVersion) {
-            $length = if ($idxSource -gt $idxVersion) { $idxSource - $idxVersion } else { $line.Length - $idxVersion }
-            $version = $line.Substring($idxVersion, $length).Trim()
+        if ($line.Length -gt $cols.Version) {
+            $tokens = @($line.Substring($cols.Version).Trim() -split '\s+' | Where-Object { $_ })
+            if ($tokens.Count -ge 1) { $version = "$($tokens[0])" }
         }
-        # Source is deliberately not used as scope.  The runner does not
-        # guess a scope for restoration; no-scope winget selects the record.
+        # Source is deliberately not used as scope. The runner does not guess a
+        # scope for restoration; no-scope winget selects the record.
         return @{ id = $rowId; version = $version; scope = 'unknown' }
     }
     return $null
@@ -796,7 +947,7 @@ if ($PackageId -and ($Mode -eq 'Install' -or $Mode -eq 'Uninstall' -or $Mode -eq
             Write-ResultSummary -Summary "FAILURE exit=$($listResult.Code)$(if (Get-WingetExitMeaning -Code $listResult.Code) { " ($(Get-WingetExitMeaning -Code $listResult.Code))" }) : $(Get-LogTail)" -IncludeStdErr
             exit 1
         }
-    } elseif ((Find-TableHeader -Lines $listLines -Columns @('Name', 'Id', 'Version')) -lt 0) {
+    } elseif ((Find-WingetTableHeader -Lines $listLines) -lt 0) {
         # Exit 0 but no recognizable table: no rows for this id. Treat as
         # absent rather than failing the whole action.
         Write-Log 'winget list produced no recognizable table; treating as absent' 'Warning'

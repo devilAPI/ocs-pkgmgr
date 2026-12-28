@@ -146,6 +146,20 @@ deployment packages — no agent-side scheduled task is needed.
   family (`0x8A15002B` / `-1978335189`) when the package is simply not
   installed; the runner treats that family — and an unrecognizable table
   — as "absent, continue", and fails closed on every other nonzero code.
+- **winget table parsing (locale)**: winget localizes its table output and
+  there is no `LC_ALL` lever on Windows, so detection must not depend on
+  translated words. `Find-WingetTableHeader` anchors on the dashed rule
+  winget prints under every table header (pure punctuation), takes the
+  line above it as the header, and `Resolve-TableColumns` derives the
+  columns from that header's spacing (>= 2-space gaps, 1-space gaps as a
+  fallback), mapping them to winget's fixed order Name, Id, Version[,
+  Available][, Source]. Candidates are scored by how many rows yield a
+  syntactically valid package id, so a wrong guess fails loudly instead of
+  producing garbage. Output with no rule at all still falls back to the
+  English keyword search. Keep every literal in these scripts **pure
+  ASCII**: they ship as UTF-8 without BOM and Windows PowerShell 5.1
+  decodes them with the ANSI code page, so a literal like `Verfügbar`
+  would be corrupted before it could match anything.
 - **brew (WSL)**: `brew list --versions <id>` exits 0 (found) or 1 (not
   found) on a working brew; both are authoritative. Codes > 1 (crash,
   missing brew, watchdog timeout) are treated as "state unproven" and the
