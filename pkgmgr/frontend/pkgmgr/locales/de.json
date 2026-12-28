@@ -226,7 +226,10 @@
     "maintenance_ingest_now": "Inventar-Aufnahme jetzt ausführen",
     "maintenance_ingest_done": "Inventar-Aufnahme abgeschlossen: {count} Maschine(n) verarbeitet.",
     "maintenance_automation_now": "Auto-Aktualisierung jetzt ausführen",
-    "maintenance_automation_done": "Auto-Aktualisierung abgeschlossen. {detail}"
+    "maintenance_automation_done": "Auto-Aktualisierung abgeschlossen. {detail}",
+    "state_status": "Status",
+    "state_available": "Verfügbar",
+    "state_unavailable": "Nicht verfügbar"
   },
   "category.Package managers": "Paket-Manager"
 }

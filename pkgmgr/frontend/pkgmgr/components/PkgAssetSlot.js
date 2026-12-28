@@ -418,7 +418,7 @@ export async function createComponent(api) {
 										<thead>
 											<tr>
 												<th>{{ $t('pkgmgr.manager') }}</th>
-												<th>{{ $t('pkgmgr.pm_available') }}</th>
+												<th>{{ $t('pkgmgr.state_status') }}</th>
 												<th>{{ $t('pkgmgr.pm_version') }}</th>
 												<th>{{ $t('pkgmgr.last_scan') }}</th>
 												<th>{{ $t('pkgmgr.pending_upgrades') }}</th>
@@ -427,7 +427,22 @@ export async function createComponent(api) {
 										<tbody>
 											<tr v-for="state in states" :key="state.id || stateManager(state)">
 												<td>{{ $t('pkgmgr.manager_' + stateManager(state)) }}</td>
-												<td>{{ state.pm_available ? $t('generic.yes') : $t('generic.no') }}</td>
+												<td>
+													<span
+														:class="state.pm_available ? 'badge bg-success' : 'badge bg-danger'"
+													>{{
+														state.pm_available
+															? $t('pkgmgr.state_available')
+															: $t('pkgmgr.state_unavailable')
+													}}</span>
+													<div
+														v-if="!state.pm_available && state.last_error"
+														class="text-muted small"
+														:title="state.last_error"
+													>
+														{{ state.last_error.length > 80 ? state.last_error.slice(0, 80) + '…' : state.last_error }}
+													</div>
+												</td>
 												<td>{{ state.pm_version || '-' }}</td>
 												<td>{{ state.last_scan ? new Date(state.last_scan).toLocaleString($i18n.locale) : '-' }}</td>
 												<td>{{ state.pending_upgrade_count }}</td>

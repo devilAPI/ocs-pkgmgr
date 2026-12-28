@@ -226,7 +226,10 @@
     "maintenance_ingest_now": "Exécuter l'ingestion maintenant",
     "maintenance_ingest_done": "Ingestion terminée : {count} machine(s) traitée(s).",
     "maintenance_automation_now": "Exécuter la mise à niveau maintenant",
-    "maintenance_automation_done": "Exécution de la mise à niveau terminée. {detail}"
+    "maintenance_automation_done": "Exécution de la mise à niveau terminée. {detail}",
+    "state_status": "État",
+    "state_available": "Disponible",
+    "state_unavailable": "Non disponible"
   },
   "category.Package managers": "Gestionnaires de paquets"
 }

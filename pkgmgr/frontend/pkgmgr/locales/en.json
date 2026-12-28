@@ -226,7 +226,10 @@
     "maintenance_ingest_now": "Run inventory ingest now",
     "maintenance_ingest_done": "Inventory ingest finished: {count} machine(s) processed.",
     "maintenance_automation_now": "Run auto-upgrade now",
-    "maintenance_automation_done": "Auto-upgrade run finished. {detail}"
+    "maintenance_automation_done": "Auto-upgrade run finished. {detail}",
+    "state_status": "Status",
+    "state_available": "Available",
+    "state_unavailable": "Not available"
   },
   "category.Package managers": "Package managers"
 }
