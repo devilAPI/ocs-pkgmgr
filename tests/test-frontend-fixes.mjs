@@ -1551,6 +1551,177 @@ test("plugin registration isolates a failed page import from later steps", async
 	}
 })
 
+// Self-update notice: the dashboard compares the installed extension version
+// against the latest GitHub release. The check must stay best-effort — offline,
+// rate-limited or malformed upstream data may never produce a notice or break
+// the page.
+function memoryStorage() {
+	const data = new Map()
+	return {
+		getItem: (key) => (data.has(key) ? data.get(key) : null),
+		setItem: (key, value) => data.set(key, String(value)),
+		removeItem: (key) => data.delete(key),
+	}
+}
+
+test("updateCheck parses plain and v-prefixed versions", async () => {
+	const { parseVersion } = await loadFrontend("lib/updateCheck.js")
+	assert.deepEqual(parseVersion("v1.2.3"), [1, 2, 3])
+	assert.deepEqual(parseVersion("1.0.0"), [1, 0, 0])
+	assert.equal(parseVersion("1.2"), null)
+	assert.equal(parseVersion("1.2.3.4"), null)
+	assert.equal(parseVersion("v1.2.x"), null)
+	assert.equal(parseVersion(""), null)
+	assert.equal(parseVersion(null), null)
+})
+
+test("updateCheck compares versions numerically and fails closed", async () => {
+	const { isNewerVersion } = await loadFrontend("lib/updateCheck.js")
+	assert.equal(isNewerVersion("1.1.0", "1.0.0"), true)
+	assert.equal(isNewerVersion("1.0.1", "1.0.0"), true)
+	assert.equal(isNewerVersion("2.0.0", "1.9.9"), true)
+	assert.equal(isNewerVersion("1.0.0", "1.0.0"), false)
+	assert.equal(isNewerVersion("1.0.0", "1.1.0"), false)
+	// ten is newer than nine, unlike a lexicographic comparison
+	assert.equal(isNewerVersion("1.0.10", "1.0.9"), true)
+	assert.equal(isNewerVersion("garbage", "1.0.0"), false)
+	assert.equal(isNewerVersion("1.0.0", ""), false)
+})
+
+test("updateCheck reports a newer GitHub release", async () => {
+	const { checkForUpdate } = await loadFrontend("lib/updateCheck.js")
+	const calls = []
+	const fetchImpl = async (url, options) => {
+		calls.push({ url, options })
+		return {
+			ok: true,
+			json: async () => ({
+				tag_name: "v9.9.9",
+				html_url: "https://github.com/devilAPI/ocs-pkgmgr/releases/tag/v9.9.9",
+			}),
+		}
+	}
+	const info = await checkForUpdate("1.0.0", {
+		fetchImpl,
+		storage: memoryStorage(),
+		now: 1000,
+	})
+	assert.deepEqual(info, {
+		version: "9.9.9",
+		url: "https://github.com/devilAPI/ocs-pkgmgr/releases/tag/v9.9.9",
+	})
+	assert.equal(calls.length, 1)
+	assert.match(calls[0].url, /ocs-pkgmgr\/releases\/latest$/)
+})
+
+test("updateCheck stays silent for an equal or older release", async () => {
+	const { checkForUpdate } = await loadFrontend("lib/updateCheck.js")
+	for (const tag of ["v1.0.0", "v0.9.0"]) {
+		const info = await checkForUpdate("1.0.0", {
+			fetchImpl: async () => ({ ok: true, json: async () => ({ tag_name: tag }) }),
+			storage: memoryStorage(),
+			now: 1000,
+		})
+		assert.equal(info, null)
+	}
+})
+
+test("updateCheck never throws when GitHub is unreachable", async () => {
+	const { checkForUpdate } = await loadFrontend("lib/updateCheck.js")
+	const failing = async () => {
+		throw new Error("offline")
+	}
+	assert.equal(
+		await checkForUpdate("1.0.0", {
+			fetchImpl: failing,
+			storage: memoryStorage(),
+			now: 1000,
+		}),
+		null
+	)
+	const rateLimited = async () => ({ ok: false, status: 403, json: async () => ({}) })
+	assert.equal(
+		await checkForUpdate("1.0.0", {
+			fetchImpl: rateLimited,
+			storage: memoryStorage(),
+			now: 1000,
+		}),
+		null
+	)
+	const malformed = async () => ({ ok: true, json: async () => ({ tag_name: "nightly" }) })
+	assert.equal(
+		await checkForUpdate("1.0.0", {
+			fetchImpl: malformed,
+			storage: memoryStorage(),
+			now: 1000,
+		}),
+		null
+	)
+})
+
+test("updateCheck skips the network when a fresh lookup is cached", async () => {
+	const { checkForUpdate, UPDATE_CHECK_TTL_MS } = await loadFrontend(
+		"lib/updateCheck.js"
+	)
+	const storage = memoryStorage()
+	let calls = 0
+	const fetchImpl = async () => {
+		calls++
+		return {
+			ok: true,
+			json: async () => ({ tag_name: "v2.0.0", html_url: "https://example.test/2" }),
+		}
+	}
+	const first = await checkForUpdate("1.0.0", { fetchImpl, storage, now: 1000 })
+	assert.deepEqual(first, { version: "2.0.0", url: "https://example.test/2" })
+	const second = await checkForUpdate("1.0.0", {
+		fetchImpl,
+		storage,
+		now: 1000 + UPDATE_CHECK_TTL_MS - 1,
+	})
+	assert.deepEqual(second, { version: "2.0.0", url: "https://example.test/2" })
+	assert.equal(calls, 1, "cached lookup must not hit the API again")
+})
+
+test("updateCheck refreshes the cache once it expires", async () => {
+	const { checkForUpdate, UPDATE_CHECK_TTL_MS } = await loadFrontend(
+		"lib/updateCheck.js"
+	)
+	const storage = memoryStorage()
+	let calls = 0
+	const fetchImpl = async () => {
+		calls++
+		return { ok: true, json: async () => ({ tag_name: "v2.0.0" }) }
+	}
+	await checkForUpdate("1.0.0", { fetchImpl, storage, now: 1000 })
+	await checkForUpdate("1.0.0", { fetchImpl, storage, now: 1000 + UPDATE_CHECK_TTL_MS })
+	assert.equal(calls, 2)
+})
+
+test("updateCheck does nothing without a parseable installed version", async () => {
+	const { checkForUpdate } = await loadFrontend("lib/updateCheck.js")
+	let calls = 0
+	const fetchImpl = async () => {
+		calls++
+		return { ok: true, json: async () => ({ tag_name: "v2.0.0" }) }
+	}
+	assert.equal(await checkForUpdate("", { fetchImpl, storage: memoryStorage() }), null)
+	assert.equal(await checkForUpdate("dev", { fetchImpl, storage: memoryStorage() }), null)
+	assert.equal(calls, 0)
+})
+
+test("dashboard exposes the installed version for the update notice", async () => {
+	const comp = await component("components/PkgDashboard.js")
+	const state = comp.data()
+	assert.equal(state.installedVersion, "")
+	assert.equal(state.updateAvailable, null)
+	assert.equal(state.updateDismissed, false)
+	const source = readFileSync(join(FRONTEND, "components/PkgDashboard.js"), "utf8")
+	assert.match(source, /checkForUpdate/)
+	assert.match(source, /stats\?\.installed_version/)
+	assert.match(source, /pkgmgr\.update_available/)
+})
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

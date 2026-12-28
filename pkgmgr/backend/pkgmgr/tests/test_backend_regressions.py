@@ -1143,3 +1143,38 @@ def test_dashboard_global_top_ten_is_independent_and_all_rankings_are_sql_bounde
     assert source_row_count == 218
     assert returned_top_rows == 30
     assert len(top_queries) < returned_top_rows < source_row_count
+
+
+def test_dashboard_exposes_the_installed_extension_version(
+    api_rf, user, assets, monkeypatch
+):
+    """The console compares this value against the latest GitHub release."""
+
+    view = views.PkgmgrDashboardView()
+    request = _get_request(view, api_rf, "/pkgmgr/dashboard/", user)
+
+    # The registry lookup is best-effort: an unknown or unreadable registry
+    # must degrade to an empty string instead of breaking the dashboard.
+    monkeypatch.setattr(views, "_installed_extension_version", lambda: "")
+    response = view.get(request)
+    assert response.status_code == 200
+    assert response.data["installed_version"] == ""
+
+    monkeypatch.setattr(views, "_installed_extension_version", lambda: "1.2.3")
+    response = view.get(request)
+    assert response.status_code == 200
+    assert response.data["installed_version"] == "1.2.3"
+
+
+def test_installed_extension_version_survives_a_missing_registry(monkeypatch):
+    from django.apps import apps as django_apps
+
+    def boom(*args, **kwargs):
+        raise LookupError("no registry")
+
+    # No exception may escape: the dashboard calls this on every request.
+    monkeypatch.setattr(django_apps, "get_model", boom)
+    assert views._installed_extension_version() == ""
+
+    monkeypatch.undo()
+    assert isinstance(views._installed_extension_version(), str)

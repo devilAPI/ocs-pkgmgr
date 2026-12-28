@@ -146,6 +146,15 @@ deployment packages — no agent-side scheduled task is needed.
   family (`0x8A15002B` / `-1978335189`) when the package is simply not
   installed; the runner treats that family — and an unrecognizable table
   — as "absent, continue", and fails closed on every other nonzero code.
+- **Self-update notice**: `/pkgmgr/dashboard/` returns `installed_version`
+  from the core `extension.Extension` registry row (`django_app="pkgmgr"`);
+  any lookup failure degrades to `""`. The console compares it against
+  `https://api.github.com/repos/devilAPI/ocs-pkgmgr/releases/latest` in the
+  browser (`lib/updateCheck.js`), caches the answer in `localStorage` for an
+  hour, and never surfaces an error — a malformed tag or a rate-limited API
+  means "no banner", not a broken dashboard. Keep the version in
+  `backend/pkgmgr/extension.json` and the Git tag in step, or the notice
+  fires (or fails to fire) wrongly.
 - **winget table parsing (locale)**: winget localizes its table output and
   there is no `LC_ALL` lever on Windows, so detection must not depend on
   translated words. `Find-WingetTableHeader` anchors on the dashed rule

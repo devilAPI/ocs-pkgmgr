@@ -5,6 +5,11 @@ export async function createComponent(api) {
 	const { formatApiError, formatHour } = await api.importModule(
 		"/extensions/pkgmgr/lib/format.js"
 	)
+	// best-effort self-update notice (compares against the latest GitHub
+	// release); every failure inside the module resolves to null
+	const updateCheckMod = await api.importModule(
+		"/extensions/pkgmgr/lib/updateCheck.js"
+	)
 
 	// shared job-launch modal
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
@@ -72,6 +77,10 @@ export async function createComponent(api) {
 				errored: false,
 				errormsg: null,
 				stats: null,
+				// self-update notice: installed version + newer GitHub release
+				installedVersion: "",
+				updateAvailable: null,
+				updateDismissed: false,
 				// automation is a separate lightweight endpoint on the new
 				// backend; null falls back to legacy stats.automation
 				automationStatus: null,
@@ -296,6 +305,14 @@ export async function createComponent(api) {
 					const stats = await this.$api.generic.get("/pkgmgr/dashboard/")
 					if (gen !== this.loadGen) return
 					this.stats = stats
+					this.installedVersion = String(stats?.installed_version || "")
+					// best-effort update check; never blocks or breaks the page
+					updateCheckMod
+						.checkForUpdate(this.installedVersion)
+						.then((info) => {
+							if (info) this.updateAvailable = info
+						})
+						.catch(() => {})
 					// Older aggregates embedded automation; newer ones omit
 					// it and expose the lightweight endpoint instead. Avoid a
 					// second request when the embedded value is available.
@@ -425,6 +442,27 @@ export async function createComponent(api) {
 				<Alert v-if="errored" variant="danger" :message="errormsg" />
 				<Loader v-else-if="loading" />
 				<template v-else>
+					<div
+						v-if="updateAvailable && !updateDismissed"
+						class="alert alert-info alert-dismissible fade show d-flex align-items-center gap-2"
+						role="alert"
+					>
+						<span>
+							{{ $t('pkgmgr.update_available', { version: updateAvailable.version, installed: installedVersion }) }}
+						</span>
+						<a
+							:href="updateAvailable.url"
+							target="_blank"
+							rel="noopener"
+							class="alert-link"
+						>{{ $t('pkgmgr.view_on_github') }}</a>
+						<button
+							type="button"
+							class="btn-close ms-auto"
+							:aria-label="$t('pkgmgr.dismiss')"
+							@click="updateDismissed = true"
+						></button>
+					</div>
 					<div v-if="automationWarning" class="alert alert-warning alert-dismissible fade show" role="alert">
 						{{ automationWarning }}
 						<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="automationWarning = null"></button>

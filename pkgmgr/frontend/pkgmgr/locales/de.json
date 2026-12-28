@@ -192,6 +192,8 @@
     "repo_delete_confirm": "Repositorium {name} löschen?",
     "no_data_for_machine": "Diese Maschine hat noch keine Paket-Manager-Daten gemeldet.",
     "dismiss": "Schließen",
+    "update_available": "PkgMgr {version} ist verfügbar — installiert ist {installed}.",
+    "view_on_github": "Auf GitHub ansehen",
     "review": "Prüfen",
     "back": "Zurück",
     "review_hint": "Prüfen Sie die Ziele und die zu schließenden Prozesse und bestätigen Sie dann, um den Auftrag zu erstellen.",

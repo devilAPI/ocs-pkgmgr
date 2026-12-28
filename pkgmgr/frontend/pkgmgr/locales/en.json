@@ -192,6 +192,8 @@
     "repo_delete_confirm": "Delete repository {name}?",
     "no_data_for_machine": "This machine has not reported any package manager data yet.",
     "dismiss": "Dismiss",
+    "update_available": "PkgMgr {version} is available — you are running {installed}.",
+    "view_on_github": "View on GitHub",
     "review": "Review",
     "back": "Back",
     "review_hint": "Check the targets and the processes that will be closed, then confirm to create the job.",

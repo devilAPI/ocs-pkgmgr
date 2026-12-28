@@ -192,6 +192,8 @@
     "repo_delete_confirm": "Supprimer le dépôt {name} ?",
     "no_data_for_machine": "Cette machine n'a pas encore signalé de données de gestionnaire de paquets.",
     "dismiss": "Fermer",
+    "update_available": "PkgMgr {version} est disponible — vous utilisez {installed}.",
+    "view_on_github": "Voir sur GitHub",
     "review": "Vérifier",
     "back": "Retour",
     "review_hint": "Vérifiez les cibles et les processus qui seront fermés, puis confirmez pour créer la tâche.",

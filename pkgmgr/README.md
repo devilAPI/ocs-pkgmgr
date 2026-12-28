@@ -62,6 +62,12 @@ rollout and Settings.
   `process_list` (e.g. `PDF24`, `ms-teams`); jobs covering flagged
   packages stop those processes/services first and the confirmation
   modal names them.
+- **Self-update notice** — the Dashboard compares the installed extension
+  version (read from the core extension registry) against the latest
+  GitHub release of this repository and shows a dismissible "PkgMgr
+  x.y.z is available" banner linking to the release. The check runs in
+  the browser, is cached for an hour, and every failure (offline, rate
+  limit, unparseable tag) silently yields no banner.
 
 ## Requirements
 

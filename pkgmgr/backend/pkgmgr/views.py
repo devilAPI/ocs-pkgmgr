@@ -849,6 +849,24 @@ def _pending_bucket(pending):
     return "gte_50"
 
 
+def _installed_extension_version():
+    """Installed version from the core extension registry, '' when unknown.
+
+    The console compares this against the latest GitHub release to show an
+    update notice; a registry that is missing or unreadable must never break
+    the dashboard, so every failure degrades to an empty string.
+    """
+
+    try:
+        from django.apps import apps
+
+        extension_model = apps.get_model("extension", "Extension")
+        row = extension_model.objects.filter(django_app="pkgmgr").first()
+        return str(getattr(row, "version", "") or "") if row else ""
+    except Exception:  # pragma: no cover - defensive
+        return ""
+
+
 class PkgmgrDashboardView(APIView):
     """Aggregate-only dashboard; machine rows live in dashboard/machines/."""
 
@@ -932,6 +950,9 @@ class PkgmgrDashboardView(APIView):
                 "by_manager": by_manager,
                 "managers": managers,
                 "managers_with_data": managers_with_data,
+                # The console compares this with the latest GitHub release to
+                # show an update notice; unknown stays an empty string.
+                "installed_version": _installed_extension_version(),
             }
         )
 
