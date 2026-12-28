@@ -16,8 +16,9 @@
 #      instead of silently picking the first match; a MISSING console
 #      aborts before any write unless --no-frontend is given explicitly.
 #   2. back up any existing pkgmgr installation (backend + frontend,
-#      tracked independently); the backup is PRESERVED after a successful
-#      install (path printed at the end)
+#      tracked independently) next to the extensions dir (/tmp only as a
+#      fallback); the backup is PRESERVED after a successful install
+#      (path printed at the end)
 #   3. copy the extension, enroll it through the documented lifecycle
 #      (extensions install | apply-migrations, enable, pkgmgr_setup) and
 #      run the inventory backfill (pkgmgr_ingest when present, else the
@@ -66,6 +67,7 @@ STATE_CHANGED=0
 BACKEND_EXISTED=0
 FRONTEND_EXISTED=0
 ENROLL_TRIED=0
+ENROLL_OUT=""
 EXTENSIONS_DIR=""
 CONSOLE_EXT_DIR=""
 MANAGEPY=""
@@ -73,7 +75,10 @@ PYTHON=""
 BACKEND=""
 
 die()  { echo "ERROR: $*" >&2; exit 1; }
-fail() { echo "ERROR: $*" >&2; echo "  -> restoring backups (if we changed anything)" >&2; rollback; exit 2; }
+fail() { echo "ERROR: $*" >&2; echo "  -> restoring backups (if we changed anything)" >&2; \
+  # clear the signal traps too: a second Ctrl-C while rolling back must not
+  # re-enter fail() (recursion)
+  trap - ERR INT TERM HUP; rollback; exit 2; }
 ok()   { printf '  \033[32mok\033[0m   %s\n' "$*"; }
 warn() { printf '  \033[33mwarn\033[0m %s\n' "$*"; }
 info() { printf '       %s\n' "$*"; }
@@ -98,6 +103,14 @@ rollback() {
       echo "     inspect before rerunning: $PYTHON $MANAGEPY extensions list" >&2
     fi
   fi
+  # remove any staging dir left by an interrupted copy (find: a glob rm
+  # would word-split on whitespace in the target paths)
+  if [ -n "$EXTENSIONS_DIR" ] && [ -d "$EXTENSIONS_DIR" ]; then
+    find "$EXTENSIONS_DIR" -maxdepth 1 -name '.pkgmgr-stage-*' -exec rm -rf {} + 2>/dev/null || true
+  fi
+  if [ -n "$CONSOLE_EXT_DIR" ] && [ -d "$CONSOLE_EXT_DIR" ]; then
+    find "$CONSOLE_EXT_DIR" -maxdepth 1 -name '.pkgmgr-stage-*' -exec rm -rf {} + 2>/dev/null || true
+  fi
   if [ -n "$EXTENSIONS_DIR" ]; then
     if [ "$BACKEND_EXISTED" -eq 1 ] && [ -e "$BACKUP_DIR/backend-pkgmgr" ]; then
       rm -rf "$EXTENSIONS_DIR/pkgmgr"
@@ -119,6 +132,17 @@ rollback() {
       echo "  -> removed the newly copied frontend folder (fresh-install rollback)" >&2
     fi
   fi
+  if [ "$BACKEND_EXISTED" -eq 1 ] && [ -n "$ENROLL_OUT" ]; then
+    # upgrade rollback: the DB is NEVER rolled back, so show the operator
+    # exactly which migrations/enrollment steps ran before the failure -
+    # the restored OLD files may not match the NEW schema they created.
+    echo "  -> enrollment output that ran (DB is NOT rolled back):" >&2
+    printf '%s\n' "$ENROLL_OUT" | head -20 | while IFS= read -r l; do echo "     $l" >&2; done
+  fi
+  if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] && [ -z "$(ls -A "$BACKUP_DIR" 2>/dev/null)" ]; then
+    # failed fresh install: the backup dir is empty, do not leak it in /tmp
+    rmdir "$BACKUP_DIR" 2>/dev/null || true
+  fi
   if [ -z "$BACKUP_DIR" ] || [ ! -d "$BACKUP_DIR" ] || [ -z "$(ls -A "$BACKUP_DIR" 2>/dev/null)" ]; then
     echo "  -> no previous installation existed; nothing to restore" >&2
   else
@@ -130,20 +154,26 @@ rollback() {
 }
 
 trap 'fail "unexpected failure in step $STEP (line $LINENO)"' ERR
+# An operator Ctrl-C (or SIGTERM from systemd/ssh disconnect) mid-install
+# must trigger the SAME rollback as an unexpected error: without this trap
+# the script dies silently with the extension folder possibly deleted or
+# half-copied, which breaks every NEW server worker that imports it.
+trap 'fail "interrupted in step $STEP (signal)"' INT TERM HUP
 
 # ---------------------------------------------------------------- arguments
 CONSOLE=""; ENV_FILE=""
 DRY_RUN=0; ASSUME_YES=0; NO_FRONTEND=0; DO_RESTART=0; UNINSTALL=0; ERASE=0
 RESTART_UNITS=()
-while [ $# -gt 0 ]; do
+need_value() { [ "$#" -ge 2 ] || die "option $1 requires a value (see --help)"; }
+while [ "$#" -gt 0 ]; do
   case "$1" in
-    --backend) BACKEND="$2"; shift 2 ;;
-    --console) CONSOLE="$2"; shift 2 ;;
-    --python) PYTHON="$2"; shift 2 ;;
-    --env-file) ENV_FILE="$2"; shift 2 ;;
+    --backend) need_value "$@"; BACKEND="$2"; shift 2 ;;
+    --console) need_value "$@"; CONSOLE="$2"; shift 2 ;;
+    --python) need_value "$@"; PYTHON="$2"; shift 2 ;;
+    --env-file) need_value "$@"; ENV_FILE="$2"; shift 2 ;;
+    --restart-unit) need_value "$@"; RESTART_UNITS+=("$2"); shift 2 ;;
     --no-frontend) NO_FRONTEND=1; shift ;;
     --restart) DO_RESTART=1; shift ;;
-    --restart-unit) RESTART_UNITS+=("$2"); shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -167,8 +197,11 @@ fi
 echo "pkgmgr installer (version $VERSION)"
 echo
 
-# discovery roots (colon-separated so paths may contain whitespace)
-DISCOVERY_ROOTS="${PKG_INSTALL_ROOTS:-/opt:/srv:/var/www:/usr/local:/home}"
+# discovery roots (colon-separated so paths may contain whitespace).
+# /home is deliberately NOT a default root: walking every user's tree with
+# find -maxdepth 4 is far too slow on multi-user hosts - pass it explicitly
+# via PKG_INSTALL_ROOTS if the backend lives there.
+DISCOVERY_ROOTS="${PKG_INSTALL_ROOTS:-/opt:/srv:/var/www:/usr/local}"
 WEBCONF_DIRS="${PKG_INSTALL_WEBCONF_DIRS:-/etc/nginx:/etc/caddy:/etc/apache2}"
 split_roots() { # split_roots <colon-list> -> prints one root per line
   # the trailing newline is required: read drops a final line without one
@@ -185,7 +218,7 @@ probe_backend() {  # probe_backend DIR -> 0 when DIR looks like the OCS backend
   [ -d "$1/deployment" ] || return 1       # core deployment engine
 }
 
-collect_backend_candidates() { # prints every distinct OCS backend candidate
+collect_backend_candidates() { # collect_backend_candidates [full] -> prints candidates
   local pid cwd root d m
   # a) from the running application server's working directory
   for pid in $(pgrep -f 'gunicorn|uvicorn|daphne|runserver|ocsinventory' 2>/dev/null || true); do
@@ -201,7 +234,9 @@ collect_backend_candidates() { # prints every distinct OCS backend candidate
       if probe_backend "$d" 2>/dev/null; then printf '%s\n' "$d"; fi
     done
   done < <(split_roots "$DISCOVERY_ROOTS")
-  # c) bounded search for manage.py files that are OCS backends
+  # c) bounded find sweep - EXPENSIVE on large roots, so it only runs in
+  #    "full" mode, i.e. when (a) and (b) produced nothing
+  [ "${1:-}" = "full" ] || return 0
   while IFS= read -r root; do
     [ -d "$root" ] || continue
     find "$root" -maxdepth 4 -name manage.py -print 2>/dev/null \
@@ -223,6 +258,11 @@ if [ -z "$BACKEND" ]; then
   CANDIDATES=()
   while IFS= read -r d; do CANDIDATES+=("$d"); done \
     < <(collect_backend_candidates | sort -u)
+  if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+    # cheap probes found nothing - run the expensive bounded find sweep
+    while IFS= read -r d; do CANDIDATES+=("$d"); done \
+      < <(collect_backend_candidates full | sort -u)
+  fi
   if [ "${#CANDIDATES[@]}" -gt 1 ]; then
     echo "ERROR: ambiguous OCS backend discovery - multiple candidates found:" >&2
     printf '  - %s\n' "${CANDIDATES[@]}" >&2
@@ -241,6 +281,10 @@ MANAGEPY="$BACKEND/manage.py"
 # --------------------------------------------------- 2. locate the Python
 STEP="python discovery"
 echo "[2/6] Locating the backend Python"
+# defensive: a process cmdline's argv[0] is attacker/accident controllable
+# and can be ANY executable (a script's argv[0] is its interpreter, e.g.
+# /bin/bash) - never EXEC a candidate that is not a python interpreter.
+is_python_bin() { case "${1##*/}" in python*|pypy*) return 0 ;; *) return 1 ;; esac; }
 if [ -z "$PYTHON" ]; then
   # a) from the running server process: prefer the interpreter named in
   #    the process COMMAND LINE (the venv python the server was started
@@ -256,7 +300,8 @@ if [ -z "$PYTHON" ]; then
       *) cand0="$(command -v "$cmd0" 2>/dev/null || true)" ;;
     esac
     for cand in "$cand0" "$exe"; do
-      if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c 'import django' >/dev/null 2>&1; then
+      if [ -n "$cand" ] && [ -x "$cand" ] && is_python_bin "$cand" \
+        && "$cand" -c 'import django' >/dev/null 2>&1; then
         PYTHON="$cand"
         break 2
       fi
@@ -277,6 +322,18 @@ fi
 [ -n "$PYTHON" ] || die "backend Python not found. Pass --python <venv python> (it must be able to import django)."
 "$PYTHON" -c 'import django' >/dev/null 2>&1 || die "$PYTHON cannot import django - wrong interpreter for this backend?"
 ok "python: $PYTHON"
+
+# Is this interpreter specific to THIS backend (under the backend root or
+# inside a venv)? A SYSTEM interpreter (/usr/bin/python3, the discovery
+# fallback) matches almost every Python service on the host, so it must
+# NEVER count as ownership evidence for --restart unit verification below.
+PYTHON_UNIQUE=0
+case "$PYTHON" in
+  "$BACKEND"/*) PYTHON_UNIQUE=1 ;;
+esac
+if [ -e "$(dirname "$(dirname "$PYTHON")")/pyvenv.cfg" ]; then
+  PYTHON_UNIQUE=1
+fi
 
 # sanity: manage.py runs with this interpreter. DB env vars may come from
 # the service unit; --env-file covers that. A failing full 'check' is only a
@@ -361,6 +418,15 @@ STEP="plan"
 echo "[5/6] Plan"
 ALREADY=0
 if [ -d "$EXTENSIONS_DIR/pkgmgr" ]; then ALREADY=1; fi
+# Also treat an existing enrollment ROW as "already installed": after a
+# crash between the copy and the enrollment (folder gone, DB row present)
+# a rerun MUST take the apply-migrations path - "install" would conflict
+# with the existing row and fail. Read-only query; a failing query just
+# leaves ALREADY at its folder-based value.
+ENROLLED="$("$PYTHON" "$MANAGEPY" shell -c \
+  'from extension.models import Extension; print(Extension.objects.filter(django_app="pkgmgr").count())' \
+  2>/dev/null | tail -n1 | tr -d '[:space:]')"
+if [ "$ENROLLED" -gt 0 ] 2>/dev/null; then ALREADY=1; fi
 if [ "$UNINSTALL" -eq 1 ]; then
   [ "$ALREADY" -eq 1 ] || die "nothing to uninstall: $EXTENSIONS_DIR/pkgmgr not present"
   echo "  UNINSTALL pkgmgr (erase data: $([ "$ERASE" -eq 1 ] && echo yes || echo no))"
@@ -408,7 +474,8 @@ for r in rows:
     r.active = False
     r.save(update_fields=["active"])
 count = rows.count()
-rows.delete()
+# deliberately NO delete(): "keep data unless --erase-data" - deactivating
+# keeps any user customization of these rows; --erase-data drops everything
 print("PKGMGR_SCHEDULER_CLEANED fallback %d" % count)' >/dev/null 2>&1; then
       die "scheduler cleanup failed - aborting the uninstall BEFORE removing the app (protected automation tasks would keep importing a deleted extension); remove the pkgmgr scheduler rows manually first"
     fi
@@ -434,7 +501,17 @@ FRONTEND_EXISTED=0
 if [ -d "$EXTENSIONS_DIR/pkgmgr" ]; then BACKEND_EXISTED=1; fi
 if [ -n "$CONSOLE_EXT_DIR" ] && [ -d "$CONSOLE_EXT_DIR/pkgmgr" ]; then FRONTEND_EXISTED=1; fi
 
-BACKUP_DIR="$(mktemp -d /tmp/ocs-pkgmgr-backup-XXXXXX)"
+# backup NEXT TO the extensions dir (its parent): /tmp may be tmpfs (RAM)
+# and is wiped on reboot or by systemd-tmpfiles, which would silently
+# destroy the "backup is preserved" guarantee. Fall back to /tmp only when
+# that location is not writable.
+BACKUP_PARENT="$(dirname "$EXTENSIONS_DIR")"
+if [ -w "$BACKUP_PARENT" ]; then
+  BACKUP_DIR="$(mktemp -d "$BACKUP_PARENT/ocs-pkgmgr-backup-XXXXXX")"
+else
+  warn "cannot write backup next to the extensions dir ($BACKUP_PARENT) - using /tmp (cleared on reboot!)"
+  BACKUP_DIR="$(mktemp -d /tmp/ocs-pkgmgr-backup-XXXXXX)"
+fi
 if [ "$BACKEND_EXISTED" -eq 1 ]; then
   cp -a "$EXTENSIONS_DIR/pkgmgr" "$BACKUP_DIR/backend-pkgmgr"
 fi
@@ -447,27 +524,49 @@ fi
 
 STEP="backend copy"
 STATE_CHANGED=1
-rm -rf "$EXTENSIONS_DIR/pkgmgr"
-mkdir -p "$EXTENSIONS_DIR"
-cp -a "$APP_SRC" "$EXTENSIONS_DIR/pkgmgr"
-find "$EXTENSIONS_DIR/pkgmgr" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
+# ATOMIC copy: cp directly onto the target would leave a window in which
+# a recycling gunicorn worker (or an autoreload server) imports a
+# half-copied package and crashes. So: copy to a staging dir INSIDE the
+# extensions dir (same filesystem => the final mv is atomic), then swap.
+# Stale stages from an interrupted earlier run are cleaned first - with
+# find, NOT a glob: the extensions dir path may contain whitespace and
+# unquoted glob results would word-split into dangerous rm arguments.
+find "$EXTENSIONS_DIR" -maxdepth 1 -name '.pkgmgr-stage-*' -exec rm -rf {} + 2>/dev/null || true
+STAGE="$EXTENSIONS_DIR/.pkgmgr-stage-$$"
+rm -rf "$STAGE"
+cp -a "$APP_SRC" "$STAGE"
+find "$STAGE" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
 # UPGRADES must preserve the runtime .installed marker: it is what
 # settings.py uses to load the app into INSTALLED_APPS. It is server
 # state, not part of the sources - dropping it on upgrade breaks every
 # fresh process (urls are routed for enabled extensions regardless).
 if [ "$BACKEND_EXISTED" -eq 1 ] && [ -e "$BACKUP_DIR/backend-pkgmgr/.installed" ]; then
-  cp -a "$BACKUP_DIR/backend-pkgmgr/.installed" "$EXTENSIONS_DIR/pkgmgr/.installed"
+  cp -a "$BACKUP_DIR/backend-pkgmgr/.installed" "$STAGE/.installed"
   ok "preserved .installed marker from the previous installation"
 fi
+rm -rf "$EXTENSIONS_DIR/pkgmgr"
+mv "$STAGE" "$EXTENSIONS_DIR/pkgmgr"
 ok "copied backend app to $EXTENSIONS_DIR/pkgmgr"
 
 STEP="enrollment"
 ENROLL_TRIED=1
+# NOTE on running-server safety: migrations are applied through the OCS
+# documented lifecycle while the server is LIVE; pkgmgr migrations are
+# additive (create tables, no destructive ALTER), so the old code keeps
+# serving until the manual restart printed in the summary.
+# capture the output: on an upgrade failure rollback prints it so the
+# operator sees which migrations ran against the NOT-rolled-back database
 if [ "$ALREADY" -eq 1 ]; then
-  "$PYTHON" "$MANAGEPY" extensions apply-migrations pkgmgr --noinput
+  if ! ENROLL_OUT="$("$PYTHON" "$MANAGEPY" extensions apply-migrations pkgmgr --noinput 2>&1)"; then
+    printf '%s\n' "$ENROLL_OUT" >&2
+    fail "extensions apply-migrations failed (upgrade)"
+  fi
   ok "migrations applied (upgrade)"
 else
-  "$PYTHON" "$MANAGEPY" extensions install pkgmgr --noinput
+  if ! ENROLL_OUT="$("$PYTHON" "$MANAGEPY" extensions install pkgmgr --noinput 2>&1)"; then
+    printf '%s\n' "$ENROLL_OUT" >&2
+    fail "extensions install failed"
+  fi
   ok "registered + migrated"
 fi
 "$PYTHON" "$MANAGEPY" extensions enable pkgmgr
@@ -503,8 +602,13 @@ fi
 if [ -n "$CONSOLE_EXT_DIR" ]; then
   STEP="frontend copy"
   mkdir -p "$CONSOLE_EXT_DIR"
+  # same atomic staging swap as the backend copy (find: whitespace-safe)
+  find "$CONSOLE_EXT_DIR" -maxdepth 1 -name '.pkgmgr-stage-*' -exec rm -rf {} + 2>/dev/null || true
+  FSTAGE="$CONSOLE_EXT_DIR/.pkgmgr-stage-$$"
+  rm -rf "$FSTAGE"
+  cp -a "$FRONT_SRC" "$FSTAGE"
   rm -rf "$CONSOLE_EXT_DIR/pkgmgr"
-  cp -a "$FRONT_SRC" "$CONSOLE_EXT_DIR/pkgmgr"
+  mv "$FSTAGE" "$CONSOLE_EXT_DIR/pkgmgr"
   ok "copied frontend module to $CONSOLE_EXT_DIR/pkgmgr"
 fi
 
@@ -582,13 +686,23 @@ for p in walk(get_resolver().url_patterns):
     if n:
         names.add(n)
 
+def collect(patterns, into):
+    for p in patterns:
+        n = getattr(p, "name", None)
+        if n:
+            into.add(n)
+        nested = getattr(p, "url_patterns", None)
+        if nested:
+            collect(nested, into)
+
 required = set()
-for p in u.urlpatterns:
-    n = getattr(p, "name", None)
-    if n:
-        required.add(n)
-for base in ("pkgpackage", "pkgmachine", "pkginstalled", "pkgjob", "pkgrepository"):
-    required.add(base + "-list")
+collect(u.urlpatterns, required)
+if not required:
+    # fallback ONLY for module layouts that expose no named patterns at
+    # all - otherwise the required set is DERIVED from the installed
+    # module, so renaming a route does not false-fail a healthy install
+    for base in ("pkgpackage", "pkgmachine", "pkginstalled", "pkgjob", "pkgrepository"):
+        required.add(base + "-list")
 
 problems = []
 for n in sorted(required):
@@ -642,18 +756,28 @@ if [ "$DO_RESTART" -eq 1 ] || [ "${#RESTART_UNITS[@]}" -gt 0 ]; then
   # trap: the install itself is complete and the trap would roll it back.
   trap - ERR
   set +e
+  if [ "$DO_RESTART" -eq 1 ] && ! command -v systemctl >/dev/null 2>&1; then
+    warn "systemctl not found - this is not a systemd host (docker/supervisord/"
+    warn "sysv/cron?): restart the OCS application server manually."
+  fi
   declare -a RESTART_LIST=()
-  for u in ${RESTART_UNITS[@]+"${RESTART_UNITS[@]}"}; do
-    [ -n "$u" ] && RESTART_LIST+=("$u")
-  done
+  if [ "${#RESTART_UNITS[@]}" -gt 0 ]; then
+    for u in "${RESTART_UNITS[@]}"; do
+      [ -n "$u" ] && RESTART_LIST+=("$u")
+    done
+  fi
   if [ "$DO_RESTART" -eq 1 ]; then
+    # word-boundary 'ocs' match: a plain substring grep would also catch
+    # docs.service / blocks.service / socks-proxy.service etc.
     while IFS= read -r u; do
       [ -n "$u" ] && RESTART_LIST+=("$u")
     done < <(systemctl list-units --type=service --no-legend --no-pager 2>/dev/null \
-      | awk '{print $1}' | grep -iE 'ocs|gunicorn|uvicorn|daphne' || true)
+      | awk '{print $1}' | grep -iE '(^|[^a-z])ocs([^a-z]|$)|gunicorn|uvicorn|daphne' || true)
   fi
   declare -A SEEN=()
-  for u in ${RESTART_LIST[@]+"${RESTART_LIST[@]}"}; do
+  RESTARTED_ANY=0
+  if [ "${#RESTART_LIST[@]}" -gt 0 ]; then
+  for u in "${RESTART_LIST[@]}"; do
     [ -n "$u" ] || continue
     [ -n "${SEEN[$u]:-}" ] && continue
     SEEN[$u]=1
@@ -662,21 +786,34 @@ if [ "$DO_RESTART" -eq 1 ] || [ "${#RESTART_UNITS[@]}" -gt 0 ]; then
       continue
     fi
     explicit=0
-    for e in ${RESTART_UNITS[@]+"${RESTART_UNITS[@]}"}; do
-      if [ "$e" = "$u" ]; then explicit=1; break; fi
-    done
+    if [ "${#RESTART_UNITS[@]}" -gt 0 ]; then
+      for e in "${RESTART_UNITS[@]}"; do
+        if [ "$e" = "$u" ]; then explicit=1; break; fi
+      done
+    fi
     if [ "$explicit" -eq 0 ]; then
-      # auto-detected: verify the unit belongs to this backend
+      # auto-detected: verify the unit belongs to this backend. A BACKEND
+      # path reference always counts; a PYTHON reference only counts when
+      # the interpreter is backend-SPECIFIC (venv or under the backend
+      # root) - a system interpreter like /usr/bin/python3 matches almost
+      # every Python service on the host and would restart unrelated apps.
       props="$(systemctl show "$u" -p ExecStart -p WorkingDirectory -p Environment --no-pager 2>/dev/null)"
       if ! printf '%s' "$props" | grep -qF "$BACKEND" \
-        && ! printf '%s' "$props" | grep -qF "$PYTHON"; then
+        && { [ "$PYTHON_UNIQUE" -ne 1 ] || ! printf '%s' "$props" | grep -qF "$PYTHON"; }; then
         warn "unit '$u' does not reference this backend ($BACKEND) - skipping (pass --restart-unit '$u' to force)"
         continue
       fi
     fi
-    if systemctl restart "$u"; then ok "restarted $u"
+    if systemctl restart "$u"; then ok "restarted $u"; RESTARTED_ANY=1
     else warn "failed to restart $u - restart it manually"; fi
   done
+  fi
+  if [ "$DO_RESTART" -eq 1 ] && [ "$RESTARTED_ANY" -ne 1 ]; then
+    # fail VISIBLY, not silently: an empty/failed detection must never
+    # leave the impression that the new code was loaded
+    warn "no OCS systemd services were restarted - restart the application"
+    warn "server manually so the new code is actually loaded."
+  fi
   set -e
   trap 'fail "unexpected failure in step $STEP (line $LINENO)"' ERR
 else

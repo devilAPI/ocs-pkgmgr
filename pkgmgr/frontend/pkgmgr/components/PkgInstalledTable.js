@@ -151,7 +151,13 @@ export async function createComponent(api) {
 						.map((p) => p.trim())
 						.filter(Boolean)
 				}
-				this.fixedTarget = { type: "machine", ids: [row.asset] }
+				// Defensive: if the row somehow lacks its asset id, fall
+			// back to the manual target picker instead of opening a
+			// modal that can only show "invalid target id"
+			this.fixedTarget =
+				row.asset === null || row.asset === undefined
+					? null
+					: { type: "machine", ids: [row.asset] }
 				this.jobModalKey++
 				this.$nextTick(() => this.$refs.jobModal.open())
 			},

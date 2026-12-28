@@ -1,5 +1,5 @@
 from django.conf import settings
-from django.db import models
+from django.db import IntegrityError, models
 
 # fixed display/tab order of all supported providers
 MANAGER_ORDER = (
@@ -266,7 +266,11 @@ class PkgSettings(models.Model):
 
     @classmethod
     def load(cls):
-        obj, _ = cls.objects.get_or_create(pk=1)
+        try:
+            obj, _ = cls.objects.get_or_create(pk=1)
+        except IntegrityError:
+            # Two workers raced on the singleton row; the winner created it.
+            obj = cls.objects.get(pk=1)
         return obj
 
     def __str__(self):

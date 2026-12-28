@@ -1,9 +1,8 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
-	const { formatApiError, normalizePositiveIds, parsePositiveIdList } = await api.importModule(
-		"/extensions/pkgmgr/lib/format.js"
-	)
+	const { formatApiError, isTargetLimitError, normalizePositiveIds, parsePositiveIdList } =
+		await api.importModule("/extensions/pkgmgr/lib/format.js")
 
 	// Repository registration is supported only by these providers. Do not
 	// offer snap/pkg/brew (or every detected manager) in the add form.
@@ -262,7 +261,7 @@ export async function createComponent(api) {
 			// ---- rollout (register on clients) -----------------------
 			formatError(e) {
 				const message = formatApiError(e)
-				if ((e?.response?.status ?? e?.status) === 413) {
+				if (isTargetLimitError(e)) {
 					return `${message} ${this.$t("pkgmgr.targets_limit_scheduled", {
 						limit: MAX_TARGETS,
 					})}`

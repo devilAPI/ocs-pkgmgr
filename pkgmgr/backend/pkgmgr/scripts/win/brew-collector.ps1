@@ -515,11 +515,55 @@ function Invoke-BrewScan {
     }
 }
 
+function Test-SecureDirectory {
+    # Same contract as the winget collector: the cache is only read from and
+    # written to a directory that is not a reparse point, is owned by a
+    # trusted identity, and grants no world/group write access.
+    param([string]$Path)
+    try {
+        if (-not $Path) { return $false }
+        if (-not (Test-Path -LiteralPath $Path)) {
+            $null = New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop
+        }
+        $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if (-not $item.PSIsContainer -or $item.LinkType) { return $false }
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        if ($env:OS -eq 'Windows_NT') {
+            $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+            $current = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            if ($acl.Owner -ne $current -and $acl.Owner -notmatch 'Administrators|SYSTEM') { return $false }
+            $writeRights = [Security.AccessControl.FileSystemRights]::Write -bor
+                [Security.AccessControl.FileSystemRights]::Modify -bor
+                [Security.AccessControl.FileSystemRights]::FullControl
+            foreach ($rule in $acl.Access) {
+                $identity = "$($rule.IdentityReference)"
+                if ($rule.AccessControlType -eq 'Allow' -and
+                    ($rule.FileSystemRights -band $writeRights) -ne 0 -and
+                    $identity -match 'Everyone|BUILTIN\\Users|Authenticated Users') {
+                    return $false
+                }
+            }
+        }
+        return $true
+    } catch { return $false }
+}
+
 function Read-ScanCache {
     param([string]$Path)
     if ($NoCache -or -not (Test-Path $Path)) { return $null }
     try {
+        # Replay only from a secure directory and never through a reparse
+        # point (pre-planted symlink/hardlink): a poisoned cache file must
+        # not be able to falsify brew inventory.
+        if (-not (Test-SecureDirectory -Path (Split-Path -Parent $Path))) {
+            Write-Log "cache directory unsafe; cache ignored: $Path" 'Warning'
+            return $null
+        }
         $item = Get-Item $Path
+        if ($item.LinkType) {
+            Write-Log "cache file is a reparse point; cache ignored: $Path" 'Warning'
+            return $null
+        }
         if (((Get-Date) - $item.LastWriteTime).TotalDays -ge 1 -or $item.Length -gt 1048576) {
             return $null
         }
@@ -527,6 +571,14 @@ function Read-ScanCache {
         if ("$raw".TrimStart().StartsWith('[') -eq $false) { return $null }
         $parsed = $raw | ConvertFrom-Json
         if (@($parsed).Count -eq 0) { return $null }
+        # Revalidate rows before replay, mirroring the winget collector's
+        # Test-CachePayload: ids must satisfy the safe-id contract and the
+        # row must belong to this provider.
+        foreach ($row in @($parsed)) {
+            if ("$($row.manager)" -ne 'brew') { return $null }
+            $rowId = "$($row.id)"
+            if ($rowId -and -not (Test-SafePackageId -Value $rowId)) { return $null }
+        }
         # Re-serialize with -InputObject so a one-row cache remains an array.
         return ConvertTo-Json -InputObject @($parsed) -Depth 5 -Compress
     } catch {
@@ -538,6 +590,14 @@ function Write-ScanCache {
     param([string]$Path, [string]$Json)
     try {
         $directory = Split-Path -Parent $Path
+        if (-not (Test-SecureDirectory -Path $directory)) {
+            Write-Log "cache directory unsafe or unwritable; cache write skipped: $directory" 'Warning'
+            return
+        }
+        if ((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path).LinkType) {
+            Write-Log "cache file is a reparse point; cache write skipped: $Path" 'Warning'
+            return
+        }
         if ($directory -and -not (Test-Path $directory)) {
             New-Item -ItemType Directory -Path $directory -Force | Out-Null
         }

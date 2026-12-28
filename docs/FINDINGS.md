@@ -148,3 +148,54 @@ UTF-16LE/BE, and ambiguous winget scope degrades to `unknown` metadata.
 Real WSL/Brew, macOS and FreeBSD remain untested; no production WSGI or
 concurrency benchmark has been run. See `PERFORMANCE.md` for measured
 versus hypothesised performance statements.
+
+---
+
+## Production-review fix addendum
+
+A five-area pre-production review (backend, Windows scripts, Unix
+scripts, frontend, installer/tests) of the full unpushed diff produced
+three blockers and a set of should-fix findings, all fixed in this pass:
+
+- **winget runner pre-check**: the `winget list --exact` not-found exit
+  family (`0x8A15002B` / `-1978335189`) and an unrecognizable table are
+  now treated as "absent, continue" instead of failing the action, so
+  Install/Uninstall/Reinstall of a not-installed package works again;
+  every other nonzero code still fails closed.
+- **Locale independence**: `LC_ALL=C LANG=C` is exported by every Linux
+  and macOS collector/runner/repo-add script; apt/dnf label parsing no
+  longer breaks on non-English locales.
+- **brew WSL installed-state probe**: exit codes 0/1 from
+  `brew list --versions` are authoritative answers (found / not found);
+  only codes > 1 (crash, missing brew, watchdog timeout) are "unproven"
+  and fail closed. The found-package path also reports a proven state,
+  fixing a regression that broke every Install of an already-installed
+  package.
+- **Job creation atomicity**: job row creation and deployment-package
+  build run in one transaction; a mid-build crash rolls both back, and
+  the failure is recorded as a terminal (retention-cleanable) `failed`
+  job instead of an orphan `pending` row.
+- **Ingest hot path**: per-row `update_or_create` replaced by a single
+  `bulk_create(update_conflicts=...)` upsert per asset plus a bulk stale
+  delete; catalog `get_or_create` races retry instead of failing the
+  asset's ingest.
+- **install.sh live-system safety**: restart verification only accepts
+  backend-specific interpreters (a system `python3` can no longer match
+  unrelated Python services); backups default to a sibling of the
+  extensions dir instead of `/tmp`; signal traps roll back on Ctrl-C;
+  backend/frontend copies are staged and swapped atomically; a crash
+  mid-upgrade rerun takes the correct path; non-systemd hosts get an
+  explicit "restart manually" warning.
+- **Misc**: transactional retry jobs, early manual-target-limit checks,
+  `Exists()`-batched retention queries, 409 for concurrent index
+  refreshes, flatpak check invocations are non-interactive, pacman AUR
+  probing uses the exact `yay -Si` query, Arch kernel-variant upgrades
+  set REBOOT-REQUIRED, repo registration matches full URL tokens
+  (prefix URLs no longer count as registered), brew WSL process close
+  verifies the kill, frontend stale-results/generation-guard fixes, and
+  bounded/decoded output reads on Windows.
+
+The integrated state now passes **1,983 checks** (the installer suite
+grew from 91 to 96 checks covering the new safety behavior). Live rig
+re-verification: 148 backend PostgreSQL tests plus API smoke on the
+deployed code.

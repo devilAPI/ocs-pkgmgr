@@ -443,7 +443,8 @@ function Get-BrewInstalledState {
         }
     }
     if ($version) {
-        return @{ Installed = $true; Version = $version; IsCask = $false; FormulaCode = $formula.Code; CaskCode = 0 }
+        # Found: the installed state is proven (absence disproven).
+        return @{ Installed = $true; Version = $version; IsCask = $false; ProvenAbsent = $true; FormulaCode = $formula.Code; CaskCode = 0 }
     }
     $cask = Invoke-BrewCapture -BrewArguments "list --cask --versions $quoted" -TimeoutSec $TimeoutSeconds
     if ($cask.Code -eq 0) {
@@ -459,6 +460,13 @@ function Get-BrewInstalledState {
         Installed = ($version -ne '')
         Version = $version
         IsCask = ($version -ne '')
+        # Absence is proven when the probes gave an authoritative answer.
+        # brew list exits 0 (found) or 1 (not found / no such keg) for a
+        # working brew; only a code > 1 (crash, missing brew, watchdog
+        # timeout) means absence could NOT be determined - the caller must
+        # then fail closed instead of reporting ALREADY-ABSENT or
+        # reinstalling over an existing package.
+        ProvenAbsent = (($version -ne '') -or (($formula.Code -eq 0 -or $formula.Code -eq 1) -and ($cask.Code -eq 0 -or $cask.Code -eq 1)))
         FormulaCode = $formula.Code
         CaskCode = $cask.Code
     }
@@ -496,7 +504,10 @@ function Stop-WslProcesses {
         $grace = $CloseGracePeriodSeconds
         $command = "pkill -TERM -x -- $quoted 2>/dev/null; i=0; while [ `$i -lt $grace ]; do " +
             "pgrep -x -- $quoted >/dev/null 2>&1 || exit 0; sleep 1; i=`$((i + 1)); done; " +
-            "pkill -KILL -x -- $quoted 2>/dev/null; exit 0"
+            "pkill -KILL -x -- $quoted 2>/dev/null; sleep 1; " +
+            # Verify after KILL: a surviving process (permissions, D state)
+            # must fail the action, never silently let the installer proceed.
+            "if pgrep -x -- $quoted >/dev/null 2>&1; then exit 1; fi; exit 0"
         $closeTimeout = [Math]::Min($TimeoutSeconds, [Math]::Max(5, $grace + 15))
         Write-Log "closing WSL process '$name' (grace ${grace}s, timeout ${closeTimeout}s)"
         $result = Invoke-WslCapture -Command $command -TimeoutSec $closeTimeout
@@ -562,9 +573,15 @@ try {
 
     Stop-WslProcesses -List $CloseProcesses
 
-    $installed = @{ Installed = $false; Version = ''; IsCask = $false }
+    $installed = @{ Installed = $false; Version = ''; IsCask = $false; ProvenAbsent = $true }
     if ($Mode -ne 'UpgradeAll') {
         $installed = Get-BrewInstalledState -Id $PackageId
+        if (-not $installed.ProvenAbsent) {
+            # Fail closed: both list probes errored, so absence cannot be
+            # proven. Acting anyway could skip a real uninstall or
+            # reinstall over an existing package.
+            Finish-Action 1 "FAILURE exit=1: cannot prove the installed state of '$PackageId' (brew list probes failed) : $(Get-LogTail)"
+        }
     }
 
     switch ($Mode) {

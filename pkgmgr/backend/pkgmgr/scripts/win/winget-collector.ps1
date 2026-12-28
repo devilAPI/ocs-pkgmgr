@@ -156,6 +156,65 @@ function Find-WingetExe {
     return $exe
 }
 
+function ConvertTo-TextFromBoundedBuffer {
+    param([byte[]]$Buffer, [int]$Count)
+    if ($Count -le 0) { return '' }
+    # Redirected winget/PowerShell output may be UTF-16LE (with or without a
+    # BOM) while modern winget emits UTF-8. Detect before splitting lines so
+    # a BOM-less UTF-16 capture cannot garble the table parse.
+    if ($Count -ge 2 -and $Buffer[0] -eq 255 -and $Buffer[1] -eq 254) {
+        return [System.Text.Encoding]::Unicode.GetString($Buffer, 2, $Count - 2)
+    }
+    if ($Count -ge 2 -and $Buffer[0] -eq 254 -and $Buffer[1] -eq 255) {
+        return [System.Text.Encoding]::BigEndianUnicode.GetString($Buffer, 2, $Count - 2)
+    }
+    if ($Count -ge 3 -and $Buffer[0] -eq 239 -and $Buffer[1] -eq 187 -and $Buffer[2] -eq 191) {
+        return [System.Text.Encoding]::UTF8.GetString($Buffer, 3, $Count - 3)
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($Buffer, 0, $Count)
+    if (($Count % 2) -eq 0 -and $text.IndexOf([char]0) -ge 0) {
+        $wide = [System.Text.Encoding]::Unicode.GetString($Buffer, 0, $Count)
+        if ($wide.IndexOf([char]0) -lt 0) { return $wide }
+    }
+    return $text
+}
+
+function Read-BoundedLines {
+    param([string]$Path, [int]$MaxLines = 5000, [int]$MaxBytes = 262144)
+    # Bounded, share-safe read (a large installed list must not be slurped).
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    $stream = $null
+    try {
+        $stream = [System.IO.FileStream]::new($Path,
+            [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        $buffer = [byte[]]::new($MaxBytes + 1)
+        $read = 0
+        while ($read -lt $buffer.Length) {
+            $count = $stream.Read($buffer, $read, $buffer.Length - $read)
+            if ($count -le 0) { break }
+            $read += $count
+        }
+        $stream.Dispose()
+        $stream = $null
+        if ($read -eq 0) { return @() }
+        $text = ConvertTo-TextFromBoundedBuffer -Buffer $buffer -Count $read
+        $allLines = @($text -split '\r?\n')
+        if ($allLines.Count -gt 0 -and $allLines[$allLines.Count - 1] -eq '') {
+            $allLines = @($allLines | Select-Object -First ($allLines.Count - 1))
+        }
+        $lines = @($allLines | Select-Object -First $MaxLines)
+        if ($read -gt $MaxBytes -or $allLines.Count -gt $MaxLines) {
+            $lines += '... <output truncated> ...'
+        }
+        return $lines
+    } catch {
+        return @()
+    } finally {
+        if ($stream) { try { $stream.Dispose() } catch { } }
+    }
+}
+
 function Invoke-WingetCapture {
     param([string[]]$WingetArgs, [int]$TimeoutSec)
     $tempDir = $null
@@ -178,13 +237,11 @@ function Invoke-WingetCapture {
             Write-Log "winget timed out after $TimeoutSec seconds; killing installer tree" 'Warning'
             Stop-ProcessTree -Id $proc.Id
             $null = $proc.WaitForExit(5000)
-            $lines = @((Get-Content $outFile -ErrorAction SilentlyContinue) +
-                (Get-Content $errFile -ErrorAction SilentlyContinue))
+            $lines = @((Read-BoundedLines -Path $outFile) + (Read-BoundedLines -Path $errFile))
             return @{ Code = 124; Output = @($lines + "winget timed out after $TimeoutSec seconds") }
         }
         $null = $proc.WaitForExit()
-        $lines = @((Get-Content $outFile -ErrorAction SilentlyContinue) +
-            (Get-Content $errFile -ErrorAction SilentlyContinue))
+        $lines = @((Read-BoundedLines -Path $outFile) + (Read-BoundedLines -Path $errFile))
         return @{ Code = $proc.ExitCode; Output = $lines }
     } catch {
         # There is deliberately no direct & winget fallback: it would be
@@ -472,8 +529,15 @@ try {
 }
 
 $script:WingetExe = Find-WingetExe
+# Log the resolved executable so a per-user execution alias from another
+# profile (possible when the agent runs as SYSTEM) is visible in the log.
+Write-Log "winget resolved to: $script:WingetExe"
 $cacheFile = Join-Path $CacheDir 'last-scan.json'
-if (-not $NoCache -and (Test-Path -LiteralPath $cacheFile)) {
+# The cache is only replayed from a secure directory: an unverified cache
+# path (reparse point, user-writable directory) must not feed inventory.
+if (-not (Test-SecureDirectory -Path $CacheDir)) {
+    Write-Log "cache directory unsafe or unwritable; cache ignored: $CacheDir" 'Warning'
+} elseif (-not $NoCache -and (Test-Path -LiteralPath $cacheFile)) {
     try {
         $age = (Get-Date) - (Get-Item -LiteralPath $cacheFile).LastWriteTime
         if ($age.TotalDays -lt 1 -and (Test-CachePayload -Path $cacheFile)) {

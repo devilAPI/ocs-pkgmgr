@@ -223,6 +223,65 @@ function Find-WingetExe {
     return $exe
 }
 
+function ConvertTo-TextFromBoundedBuffer {
+    param([byte[]]$Buffer, [int]$Count)
+    if ($Count -le 0) { return '' }
+    # Redirected winget/PowerShell output may be UTF-16LE (with or without a
+    # BOM) while modern winget emits UTF-8. Detect before splitting lines so
+    # a BOM-less UTF-16 capture cannot garble the table parse.
+    if ($Count -ge 2 -and $Buffer[0] -eq 255 -and $Buffer[1] -eq 254) {
+        return [System.Text.Encoding]::Unicode.GetString($Buffer, 2, $Count - 2)
+    }
+    if ($Count -ge 2 -and $Buffer[0] -eq 254 -and $Buffer[1] -eq 255) {
+        return [System.Text.Encoding]::BigEndianUnicode.GetString($Buffer, 2, $Count - 2)
+    }
+    if ($Count -ge 3 -and $Buffer[0] -eq 239 -and $Buffer[1] -eq 187 -and $Buffer[2] -eq 191) {
+        return [System.Text.Encoding]::UTF8.GetString($Buffer, 3, $Count - 3)
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($Buffer, 0, $Count)
+    if (($Count % 2) -eq 0 -and $text.IndexOf([char]0) -ge 0) {
+        $wide = [System.Text.Encoding]::Unicode.GetString($Buffer, 0, $Count)
+        if ($wide.IndexOf([char]0) -lt 0) { return $wide }
+    }
+    return $text
+}
+
+function Read-BoundedLines {
+    param([string]$Path, [int]$MaxLines = 5000, [int]$MaxBytes = 262144)
+    # Bounded, share-safe read (winget upgrade --all output can be large).
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    $stream = $null
+    try {
+        $stream = [System.IO.FileStream]::new($Path,
+            [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        $buffer = [byte[]]::new($MaxBytes + 1)
+        $read = 0
+        while ($read -lt $buffer.Length) {
+            $count = $stream.Read($buffer, $read, $buffer.Length - $read)
+            if ($count -le 0) { break }
+            $read += $count
+        }
+        $stream.Dispose()
+        $stream = $null
+        if ($read -eq 0) { return @() }
+        $text = ConvertTo-TextFromBoundedBuffer -Buffer $buffer -Count $read
+        $allLines = @($text -split '\r?\n')
+        if ($allLines.Count -gt 0 -and $allLines[$allLines.Count - 1] -eq '') {
+            $allLines = @($allLines | Select-Object -First ($allLines.Count - 1))
+        }
+        $lines = @($allLines | Select-Object -First $MaxLines)
+        if ($read -gt $MaxBytes -or $allLines.Count -gt $MaxLines) {
+            $lines += '... <output truncated> ...'
+        }
+        return $lines
+    } catch {
+        return @()
+    } finally {
+        if ($stream) { try { $stream.Dispose() } catch { } }
+    }
+}
+
 function Invoke-WingetCapture {
     param([string[]]$WingetArgs, [int]$TimeoutSec)
     $tempDir = $null
@@ -243,13 +302,11 @@ function Invoke-WingetCapture {
             Write-Log "winget timed out after $TimeoutSec seconds; killing installer tree" 'Warning'
             Stop-ProcessTree -Id $proc.Id
             $null = $proc.WaitForExit(5000)
-            $lines = @((Get-Content $outFile -ErrorAction SilentlyContinue) +
-                (Get-Content $errFile -ErrorAction SilentlyContinue))
+            $lines = @((Read-BoundedLines -Path $outFile) + (Read-BoundedLines -Path $errFile))
             return @{ Code = 124; Output = @($lines + "winget timed out after $TimeoutSec seconds") }
         }
         $null = $proc.WaitForExit()
-        $lines = @((Get-Content $outFile -ErrorAction SilentlyContinue) +
-            (Get-Content $errFile -ErrorAction SilentlyContinue))
+        $lines = @((Read-BoundedLines -Path $outFile) + (Read-BoundedLines -Path $errFile))
         return @{ Code = $proc.ExitCode; Output = $lines }
     } catch {
         if ($proc) {
@@ -304,6 +361,10 @@ function Stop-ListedProcesses {
             Write-Log "process '$name' did not exit gracefully, stopping" 'Warning'
             Stop-Process -Name $name -Force -ErrorAction SilentlyContinue
         }
+        # Give a force-stopped process a moment to disappear from the
+        # process table before the re-check below, so a mid-teardown entry
+        # cannot produce a spurious failure.
+        Start-Sleep -Seconds 2
         # Never continue to an installer while a requested process survives.
         $remaining = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
         if ($remaining.Count -gt 0) {
@@ -322,27 +383,6 @@ function Find-TableHeader {
         if ($misses -eq 0) { return $i }
     }
     return -1
-}
-
-function Test-WingetIdInstalled {
-    param([string[]]$Lines, [string]$Id)
-    $start = Find-TableHeader -Lines $Lines -Columns @('Name', 'Id', 'Version')
-    if ($start -lt 0) { return $false }
-    $header = $Lines[$start]
-    $idxId = $header.IndexOf('Id')
-    $idxVersion = $header.IndexOf('Version')
-    if ($idxId -lt 0 -or $idxVersion -lt 0 -or $idxVersion -le $idxId) { return $false }
-    for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
-        $line = $Lines[$i]
-        if (-not $line -or $line.Trim().Length -eq 0) { continue }
-        if ($line -match '^[-\s]+$') { continue }
-        if ($line.Length -le $idxId) { continue }
-        $id = if ($line.Length -gt $idxVersion) {
-            $line.Substring($idxId, $idxVersion - $idxId).Trim()
-        } else { $line.Substring($idxId).Trim() }
-        if ($id -eq $Id) { return $true }
-    }
-    return $false
 }
 
 function Get-WingetInstalledInfo {
@@ -405,6 +445,9 @@ if ($tokenError) {
 }
 
 $script:WingetExe = Find-WingetExe
+# Log the resolved executable so a per-user execution alias from another
+# profile (possible when the agent runs as SYSTEM) is visible in the log.
+Write-Log "winget resolved to: $script:WingetExe"
 
 $commonArgs = @(
     '--silent', '--source', 'winget', '--accept-package-agreements',
@@ -435,13 +478,33 @@ if ($PackageId -and ($Mode -eq 'Install' -or $Mode -eq 'Uninstall' -or $Mode -eq
     # of absence and must not trigger an uninstall or a fresh install.
     $listResult = Invoke-WingetCommand -WingetArgs @('list', '--id', $PackageId, '--exact',
         '--source', 'winget', '--disable-interactivity')
-    if ($listResult.Code -ne 0) {
-        Write-Log "installed-package pre-check failed (exit $($listResult.Code))" 'Error'
-        Write-ResultSummary -Summary "FAILURE exit=$($listResult.Code) : $(Get-LogTail)" -IncludeStdErr
-        exit 1
-    }
     $listLines = @($listResult.Output | ForEach-Object { "$_" })
-    $info = Get-WingetInstalledInfo -Lines $listLines -Id $PackageId
+    # winget list exits nonzero when the id is NOT installed (the same
+    # "not found" family the upgrade path treats as no-update). Tolerating
+    # that family plus an unrecognized table keeps Install/Uninstall/Reinstall
+    # idempotent; every other code fails closed. These codes are defensive:
+    # real-VM verification of winget exit codes is still outstanding.
+    $notFoundCodes = @(0x8A15002B, -1978335189)
+    $absent = $false
+    if ($listResult.Code -ne 0) {
+        if ($notFoundCodes -contains $listResult.Code) {
+            Write-Log "winget list signalled not-found (exit $($listResult.Code)); treating as absent" 'Warning'
+            $absent = $true
+        } else {
+            Write-Log "installed-package pre-check failed (exit $($listResult.Code))" 'Error'
+            Write-ResultSummary -Summary "FAILURE exit=$($listResult.Code) : $(Get-LogTail)" -IncludeStdErr
+            exit 1
+        }
+    } elseif ((Find-TableHeader -Lines $listLines -Columns @('Name', 'Id', 'Version')) -lt 0) {
+        # Exit 0 but no recognizable table: no rows for this id. Treat as
+        # absent rather than failing the whole action.
+        Write-Log 'winget list produced no recognizable table; treating as absent' 'Warning'
+        $absent = $true
+    }
+    $info = $null
+    if (-not $absent) {
+        $info = Get-WingetInstalledInfo -Lines $listLines -Id $PackageId
+    }
     if ($info) {
         $packageInstalled = $true
         $priorVersion = "$($info.version)"

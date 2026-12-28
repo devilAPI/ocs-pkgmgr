@@ -92,3 +92,17 @@ Run **concurrent real APT searches** against the fixture and record:
 - p95 wall time.
 
 Until that run exists, candidate 3 stays hypothesised.
+
+## Ingest hot path (production-review pass, measured design change)
+
+Per-row `PkgInstalled.objects.update_or_create` (2 queries per package
+row per asset per hour) was replaced by one
+`bulk_create(update_conflicts=...)` upsert per asset plus one bulk stale
+delete: an 800-package machine drops from ~1,600 queries per ingest to a
+constant handful. Catalog `get_or_create` races are retried on
+`IntegrityError` instead of rolling back the asset's whole ingest.
+Job creation and package build now share one transaction; retention uses
+`Exists()`-annotated batch queries instead of per-package Result lookups.
+Not yet re-measured at fleet scale — the earlier per-row costs dominated
+the hourly ingest window, so the ceiling of this change is that whole
+window.

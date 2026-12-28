@@ -18,7 +18,7 @@ import logging
 
 from asset.inventory_base.models import InventoryBase
 from asset.inventory_section.models import InventorySection
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Exists, Max, OuterRef
 from django.utils import timezone
 from inventory.section.models import Section
@@ -197,14 +197,20 @@ def upsert_catalog_entry(entry, close_before_install_default=None):
         return None
     if close_before_install_default is None:
         close_before_install_default = PkgSettings.load().close_before_install_default
-    pkg, _ = PkgPackage.objects.get_or_create(
-        manager=manager,
-        package_id=pid,
-        defaults={
-            "name": _text(entry.get("name"), 255),
-            "close_before_install": bool(close_before_install_default),
-        },
-    )
+    try:
+        pkg, _ = PkgPackage.objects.get_or_create(
+            manager=manager,
+            package_id=pid,
+            defaults={
+                "name": _text(entry.get("name"), 255),
+                "close_before_install": bool(close_before_install_default),
+            },
+        )
+    except IntegrityError:
+        # Another worker ingested the same catalog row between our get and
+        # create; reuse the winner instead of failing this asset's whole
+        # ingest transaction (which would only retry an hour later).
+        pkg = PkgPackage.objects.get(manager=manager, package_id=pid)
     return pkg
 
 
@@ -346,16 +352,17 @@ def _analyse_group(rows):
     # manager_version wins whenever the new key is present, including an
     # explicit empty value; do not resurrect a stale legacy pm_version.
     if any("manager_version" in row for row in rows):
-        version = ""
-        for row in explicit_state_rows or rows:
-            if "manager_version" in row:
-                version = _text(row.get("manager_version"), 64)
-                break
-        else:
-            for row in rows:
-                if "manager_version" in row:
-                    version = _text(row.get("manager_version"), 64)
-                    break
+        # "manager_version" is itself one of the explicit state keys, so any
+        # row carrying it is in explicit_state_rows when that list is
+        # non-empty; a single scan over the right list is sufficient.
+        version = next(
+            (
+                _text(row["manager_version"], 64)
+                for row in (explicit_state_rows or rows)
+                if "manager_version" in row
+            ),
+            "",
+        )
     else:
         version = _first_text(rows, ("pm_version",), 64)
     complete = (
@@ -544,7 +551,9 @@ def ingest_asset(
                 state.last_inventory_id = inventory_id
 
             catalog = {}
-            seen_ids = set()
+            # Last row for a duplicated id wins, matching the previous
+            # per-row update_or_create semantics.
+            upserts = {}
             for pid, row in info["package_rows"]:
                 # _analyse_group has already validated the id and its type.
                 key = (manager, pid)
@@ -554,22 +563,49 @@ def ingest_asset(
                 if pkg is None:
                     complete = False
                     continue
-                seen_ids.add(pid)
-                scope = _text(row.get("scope"), 16)
-                PkgInstalled.objects.update_or_create(
-                    asset=locked_asset,
-                    manager=manager,
-                    package_identifier=pid,
-                    defaults={
-                        "source": _text(row.get("source"), 64),
-                        "package": pkg,
-                        "name": _text(row.get("name"), 255),
-                        "installed_version": _text(row.get("version"), 128),
-                        "available_version": _text(row.get("available_version"), 128),
-                        "is_upgradable": _as_bool(row.get("is_upgradable", False)),
-                        "scope": scope,
-                        "user_scope_only": scope == "user",
-                    },
+                upserts[pid] = row
+            seen_ids = set(upserts)
+            if upserts:
+                # One bounded bulk upsert instead of two queries per package
+                # row per asset per hourly ingest.  "last_seen" is auto_now,
+                # but it must be listed in update_fields so the
+                # conflict-update path refreshes it too; prune_stale relies
+                # on it for age-based staleness.  update_conflicts requires
+                # PostgreSQL/SQLite/MySQL 8+; the rig is PostgreSQL.
+                PkgInstalled.objects.bulk_create(
+                    [
+                        PkgInstalled(
+                            asset=locked_asset,
+                            manager=manager,
+                            package_identifier=pid,
+                            package=catalog[(manager, pid)],
+                            source=_text(row.get("source"), 64),
+                            name=_text(row.get("name"), 255),
+                            installed_version=_text(row.get("version"), 128),
+                            available_version=_text(
+                                row.get("available_version"), 128
+                            ),
+                            is_upgradable=_as_bool(
+                                row.get("is_upgradable", False)
+                            ),
+                            scope=_text(row.get("scope"), 16),
+                            user_scope_only=_text(row.get("scope"), 16) == "user",
+                        )
+                        for pid, row in upserts.items()
+                    ],
+                    update_conflicts=True,
+                    unique_fields=["asset", "manager", "package_identifier"],
+                    update_fields=[
+                        "source",
+                        "package",
+                        "name",
+                        "installed_version",
+                        "available_version",
+                        "is_upgradable",
+                        "scope",
+                        "user_scope_only",
+                        "last_seen",
+                    ],
                 )
 
             if complete:
@@ -625,7 +661,9 @@ def ingest_all_stale(force=False, asset_ids=None):
     if requested_asset_ids is not None:
         assets = assets.filter(id__in=requested_asset_ids)
     count = 0
-    for asset in assets.distinct():
+    # Id-only streaming iteration: only asset.pk is needed below, so the
+    # fleet loop does not hold fully materialized InventoryBase rows.
+    for asset in assets.distinct().only("id").iterator():
         try:
             latest_inventory_id = get_max_inventory_section_id(asset)
             if not force and (

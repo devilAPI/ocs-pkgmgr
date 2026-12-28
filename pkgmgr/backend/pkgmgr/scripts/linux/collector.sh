@@ -40,6 +40,10 @@
 
 set -u
 umask 077
+# Package-manager output parsing must be locale-independent (apt translates
+# "Candidate:", snapd localizes column headers).  Force the C locale for
+# every child process.
+export LC_ALL=C LANG=C
 
 CACHE_DIR="${PKG_CACHE_DIR:-/var/lib/ocs-pkgmgr}"
 LOG_DIR="${PKG_LOG_DIR:-/var/log}"
@@ -579,10 +583,14 @@ collect_pacman() {
 }
 
 flatpak_table() { # normalize flatpak --columns output to id\tname\tversion\torigin
-  printf '%s\n' "$1" | awk -F'\t' '
-    NF >= 2 { print $1 "\t" $2 "\t" $3 "\t" $4; next }
-    { n = split($0, f, / {2,}/); if (n >= 2) print f[1] "\t" f[2] "\t" f[3] "\t" f[4] }
-  '
+  # Tab output is authoritative; the double-space fallback is only used when
+  # the whole output carries no tab at all (ancient flatpak), because a name
+  # containing a double space would otherwise shift the fields.
+  if printf '%s\n' "$1" | grep -q $'\t'; then
+    printf '%s\n' "$1" | awk -F'\t' 'NF >= 2 { print $1 "\t" $2 "\t" $3 "\t" $4 }'
+  else
+    printf '%s\n' "$1" | awk '{ n = split($0, f, / {2,}/); if (n >= 2) print f[1] "\t" f[2] "\t" f[3] "\t" f[4] }'
+  fi
 }
 
 emit_flatpak_row() { # id name version origin scope
@@ -604,8 +612,10 @@ collect_flatpak() {
   # pending updates: lines like "  1.)  org.mozilla.firefox  x86_64 ..."
   # (--no-deploy --no-pull is a check-only invocation: it lists updates
   # without downloading or deploying anything; --dry-run was removed in
-  # flatpak 1.16+)
-  out=$(pm_run flatpak update --app --no-deploy --no-pull); rc=$?
+  # flatpak 1.16+).  -y auto-answers the "Proceed with these changes?"
+  # confirmation so the check can never block on a prompt, and stdin is
+  # /dev/null for the same reason; --no-deploy keeps the confirm harmless.
+  out=$(pm_run flatpak update --app --no-deploy --no-pull -y </dev/null); rc=$?
   if [ $rc -ne 0 ]; then
     add_error "flatpak update --app --no-deploy --no-pull failed (exit $rc)"
     AVAIL=()

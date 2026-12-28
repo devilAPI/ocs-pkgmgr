@@ -71,6 +71,10 @@
 
 set -u
 umask 077
+# Package-manager output parsing must be locale-independent (apt translates
+# the "Candidate:" label of apt-cache policy).  Force the C locale for every
+# child process.
+export LC_ALL=C LANG=C
 
 # ------------------------------------------------------------------ defaults
 MODE=""
@@ -582,8 +586,10 @@ probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
       out=$(tmo "$PROBE_TIMEOUT" pacman -Si "$pid"); rc=$?
       if [ $rc -ne 0 ] && command -v yay >/dev/null 2>&1 \
         && [ -n "${OCS_PKGMGR_BUILD_USER:-}" ]; then
-        # AUR packages are known to yay, not to pacman -Si
-        out=$(aur_call -Ss "$pid"); rc=$?
+        # AUR packages are known to yay, not to pacman -Si.  yay -Si is an
+        # exact-id info query; a search (-Ss) would match any AUR package
+        # whose name merely CONTAINS the id and resolve the wrong manager.
+        out=$(aur_call -Si "$pid"); rc=$?
       fi
       ;;
     flatpak)
@@ -911,8 +917,10 @@ is_pending() { # is_pending <manager> <id>: 0 pending, 1 not pending, 2 unknown
       ;;
     flatpak)
       # check-only invocation (like the collector); --dry-run was removed
-      # in flatpak 1.16+
-      out=$(tmo 120 flatpak update --app --no-deploy --no-pull); rc=$?
+      # in flatpak 1.16+.  -y auto-answers the "Proceed?" prompt so the
+      # check can never block (--no-deploy keeps the confirm harmless);
+      # stdin is /dev/null for the same reason.
+      out=$(tmo 120 flatpak update --app --no-deploy --no-pull -y </dev/null); rc=$?
       [ $rc -eq 0 ] || return 2
       if printf '%s\n' "$out" | awk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+\.\)$/) { print $(i+1); break } }' | grep -qx "$pid"; then
         return 0
@@ -991,8 +999,10 @@ has_pending_updates() { # <manager>: 0 pending, 1 none, 2 unknown
       ;;
     flatpak)
       # check-only invocation (like the collector); --dry-run was removed
-      # in flatpak 1.16+
-      out=$(tmo 120 flatpak update --app --no-deploy --no-pull); rc=$?
+      # in flatpak 1.16+.  -y auto-answers the "Proceed?" prompt so the
+      # check can never block (--no-deploy keeps the confirm harmless);
+      # stdin is /dev/null for the same reason.
+      out=$(tmo 120 flatpak update --app --no-deploy --no-pull -y </dev/null); rc=$?
       [ $rc -eq 0 ] || return 2
       if printf '%s\n' "$out" | awk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9]+\.\)$/) { found = 1; exit } } END { exit found ? 0 : 1 }'; then
         return 0
@@ -1354,9 +1364,11 @@ reboot_needed() {
     return 0
   fi
   # a kernel package upgrade requires a reboot; match the kernel package
-  # ("linux <version>") specifically, not every "linux*" package
-  # (linux-firmware etc. do not require a reboot)
-  if [ "$RESOLVED" = "pacman" ] && printf '%s\n' "$OP_OUT" | grep -Eq 'upgrading linux [0-9]'; then
+  # family ("linux", "linux-lts", "linux-zen", "linux-hardened", ...) - but
+  # NOT linux-firmware, which does not require a reboot.  Line-scoped: the
+  # firmware line is filtered out only where it occurs.
+  if [ "$RESOLVED" = "pacman" ] && printf '%s\n' "$OP_OUT" \
+      | grep -E 'upgrading linux[a-z0-9._-]* [0-9]' | grep -qv 'linux-firmware'; then
     REBOOT_MSG="linux kernel package was in the upgraded set"
     return 0
   fi

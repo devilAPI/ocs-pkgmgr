@@ -146,3 +146,21 @@ fleet rollout.
   templates/schedulers.
 - **Remove**: `manage.py extensions uninstall pkgmgr` (add `--erase-data` to
   also drop the extension's tables), remove the frontend folder.
+
+## install.sh live-system behavior (production-review pass)
+
+- `--restart` only restarts units it can prove belong to this backend:
+  a system-wide `/usr/bin/python3` never counts as ownership evidence,
+  and unit-name matching is word-boundary scoped (`docs.service` etc. do
+  not match).
+- Backups default to a sibling directory of the extensions dir (survives
+  tmpfs/reboot cleanup); `/tmp` is only a warned fallback.
+- Ctrl-C / SIGTERM / SIGHUP trigger the same rollback as a failure;
+  backend and frontend files are staged inside the target tree and
+  swapped with an atomic rename, so a live worker never imports a
+  half-written module.
+- A rerun after a crash mid-upgrade detects the still-enrolled
+  extension and takes the `apply-migrations` path; downgrade attempts
+  fail with the captured migration output instead of guessing.
+- Non-systemd hosts (docker, supervisord, sysv) get an explicit "no
+  services were restarted — restart manually" warning.

@@ -330,9 +330,9 @@ not reuse the v2 plugin's agent scripts.
   `tests/test-pkgmgr-win-scope.ps1` (**5**).
 - Repository registration: `tests/test-pkgmgr-repos.sh` (**239**);
   rollout bundle: `python3 tests/test-pkgmgr-rollout.py` (**167**);
-  installer: `tests/test-pkgmgr-install.sh` (**91**).
+  installer: `tests/test-pkgmgr-install.sh` (**96**).
 
-**Integrated total: 1,978 passing checks**, plus `verify_locales.mjs`
+**Integrated total: 1,983 passing checks**, plus `verify_locales.mjs`
 (222 identical keys in each of en/fr/de). Live rig smoke also covered
 Windows agent ingestion (28 unique winget rows, 3 pending upgrades), a
 job preview, the pending-Result retry guard and a real APT binary search.

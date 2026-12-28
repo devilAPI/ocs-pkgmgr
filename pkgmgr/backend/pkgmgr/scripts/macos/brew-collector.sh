@@ -48,6 +48,9 @@
 
 set -u
 umask 077
+# Keep every child process in the C locale so string comparisons
+# ([[ "$a" > "$b" ]] collation) and any parsed output are deterministic.
+export LC_ALL=C LANG=C
 
 # --------------------------------------------------------------- parameters --
 BREW_TIMEOUT_SECONDS="${OCS_PKGMGR_TIMEOUT:-120}"
@@ -486,10 +489,12 @@ mark_ambiguous() {
 
 # emit_state_only PM_AVAILABLE PM_VERSION ERROR
 #   Prints a single state-only row (empty id/name/version) as the JSON
-#   array and caches it (like the Linux provider, the state is cached too;
-#   the cache refreshes at most once per day). The row keeps manager="brew"
-#   (hard schema requirement for this provider) but an empty source, the
-#   convention of the Linux collector's state-only row.
+#   array.  A SUCCESSFUL state (e.g. brew absent) is cached like a normal
+#   scan; a state row carrying an ERROR is never cached (write_cache
+#   refuses it), so the failure is re-evaluated on the next run.
+#   The row keeps manager="brew" (hard schema requirement for this
+#   provider) but an empty source, the convention of the Linux
+#   collector's state-only row.
 emit_state_only() {
     if [ -n "$3" ]; then
         PM_ERROR="$3"

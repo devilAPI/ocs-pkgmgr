@@ -319,6 +319,7 @@ mk_yay() {
 echo "yay $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
   -Qua) echo "yay-thing 1.0 -> 1.1"; exit 0 ;;
+  -Si)  printf 'Repository : aur\nName : yay-thing\nVersion : 1.1-1\n'; exit 0 ;;
   -Ss)  echo "aur/yay-thing 1.1-1 (+0|-1)"; exit 0 ;;
   -S)   echo "resolving dependencies..."; echo "Installing yay-thing 1.1-1"; exit 0 ;;
 esac
@@ -1364,7 +1365,7 @@ mk_yay_hang() {
 #!/bin/bash
 echo "yay $*" >> "$FAKE_STATE/calls.log"
 case "$1" in
-  -Ss) sleep 300 ;;
+  -Si) sleep 300 ;;
   -Qua) exit 0 ;;
   -S) exit 0 ;;
 esac
@@ -1491,7 +1492,7 @@ mk_pacman_aur; mk_yay_hang
 BUILD_USER=builder
 T0=$(date +%s); run_runner -Mode Install -PackageId yay-thing -TimeoutSeconds 2; T1=$(date +%s)
 BUILD_USER=""
-if [ $RC -eq 1 ] && [ $((T1-T0)) -le 5 ] && called 'yay -Ss'; then ok 'AUR helper honors TimeoutSeconds'; else bad "AUR helper ignored timeout: $OUT"; fi
+if [ $RC -eq 1 ] && [ $((T1-T0)) -le 5 ] && called 'yay -Si'; then ok 'AUR helper honors TimeoutSeconds'; else bad "AUR helper ignored timeout: $OUT"; fi
 new_sandbox c38stop
 apt_set; mk_systemctl_stuck
 fake sleep <<'EOS'

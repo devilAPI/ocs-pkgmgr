@@ -187,6 +187,9 @@ export async function createComponent(api) {
 				// and visible-truncation protections as the jobs list.
 				const gen = ++this.resultsGen
 				this.actionError = null
+				// never show the previously opened job's rows under the
+				// new job's results card (stale-data hazard on failure)
+				this.resultsRows = []
 				this.resultsLoading = true
 				this.resultsTruncated = false
 				this.showResults = true

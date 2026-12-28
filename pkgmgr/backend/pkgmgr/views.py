@@ -9,7 +9,7 @@ from pathlib import Path
 from asset.inventory_base.models import InventoryBase
 from asset.inventory_base.scope import AssetScopeMixin, visible_asset_ids_for
 from django.conf import settings as django_settings
-from django.db import connections
+from django.db import connections, transaction
 from django.db.models import Count, Max, Q, Sum
 from deployment.result.models import Result
 from rest_framework import viewsets
@@ -56,6 +56,7 @@ from .services import (
     group_assets_by_os,
     normalize_close_processes_by_os,
     prepare_job_build,
+    precheck_manual_target_count,
     preview_for_job,
     validate_manual_target_count,
     refresh_job_status,
@@ -83,25 +84,55 @@ CONFIRMATION_FIELDS = (
 )
 
 
-def _runner_entries_for(asset_ids, manager=""):
+def _runner_entries_for(asset_ids, manager="", groups=None):
     """Compatibility wrapper; storage lives outside the view layer."""
 
-    return runner_entries_for(asset_ids, manager=manager)
+    return runner_entries_for(asset_ids, manager=manager, groups=groups)
 
 
-def _fail_job(job, message, status_code=400):
-    job.status = "failed"
-    job.result_summary = {"error": str(message)[:2000]}
-    job.save(update_fields=["status", "result_summary", "updated_at"])
-    logger.error("pkgmgr job %s failed: %s", job.id, message)
-    return Response({"detail": str(message)}, status=status_code)
+class JobBuildError(Exception):
+    """A build failure inside the job's creation transaction."""
+
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def _fail_job_response(job_fields, exc):
+    """Report a build failure after the job transaction has rolled back.
+
+    The PkgJob row and any partial packages were rolled back, so no orphan
+    ``pending`` job can remain.  A fresh audit-only ``failed`` row (without
+    deployment packages) is persisted so operators keep the failure record
+    the previous inline-failure behaviour provided; terminal rows are
+    retention-cleanable, unlike stuck pending ones.
+    """
+
+    logger.error("pkgmgr job build failed: %s", exc.message)
+    try:
+        job = PkgJob.objects.create(
+            **job_fields,
+            status="failed",
+            result_summary={"error": str(exc.message)[:2000]},
+        )
+        logger.error("pkgmgr job %s recorded as failed", job.id)
+        detail_response = {"detail": str(exc.message), "job": job.id}
+    except Exception:
+        logger.exception("pkgmgr: failed-job audit row could not be created")
+        detail_response = {"detail": str(exc.message)}
+    return Response(detail_response, status=exc.status_code)
 
 
 def _build_and_assign(job, request, context=None):
-    """Preflight all commands before storing files or creating packages."""
+    """Preflight all commands before storing files or creating packages.
+
+    Raises :class:`JobBuildError` so the caller's transaction (job creation
+    plus this build) rolls back atomically.
+    """
 
     if not job.asset_ids:
-        return _fail_job(job, "no machines resolve for this target")
+        raise JobBuildError("no machines resolve for this target")
     try:
         if context is None:
             context = prepare_job_build(job)
@@ -113,8 +144,11 @@ def _build_and_assign(job, request, context=None):
                 close_map=context["close_map"],
                 settings_obj=context["settings"],
                 expected_asset_ids=context["asset_ids"],
+                groups=context.get("groups"),
             )
-        files = _runner_entries_for(job.asset_ids, manager=job.manager)
+        files = _runner_entries_for(
+            job.asset_ids, manager=job.manager, groups=context["groups"]
+        )
         from .services import build_deployment_packages
 
         build_deployment_packages(
@@ -123,13 +157,13 @@ def _build_and_assign(job, request, context=None):
             close_map=context["close_map"],
             expected_asset_ids=context["asset_ids"],
             settings_obj=context["settings"],
+            groups=context["groups"],
         )
     except (ValueError, TargetResolutionError) as exc:
-        return _fail_job(job, exc, 400)
+        raise JobBuildError(exc, 400)
     except Exception:
         logger.exception("pkgmgr job %s: package creation failed", job.id)
-        return _fail_job(job, "package creation failed; see server logs", 500)
-    return None
+        raise JobBuildError("package creation failed; see server logs", 500)
 
 
 class BoundedLimitOffsetPagination(LimitOffsetPagination):
@@ -286,6 +320,9 @@ def _candidate_from_payload(data, request):
 
     if package_id or type_ != "upgrade_all":
         validate_package_id(package_id)
+    # Fail fast on oversized manual targets before the member list of a
+    # tag/multi_tag target is resolved at all.
+    precheck_manual_target_count(target_type, target_ids)
     candidate.asset_ids = resolve_target_assets(candidate, request=request, strict=True)
     validate_manual_target_count(candidate.asset_ids)
     return candidate
@@ -441,7 +478,7 @@ class PkgJobViewSet(viewsets.ReadOnlyModelViewSet):
         except (ValueError, TypeError, TargetResolutionError) as exc:
             return Response({"detail": str(exc)}, status=400)
 
-        job = PkgJob.objects.create(
+        job_fields = dict(
             type=candidate.type,
             package_id=candidate.package_id,
             manager=candidate.manager,
@@ -450,12 +487,17 @@ class PkgJobViewSet(viewsets.ReadOnlyModelViewSet):
             asset_ids=fresh["asset_ids"],
             created_by=request.user if request.user.is_authenticated else None,
             automated=False,
-            status="pending",
             close_processes=fresh["close_processes"],
         )
-        error = _build_and_assign(job, request, context=context)
-        if error:
-            return error
+        try:
+            # One transaction: a crash between job creation and the package
+            # build can no longer leave an orphan pending job that neither
+            # the status refresher nor the retention cleanup ever resolves.
+            with transaction.atomic():
+                job = PkgJob.objects.create(status="pending", **job_fields)
+                _build_and_assign(job, request, context=context)
+        except JobBuildError as exc:
+            return _fail_job_response(job_fields, exc)
         return Response(PkgJobSerializer(job, context={"request": request}).data, 201)
 
     @action(detail=True, methods=["post"])
@@ -532,7 +574,7 @@ class PkgJobViewSet(viewsets.ReadOnlyModelViewSet):
             return _target_error(exc)
         except (ValueError, TypeError) as exc:
             return Response({"detail": str(exc)}, status=400)
-        job = PkgJob.objects.create(
+        job_fields = dict(
             type=candidate.type,
             package_id=candidate.package_id,
             manager=candidate.manager,
@@ -541,14 +583,18 @@ class PkgJobViewSet(viewsets.ReadOnlyModelViewSet):
             asset_ids=fresh["asset_ids"],
             created_by=request.user if request.user.is_authenticated else None,
             automated=False,
-            status="pending",
             # Preserve exactly the reviewed union; _build_and_assign() also
             # rechecks the per-OS map before creating any deployment rows.
             close_processes=fresh["close_processes"],
         )
-        error = _build_and_assign(job, request, context=context)
-        if error:
-            return error
+        try:
+            # Same transactional guarantee as create(): no orphan pending
+            # retry job can survive a mid-build crash.
+            with transaction.atomic():
+                job = PkgJob.objects.create(status="pending", **job_fields)
+                _build_and_assign(job, request, context=context)
+        except JobBuildError as exc:
+            return _fail_job_response(job_fields, exc)
         return Response(PkgJobSerializer(job, context={"request": request}).data, 201)
 
 
@@ -582,9 +628,17 @@ class PkgmgrRefreshIndexView(APIView):
 
     def post(self, request):
         from .services import refresh_brew_index, refresh_package_index
+        from .storage import IndexLockUnavailable
 
-        winget_ok, winget_message = refresh_package_index(force=True)
-        brew_ok, brew_message = refresh_brew_index()
+        try:
+            winget_ok, winget_message = refresh_package_index(force=True)
+            brew_ok, brew_message = refresh_brew_index()
+        except IndexLockUnavailable:
+            # A concurrent refresh holds the index lock; this is neither an
+            # upstream failure nor a stale index - report it as a conflict.
+            return Response(
+                {"detail": "an index refresh is already running"}, status=409
+            )
         partial = winget_ok != brew_ok
         payload = {
             "detail": f"{winget_message}; {brew_message}",
@@ -665,6 +719,8 @@ class PkgmgrRepoRolloutView(APIView):
             target_ids = request.data.get("target_ids")
             candidate = PkgJob(target_type=target_type, target_ids=target_ids)
             try:
+                # Fail fast on oversized tag targets before resolution.
+                precheck_manual_target_count(target_type, target_ids)
                 asset_ids = resolve_target_assets(candidate, request=request, strict=True)
             except ManualTargetLimitExceeded as exc:
                 return _manual_limit_error(exc)
@@ -1137,7 +1193,10 @@ class PkgmgrIngestView(APIView):
                 # Fleet-wide ingestion is restricted to the visible subset.
                 count = ingest_all_stale(asset_ids=list(visible))
                 return Response({"ingested": count})
-            count = ingest_all_stale(force=True)
+            # No force here: an unscoped operator's HTTP request must not
+            # synchronously reprocess the whole fleet (the hourly ingest
+            # task owns forced backfills); only changed assets are polled.
+            count = ingest_all_stale()
             return Response({"ingested": count})
         if not isinstance(asset_id, int) or isinstance(asset_id, bool):
             return Response({"asset": ["must be an integer asset id"]}, status=400)

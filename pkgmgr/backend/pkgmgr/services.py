@@ -33,7 +33,7 @@ from deployment.action.models import DeploymentAction
 from deployment.package.models import Package
 from deployment.result.models import Result
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.utils import timezone
 
 from .models import (
@@ -45,6 +45,7 @@ from .models import (
     PkgSettings,
 )
 from .storage import (
+    IndexLockUnavailable,
     atomic_write_json,
     download_file as storage_download_file,
     index_lock,
@@ -87,6 +88,41 @@ def validate_manual_target_count(asset_ids):
     if count > MAX_MANUAL_TARGETS:
         raise ManualTargetLimitExceeded(count)
     return count
+
+
+def precheck_manual_target_count(target_type, target_ids):
+    """Reject oversized manual targets before resolving member lists.
+
+    ``resolve_target_assets`` materializes the full member list of a tag /
+    multi_tag target, so a group containing the whole fleet would be fully
+    resolved before ``validate_manual_target_count`` could reject it.  This
+    cheap SQL count fails fast instead.  Deliberately not enforced inside
+    ``resolve_target_assets`` itself: the automation path legitimately
+    resolves scopes larger than the synchronous manual ceiling and chunks
+    them.
+    """
+
+    if target_type not in ("machine", "tag", "multi_tag"):
+        return
+    if not isinstance(target_ids, (list, tuple)):
+        return
+    if target_type == "machine":
+        ids = {
+            value
+            for value in target_ids
+            if isinstance(value, int) and not isinstance(value, bool)
+        }
+        count = len(ids)
+    else:
+        try:
+            count = AssetGroup.objects.filter(id__in=list(target_ids)).aggregate(
+                total=Count("assets", distinct=True)
+            )["total"]
+        except (TypeError, ValueError):
+            # Malformed ids are rejected by resolve_target_assets anyway.
+            return
+    if count and count > MAX_MANUAL_TARGETS:
+        raise ManualTargetLimitExceeded(count)
 
 
 def _bulk_create_results(rows):
@@ -586,8 +622,14 @@ def prepare_job_build(
     settings_obj=None,
     expected_asset_ids=None,
     require_saved=True,
+    groups=None,
 ):
-    """Validate a complete build before any package or result is created."""
+    """Validate a complete build before any package or result is created.
+
+    ``groups`` lets a caller pass an already computed OS grouping through so
+    the (two-query) ``group_assets_by_os`` classification does not run once
+    per layer for the same job.
+    """
 
     if require_saved and job.pk is None:
         raise ValueError("job must be saved before building packages")
@@ -600,7 +642,8 @@ def prepare_job_build(
         set(expected_asset_ids)
     ):
         raise TargetResolutionError("target snapshot changed after confirmation")
-    groups = group_assets_by_os(asset_ids)
+    if groups is None:
+        groups = group_assets_by_os(asset_ids)
     if not any(groups.values()):
         raise ValueError("no buildable target OS for this job")
     if job.manager:
@@ -636,10 +679,11 @@ def prepare_job_build(
     }
 
 
-def runner_entries_for(asset_ids, manager=""):
+def runner_entries_for(asset_ids, manager="", groups=None):
     """Store only the runner files needed by the validated OS groups."""
 
-    groups = group_assets_by_os(asset_ids)
+    if groups is None:
+        groups = group_assets_by_os(asset_ids)
     return {
         os_key: _store_script(runner_file_for_manager(manager, os_key))
         for os_key in RUNNER_FILES
@@ -654,6 +698,7 @@ def build_deployment_packages(
     close_map=None,
     expected_asset_ids=None,
     settings_obj=None,
+    groups=None,
 ):
     """Create one short-named deployment package per validated target OS."""
 
@@ -663,6 +708,7 @@ def build_deployment_packages(
         close_map=close_map,
         settings_obj=settings_obj,
         expected_asset_ids=expected_asset_ids,
+        groups=groups,
     )
     asset_ids = context["asset_ids"]
     groups = context["groups"]
@@ -848,47 +894,62 @@ def result_outcome(result):
 
 
 def refresh_job_status(job):
-    """Aggregate Results; pending wins and reboot is not an ordinary error."""
+    """Aggregate Results; pending wins and reboot is not an ordinary error.
 
-    package_ids = [package.id for package in job.deployment_packages.all()]
-    if not package_ids:
-        return job.status
-    results = list(Result.objects.filter(package_id__in=package_ids))
-    total = len(results)
-    if not total:
-        return job.status
-    outcomes = [result_outcome(result) for result in results]
-    success = outcomes.count("success")
-    reboots = outcomes.count("reboot_required")
-    errors = outcomes.count("error")
-    pending = outcomes.count("pending")
-    if pending:
-        status = "assigned"
-        outcome = "pending"
-    elif errors:
-        status = "partial" if success or reboots else "failed"
-        outcome = "partial" if success or reboots else "failed"
-    elif reboots:
-        # 3010 can mean that the operation completed but the machine needs a
-        # reboot.  Keep the existing job vocabulary, but do not call it done
-        # or failed; the explicit outcome and count drive operator handling.
-        status = "partial"
-        outcome = "reboot_required"
-    else:
-        status = "done"
-        outcome = "success"
-    job.status = status
-    job.result_summary = {
-        **(job.result_summary or {}),
-        "success": success,
-        "errors": errors,
-        "reboot_required": reboots,
-        "pending": pending,
-        "total": total,
-        "outcome": outcome,
-    }
-    job.save(update_fields=["status", "result_summary", "updated_at"])
-    return status
+    The job row is locked for the read-compute-write cycle so two concurrent
+    refreshers (HTTP refresh action, hourly ingestion, retry precheck)
+    cannot interleave their writes.
+    """
+
+    with transaction.atomic():
+        locked = (
+            PkgJob.objects.select_for_update()
+            .prefetch_related("deployment_packages")
+            .get(pk=job.pk)
+        )
+        package_ids = [package.id for package in locked.deployment_packages.all()]
+        if not package_ids:
+            return job.status
+        results = list(Result.objects.filter(package_id__in=package_ids))
+        total = len(results)
+        if not total:
+            return job.status
+        outcomes = [result_outcome(result) for result in results]
+        success = outcomes.count("success")
+        reboots = outcomes.count("reboot_required")
+        errors = outcomes.count("error")
+        pending = outcomes.count("pending")
+        if pending:
+            status = "assigned"
+            outcome = "pending"
+        elif errors:
+            status = "partial" if success or reboots else "failed"
+            outcome = "partial" if success or reboots else "failed"
+        elif reboots:
+            # 3010 can mean that the operation completed but the machine needs a
+            # reboot.  Keep the existing job vocabulary, but do not call it done
+            # or failed; the explicit outcome and count drive operator handling.
+            status = "partial"
+            outcome = "reboot_required"
+        else:
+            status = "done"
+            outcome = "success"
+        locked.status = status
+        locked.result_summary = {
+            **(locked.result_summary or {}),
+            "success": success,
+            "errors": errors,
+            "reboot_required": reboots,
+            "pending": pending,
+            "total": total,
+            "outcome": outcome,
+        }
+        locked.save(update_fields=["status", "result_summary", "updated_at"])
+        # Mirror onto the caller's instance so serializers see the fresh
+        # values even when the caller reuses the passed object.
+        job.status = status
+        job.result_summary = locked.result_summary
+        return status
 
 
 def _pending_result_q():
@@ -1008,8 +1069,11 @@ def refresh_package_index(force=False, url=None):
     out = Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "winget-index.json"
     try:
         with index_lock(out):
-            # Re-check after waiting/acquiring the lock so a second worker does
-            # not repeat a refresh completed by the first one.
+            # Reload settings after waiting for/acquiring the lock: a worker
+            # blocked on the lock must see the winner's last_index_refresh,
+            # not the snapshot taken before waiting, or it repeats a
+            # completed refresh.
+            settings = PkgSettings.load()
             if not force and settings.last_index_refresh:
                 interval = timedelta(hours=settings.index_refresh_interval_hours)
                 if timezone.now() - settings.last_index_refresh < interval:
@@ -1038,6 +1102,11 @@ def refresh_package_index(force=False, url=None):
             atomic_write_json(out, normalized[:50000])
             settings.last_index_refresh = timezone.now()
             settings.save(update_fields=["last_index_refresh"])
+    except IndexLockUnavailable:
+        # A concurrent worker holds the lock.  Surface this distinctly so
+        # callers can map it to 409 instead of a misleading upstream failure;
+        # the previous index is untouched.
+        raise
     except Exception as exc:
         logger.exception("package index refresh failed")
         return False, f"index refresh failed; previous index preserved: {exc}"
@@ -1110,6 +1179,9 @@ def refresh_brew_index():
                             "previous index preserved"
                         )
             atomic_write_json(out, entries)
+    except IndexLockUnavailable:
+        # Distinct from an upstream failure: another worker is refreshing.
+        raise
     except Exception as exc:
         logger.exception("pkgmgr: brew index refresh failed")
         return False, f"brew index refresh failed; previous index preserved: {exc}"

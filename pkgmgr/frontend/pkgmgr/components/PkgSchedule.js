@@ -43,6 +43,9 @@ export async function createComponent(api) {
 				},
 				automation: {},
 				groups: [],
+				// the groups hint above is fetched with limit 500 and not
+				// paginated; flag it instead of silently truncating
+				groupsTruncated: false,
 				scopeIdsText: "",
 				weekdays,
 			}
@@ -129,6 +132,7 @@ export async function createComponent(api) {
 					this.scopeIdsText = (settings.auto_upgrade_scope_ids || []).join(", ")
 					this.automation = automation || {}
 					this.groups = groupsRes?.results ?? groupsRes ?? []
+					this.groupsTruncated = !!groupsRes?.next
 				} catch (e) {
 					if (gen !== this.loadGen) return
 					this.errormsg = formatApiError(e)
@@ -335,6 +339,7 @@ export async function createComponent(api) {
 										<div v-if="groups.length && settings.auto_upgrade_scope_type !== 'machine'" class="text-muted small">
 											{{ $t('pkgmgr.settings_available_groups') }}:
 											{{ groups.map(g => g.id + ' (' + g.name + ')').join(', ') }}
+											<span v-if="groupsTruncated">({{ $t('pkgmgr.list_truncated', { count: groups.length }) }})</span>
 										</div>
 									</div>
 									<div class="mb-2">

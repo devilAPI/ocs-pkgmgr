@@ -499,6 +499,11 @@ export async function createComponent(api) {
 						:known-close-processes="closeProcesses"
 					/>
 				</div>
+				<!-- explain a mid-session permission revocation instead of
+				     rendering a silently blank tab body -->
+				<div v-else-if="permsChecked" class="pkgmgr-ext-mount">
+					<Alert variant="info" :message="$t('message.dont_have_right_to_see')" />
+				</div>
 			</Teleport>
 		`,
 	}

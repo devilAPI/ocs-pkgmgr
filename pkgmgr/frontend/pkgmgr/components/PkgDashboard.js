@@ -65,13 +65,6 @@ export async function createComponent(api) {
 
 		components: { Alert, Loader, Datatable, PkgJobModal },
 
-		props: {
-			// when the parent already fetched the dashboard aggregates it
-			// can share them here; otherwise the dashboard fetches the full
-			// stats itself, once, on activation
-			sharedStats: { type: Object, default: null },
-		},
-
 		data() {
 			return {
 				loading: false,
@@ -274,22 +267,6 @@ export async function createComponent(api) {
 			},
 		},
 
-		watch: {
-			// adopt stats shared by the parent instead of re-fetching
-			sharedStats(val) {
-				if (val) {
-					this.resetDrilldown()
-					this.loadGen++
-					this.stats = val
-					this.automationStatus = val.automation ?? null
-					this.automationWarning = null
-					this.loading = false
-					this.errored = false
-					if (!val.automation) this.loadAutomation(this.loadGen)
-				}
-			},
-		},
-
 		methods: {
 			resetDrilldown() {
 				// Invalidate an in-flight detail request as well as clearing
@@ -311,21 +288,6 @@ export async function createComponent(api) {
 			async load() {
 				// A new dashboard load starts a new detail context.
 				this.resetDrilldown()
-				if (this.sharedStats) {
-					// A shared payload is complete: do not issue a second
-					// request behind the parent's back, and invalidate any
-					// older self-fetch.
-					this.loadGen++
-					this.stats = this.sharedStats
-					this.automationStatus = this.sharedStats.automation ?? null
-					this.automationWarning = null
-					this.loading = false
-					this.errored = false
-					if (!this.sharedStats.automation) {
-						await this.loadAutomation(this.loadGen)
-					}
-					return
-				}
 				const gen = ++this.loadGen
 				this.loading = true
 				this.errored = false

@@ -65,6 +65,9 @@
 
 set -u
 umask 077
+# Keep every child process in the C locale so version comparisons
+# ([[ "$a" > "$b" ]] collation) and any parsed output are deterministic.
+export LC_ALL=C LANG=C
 
 # --------------------------------------------------------------- parameters --
 MODE=""
@@ -707,14 +710,21 @@ elif [ "$MODE_L" = "install" ] || [ "$MODE_L" = "upgrade" ] \
             rc=$?
             log_brew_output "$BREW_OUT"
             log_brew_output "$BREW_ERR"
-            avail=$(sed -n 's/.*->[[:space:]]*\([^)]*\).*/\1/p' "$BREW_OUT" | head -n 1)
-            if [ -z "$avail" ]; then
-                log "package '$PACKAGE_ID' ($INSTALLED_VER) has no available upgrade"
-                finish 0 "ALREADY-SATISFIED: $PACKAGE_ID"
-            fi
-            if version_ge "$INSTALLED_VER" "$avail"; then
-                log "package '$PACKAGE_ID' ($INSTALLED_VER) already at available version $avail"
-                finish 0 "ALREADY-SATISFIED: $PACKAGE_ID"
+            if [ "$rc" -ne 0 ]; then
+                # A failing outdated probe must NEVER become a false
+                # ALREADY-SATISFIED: log it and run the upgrade itself,
+                # which is the authoritative check.
+                log "brew outdated probe for '$PACKAGE_ID' failed (exit $rc) - cannot verify, proceeding with the upgrade"
+            else
+                avail=$(sed -n 's/.*->[[:space:]]*\([^)]*\).*/\1/p' "$BREW_OUT" | head -n 1)
+                if [ -z "$avail" ]; then
+                    log "package '$PACKAGE_ID' ($INSTALLED_VER) has no available upgrade"
+                    finish 0 "ALREADY-SATISFIED: $PACKAGE_ID"
+                fi
+                if version_ge "$INSTALLED_VER" "$avail"; then
+                    log "package '$PACKAGE_ID' ($INSTALLED_VER) already at available version $avail"
+                    finish 0 "ALREADY-SATISFIED: $PACKAGE_ID"
+                fi
             fi
         fi
     fi

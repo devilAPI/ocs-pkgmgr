@@ -1028,7 +1028,7 @@ test("jobs keep raw ISO created_at and open retry review without a direct POST",
 	assert.match(other.listWarning, /error_refresh_list/)
 })
 
-test("dashboard drilldown uses bucket/manager endpoint and accepts shared stats", async () => {
+test("dashboard drilldown uses bucket/manager endpoint", async () => {
 	const generic = makeGeneric({
 		get: async () => ({
 			results: [{ asset: 3, asset_name: "machine", pending_upgrade_count: 2 }],
@@ -1045,21 +1045,6 @@ test("dashboard drilldown uses bucket/manager endpoint and accepts shared stats"
 	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
 	call = generic.calls.at(-1)
 	assert.equal(call.arg.manager, "apt")
-
-	const shared = {
-		machines: { no_updates: 1 },
-		by_manager: {},
-		automation: { enabled: false },
-	}
-	const sharedGeneric = makeGeneric()
-	const sharedCtx = instantiate(comp, {
-		props: { sharedStats: shared },
-		mocks: { $api: { generic: sharedGeneric } },
-	})
-	await sharedCtx.load()
-	assert.equal(sharedCtx.stats, shared)
-	assert.deepEqual(sharedCtx.automationStatus, { enabled: false })
-	assert.equal(sharedGeneric.calls.length, 0)
 })
 
 test("global dashboard fixture keeps a multi-provider asset in exactly one bucket", async () => {
@@ -1143,7 +1128,6 @@ test("manager drilldown preserves Upgrade all provider and resets on global/clos
 
 	ctx.drilldownManager = "apt"
 	ctx.showDetail = true
-	ctx.sharedStats = { machines: {} }
 	await ctx.load()
 	assert.equal(ctx.showDetail, false)
 	assert.equal(ctx.drilldownManager, "")
@@ -1256,26 +1240,6 @@ test("dashboard fetches omitted automation independently and tolerates its failu
 	await other.load()
 	assert.equal(other.errored, false)
 	assert.match(other.automationWarning, /automation_load_failed/)
-
-	// Shared aggregates use the same fallback without re-fetching dashboard/.
-	const sharedGeneric = makeGeneric({
-		get: async (url) => {
-			assert.equal(url, "/pkgmgr/automation/")
-			return { enabled: true, hour: 2 }
-		},
-	})
-	const sharedCtx = instantiate(comp, {
-		props: { sharedStats: { machines: {} } },
-		mocks: { $api: { generic: sharedGeneric } },
-	})
-	await sharedCtx.load()
-	assert.deepEqual(sharedGeneric.calls.map((call) => call.url), ["/pkgmgr/automation/"])
-	assert.equal(sharedCtx.automationStatus.enabled, true)
-	const watched = { machines: { no_updates: 2 } }
-	comp.watch.sharedStats.call(sharedCtx, watched)
-	await flush()
-	assert.equal(sharedCtx.stats, watched)
-	assert.equal(sharedGeneric.calls.length, 2)
 
 	// Embedded automation remains a one-request compatibility path.
 	const embedded = makeGeneric({

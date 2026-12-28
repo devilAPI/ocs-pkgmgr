@@ -1158,8 +1158,8 @@ if grep -qF 'direct invocation' "$REPO_ADD_PS1"; then
 else
   ok 'repo-add.ps1 has no untimed direct-invocation fallback'
 fi
-if grep -q 'ReparsePoint' "$REPO_ADD_PS1" && grep -q 'icacls' "$REPO_ADD_PS1"; then
-  ok 'repo-add.ps1 secures logging (reparse-point refusal + ACL hardening)'
+if grep -q 'CreateNew' "$REPO_ADD_PS1" && grep -q 'icacls' "$REPO_ADD_PS1"; then
+  ok 'repo-add.ps1 secures logging (TOCTOU-free CreateNew + conditional ACL hardening)'
 else
   bad 'repo-add.ps1: secure logging measures missing'
 fi

@@ -6,15 +6,12 @@ creating a service -> view -> service import cycle.
 """
 
 from contextlib import contextmanager
-from datetime import timedelta
 import json
 import logging
 import mimetypes
 import os
 from pathlib import Path
 import tempfile
-
-from django.utils import timezone
 
 logger = logging.getLogger("extensions.pkgmgr")
 
@@ -42,35 +39,21 @@ def package_dir():
     return Path(__file__).resolve().parent
 
 
-def _collect_orphans(file_name):
-    # Imported lazily so index-only users do not need deployment models.
-    from deployment.action.models import DeploymentAction
-    from filemanager.models import FileManager
-
-    cutoff = timezone.now() - timedelta(hours=1)
-    # Deliberately do not include legacy/generic linked_model values: a name
-    # match alone is not proof of pkgmgr ownership.
-    orphans = FileManager.objects.filter(
-        name=file_name,
-        linked_model=PKGMGR_FILE_LINKED_MODEL,
-        created_at__lt=cutoff,
-    ).exclude(id__in=DeploymentAction.objects.values_list("file_id", flat=True))
-    deleted, _ = orphans.delete()
-    if deleted:
-        logger.info("pkgmgr: collected %d orphaned %s file entries", deleted, file_name)
-
-
 def store_script(file_name, linked_model=PKGMGR_FILE_LINKED_MODEL):
     """Store one private, pkgmgr-owned copy of a shipped script.
 
     ``linked_model`` remains as a compatibility keyword for older callers;
     all values map to the pkgmgr marker rather than reopening generic GC.
+
+    Orphan collection deliberately does NOT run here anymore: it belongs to
+    the retention cleanup task (see cleanup.cleanup_packages), which uses
+    the same one-hour cutoff and ownership marker, so storing a script no
+    longer pays a delete query on every job build.
     """
 
     from django.core.files.base import ContentFile
     from filemanager.models import FileManager
 
-    _collect_orphans(file_name)
     content = (package_dir() / "scripts" / file_name).read_bytes()
     fm = FileManager.objects.create(
         name=file_name,
@@ -89,7 +72,6 @@ def store_content(file_name, content, linked_model=PKGMGR_FILE_LINKED_MODEL):
     from filemanager.models import FileManager
 
     raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-    _collect_orphans(file_name)
     fm = FileManager.objects.create(
         name=file_name,
         filesize=len(raw),

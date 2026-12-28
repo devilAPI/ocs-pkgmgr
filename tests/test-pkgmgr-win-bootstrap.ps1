@@ -28,7 +28,11 @@ New-Item -ItemType Directory -Path $temp -Force | Out-Null
 $proc = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $script, '-StageDir', $stage) -Wait -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
 Assert-That ($proc.ExitCode -eq 0) 'bootstrap creates directories on a non-Windows fixture host'
 Assert-That ((Test-Path -LiteralPath $stage) -and (Test-Path -LiteralPath (Join-Path $stage 'logs')) -and (Test-Path -LiteralPath (Join-Path $stage 'state'))) 'stage, logs and state directories exist'
-Assert-That ((Get-Content -LiteralPath $out, $err -Raw | Out-String) -match 'ACL hardening skipped|non-Windows test host') 'non-Windows ACL skip is explicit'
+# read each stream separately: Get-Content -Raw with multiple LiteralPath
+# values is unreliable on Windows PowerShell 5.1
+$outText = (Get-Content -LiteralPath $out -Raw)
+$errText = (Get-Content -LiteralPath $err -Raw)
+Assert-That (("$outText`n$errText") -match 'ACL hardening skipped|non-Windows test host') 'non-Windows ACL skip is explicit'
 
 $bad = Join-Path $temp 'not-a-directory'
 Set-Content -LiteralPath $bad -Value 'x'

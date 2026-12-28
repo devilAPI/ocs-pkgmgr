@@ -1,9 +1,8 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
-	const { formatApiError, normalizePositiveIds, parsePositiveIdList } = await api.importModule(
-		"/extensions/pkgmgr/lib/format.js"
-	)
+	const { formatApiError, isTargetLimitError, normalizePositiveIds, parsePositiveIdList } =
+		await api.importModule("/extensions/pkgmgr/lib/format.js")
 
 	// Same synchronous manual-job ceiling as the backend. Larger fleets
 	// must use scheduled automation rather than a manual job/request.
@@ -265,7 +264,7 @@ export async function createComponent(api) {
 
 			formatError(e) {
 				const message = formatApiError(e)
-				if ((e?.response?.status ?? e?.status) === 413) {
+				if (isTargetLimitError(e)) {
 					return `${message} ${this.$t("pkgmgr.targets_limit_scheduled", {
 						limit: MAX_TARGETS,
 					})}`
@@ -540,6 +539,9 @@ export async function createComponent(api) {
 					this.backToTargets()
 					return
 				}
+				// snapshot the generation the confirm belongs to; a
+				// concurrent backToTargets()/re-open must own the flags
+				const gen = this.previewGen
 				this.busyAction = "create"
 				this.loading = true
 				this.errored = false
@@ -566,8 +568,10 @@ export async function createComponent(api) {
 						this.errored = true
 					}
 				} finally {
-					this.busyAction = ""
-					this.loading = false
+					if (gen === this.previewGen) {
+						this.busyAction = ""
+						this.loading = false
+					}
 				}
 			},
 		},

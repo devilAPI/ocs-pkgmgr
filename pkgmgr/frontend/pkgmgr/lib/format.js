@@ -74,6 +74,14 @@ export function normalizePositiveIds(value, deduplicate = true) {
 	return { ids, invalid }
 }
 
+// True when the API rejected a request because the number of targets
+// exceeded the backend's synchronous manual-job ceiling (HTTP 413).
+// Shared by PkgJobModal and PkgRepositories to append the "use scheduled
+// automation" hint without duplicating the status sniff.
+export function isTargetLimitError(e) {
+	return (e?.response?.status ?? e?.status) === 413
+}
+
 // Parses a comma/whitespace-separated list of target/tag IDs. Every token
 // must be a safe positive integer: "1abc", "2.5", "-3", "0", oversized
 // integers and partial garbage are rejected. Returns

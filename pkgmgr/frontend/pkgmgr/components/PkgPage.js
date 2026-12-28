@@ -228,7 +228,11 @@ export async function createComponent(api) {
 						</ul>
 						<!-- v-if (not v-show): tabs fetch on first activation
 						instead of all of them hammering the API on page load -->
-						<PkgDashboard v-if="activeTab === 'dashboard'" />
+						<!-- KeepAlive caches the dashboard instance so tab
+						     re-entry does not refetch the global aggregates -->
+						<KeepAlive>
+							<PkgDashboard v-if="activeTab === 'dashboard'" />
+						</KeepAlive>
 						<div v-if="activeTab === 'installed'">
 							<ul class="nav nav-pills mb-3">
 								<li v-for="sub in installedSubTabs" :key="sub.key" class="nav-item">

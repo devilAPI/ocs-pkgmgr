@@ -111,20 +111,40 @@ function Initialize-Logging {
             New-Item -ItemType Directory -Path $LogDir -Force -ErrorAction Stop | Out-Null
         }
         if ($env:OS -eq 'Windows_NT') {
-            # restrict the log directory to SYSTEM + Administrators
-            & icacls.exe $LogDir /inheritance:r `
-                /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' `
-                2>$null | Out-Null
+            # Restrict the log directory to SYSTEM + Administrators ONLY when
+            # the current DACL is actually unsafe. Running icacls
+            # unconditionally on every invocation would silently strip any
+            # inherited ACEs an administrator deliberately set.
+            try {
+                $acl = Get-Acl -LiteralPath $LogDir -ErrorAction Stop
+                $writeRights = [Security.AccessControl.FileSystemRights]::Write -bor
+                    [Security.AccessControl.FileSystemRights]::Modify -bor
+                    [Security.AccessControl.FileSystemRights]::FullControl
+                $unsafe = $false
+                foreach ($rule in $acl.Access) {
+                    $identity = "$($rule.IdentityReference)"
+                    if ($rule.AccessControlType -eq 'Allow' -and
+                        ($rule.FileSystemRights -band $writeRights) -ne 0 -and
+                        $identity -match 'Everyone|BUILTIN\\Users|Authenticated Users') {
+                        $unsafe = $true
+                        break
+                    }
+                }
+                if ($unsafe) {
+                    & icacls.exe $LogDir /inheritance:r `
+                        /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' `
+                        2>$null | Out-Null
+                }
+            } catch { }
         }
-        $name = 'repo-add-{0:yyyyMMdd-HHmmss}-{1}.log' -f (Get-Date), (Get-Random -Minimum 1000 -Maximum 9999)
+        # GUID + CreateNew: unique and TOCTOU-free. CreateNew itself refuses
+        # to write through a pre-planted (e.g. reparse point) file.
+        $name = 'repo-add-{0:yyyyMMdd-HHmmss}-{1}-{2}.log' -f `
+            (Get-Date), $PID, ([guid]::NewGuid().ToString('N').Substring(0, 8))
         $candidate = Join-Path $LogDir $name
-        if (Test-Path -LiteralPath $candidate) {
-            $item = Get-Item -LiteralPath $candidate -Force
-            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-                # pre-planted reparse point: refuse to write through it
-                return
-            }
-        }
+        $stream = [System.IO.File]::Open($candidate, [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $stream.Dispose()
         $script:LogFile = $candidate
     } catch {
         $script:LogFile = $null
@@ -320,6 +340,68 @@ function Find-WingetExe {
 }
 
 $script:WingetExe = Find-WingetExe
+# Log the resolved executable so a per-user execution alias from another
+# profile (possible when the agent runs as SYSTEM) is visible in the log.
+Write-Log "winget resolved to: $script:WingetExe"
+
+function ConvertTo-TextFromBoundedBuffer {
+    param([byte[]]$Buffer, [int]$Count)
+    if ($Count -le 0) { return '' }
+    # Redirected winget/PowerShell output may be UTF-16LE (with or without a
+    # BOM) while modern winget emits UTF-8. Detect before splitting lines so
+    # a BOM-less UTF-16 capture cannot garble the source-list parse.
+    if ($Count -ge 2 -and $Buffer[0] -eq 255 -and $Buffer[1] -eq 254) {
+        return [System.Text.Encoding]::Unicode.GetString($Buffer, 2, $Count - 2)
+    }
+    if ($Count -ge 2 -and $Buffer[0] -eq 254 -and $Buffer[1] -eq 255) {
+        return [System.Text.Encoding]::BigEndianUnicode.GetString($Buffer, 2, $Count - 2)
+    }
+    if ($Count -ge 3 -and $Buffer[0] -eq 239 -and $Buffer[1] -eq 187 -and $Buffer[2] -eq 191) {
+        return [System.Text.Encoding]::UTF8.GetString($Buffer, 3, $Count - 3)
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($Buffer, 0, $Count)
+    if (($Count % 2) -eq 0 -and $text.IndexOf([char]0) -ge 0) {
+        $wide = [System.Text.Encoding]::Unicode.GetString($Buffer, 0, $Count)
+        if ($wide.IndexOf([char]0) -lt 0) { return $wide }
+    }
+    return $text
+}
+
+function Read-BoundedLines {
+    param([string]$Path, [int]$MaxLines = 5000, [int]$MaxBytes = 262144)
+    # Bounded, share-safe read of the redirected winget output.
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    $stream = $null
+    try {
+        $stream = [System.IO.FileStream]::new($Path,
+            [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        $buffer = [byte[]]::new($MaxBytes + 1)
+        $read = 0
+        while ($read -lt $buffer.Length) {
+            $count = $stream.Read($buffer, $read, $buffer.Length - $read)
+            if ($count -le 0) { break }
+            $read += $count
+        }
+        $stream.Dispose()
+        $stream = $null
+        if ($read -eq 0) { return @() }
+        $text = ConvertTo-TextFromBoundedBuffer -Buffer $buffer -Count $read
+        $allLines = @($text -split '\r?\n')
+        if ($allLines.Count -gt 0 -and $allLines[$allLines.Count - 1] -eq '') {
+            $allLines = @($allLines | Select-Object -First ($allLines.Count - 1))
+        }
+        $lines = @($allLines | Select-Object -First $MaxLines)
+        if ($read -gt $MaxBytes -or $allLines.Count -gt $MaxLines) {
+            $lines += '... <output truncated> ...'
+        }
+        return $lines
+    } catch {
+        return @()
+    } finally {
+        if ($stream) { try { $stream.Dispose() } catch { } }
+    }
+}
 
 function Invoke-WingetBounded {
     # winget under a timeout; output captured for the log. There is NO
@@ -346,7 +428,7 @@ function Invoke-WingetBounded {
         }
         return @{
             Code = $proc.ExitCode
-            Output = @((Get-Content $outFile -ErrorAction SilentlyContinue) + (Get-Content $errFile -ErrorAction SilentlyContinue))
+            Output = @((Read-BoundedLines -Path $outFile) + (Read-BoundedLines -Path $errFile))
         }
     } catch {
         # no untimed fallback: fail closed

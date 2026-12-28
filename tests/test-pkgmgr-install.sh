@@ -95,6 +95,15 @@ case "$cmd" in
       *EXTENSIONS_DIR*)
         printf '%s\n' "$FAKE_EXTENSIONS_DIR"
         ;;
+      *enabled=True*)
+        # post-install verification query
+        printf '%s\n' "${FAKE_ENABLED_COUNT:-1}"
+        ;;
+      *django_app*)
+        # plan-time "already enrolled?" query (no enabled filter - the
+        # verification query matches *enabled=True* above)
+        printf '%s\n' "${FAKE_ENROLLED_COUNT:-0}"
+        ;;
       *Extension.objects*)
         printf '%s\n' "${FAKE_ENABLED_COUNT:-1}"
         ;;
@@ -344,6 +353,19 @@ if [ -f "$EXTDIR/other-ext/keep.txt" ]; then ok 'other extensions untouched'; el
 if grep -q 'restored previous backend extension folder' "$FIX/err"; then ok 'restore reported'; else bad 'restore not reported'; fi
 if ! grep -q 'extensions uninstall pkgmgr' "$FIX/calls.log"; then ok 'no unenroll on upgrade rollback (row pre-existed)'; else bad 'unenroll wrongly attempted on upgrade'; fi
 
+# ===================== 5b. enrollment row without folder (crash rerun)
+echo '== 5b. enrollment row without folder: rerun takes apply-migrations =='
+new_fixture t5b
+export FAKE_ENROLLED_COUNT=1
+run_install
+unset FAKE_ENROLLED_COUNT
+assert_exit 0 'rerun with an enrollment row but no folder exits 0'
+if grep -q 'extensions apply-migrations pkgmgr' "$FIX/calls.log"; then
+  ok 'rerun uses apply-migrations (install would conflict with the row)'
+else
+  bad 'rerun used extensions install despite the existing row'
+fi
+
 # ========================== 6. console required unless --no-frontend explicit
 echo '== 6. missing console fails before writes unless --no-frontend =='
 new_fixture t6
@@ -475,26 +497,38 @@ if grep -q 'proc/$pid/cmdline' "$INSTALL" && grep -q 'cmd0' "$INSTALL"; then
 else
   bad 'cmdline-based python discovery missing'
 fi
-if pgrep -f 'gunicorn|uvicorn|daphne|runserver|ocsinventory' >/dev/null 2>&1; then
-  ok 'cmdline discovery functional test skipped (host runs matching server processes; text-checked above)'
+# the functional fixture test runs UNCONDITIONALLY: a fake pgrep shadows
+# the real one on PATH so host server processes can never interfere with
+# discovery, regardless of what runs on the test host
+new_fixture t11
+cat > "$FIX/bin/pgrep" <<'SHIM'
+#!/bin/bash
+# fixture pgrep: only ever reports the fake server process
+[ -n "${FAKE_SERVER_PID:-}" ] && [ -d "/proc/${FAKE_SERVER_PID}" ] && echo "$FAKE_SERVER_PID"
+exit 0
+SHIM
+chmod +x "$FIX/bin/pgrep"
+# fake "server process": exec -a on an ELF binary (sleep) presents the
+# fake python as cmdline argv[0] - /proc/PID/exe resolves to the ELF, so
+# ONLY the cmdline route can find the interpreter (that is the point).
+# (A script-based server cannot work: the kernel rewrites a script's
+# argv[0] to its interpreter, e.g. /bin/bash.)
+SLEEP_BIN="$(command -v sleep)"
+bash -c 'exec -a "$0" "$1" 300' "$FIX/bin/python" "$SLEEP_BIN" &
+SERVER_PID=$!
+export FAKE_SERVER_PID="$SERVER_PID"
+sleep 1
+env FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" FAKE_BACKEND="$BACKEND" \
+  FAKE_SERVER_PID="$SERVER_PID" PATH="$FIX/bin:$PATH" \
+  bash "$INSTALL" --backend "$BACKEND" --console "$CONSOLE" --yes >"$FIX/out" 2>"$FIX/err"
+RC=$?
+kill "$SERVER_PID" 2>/dev/null
+unset FAKE_SERVER_PID
+assert_exit 0 'install with cmdline-discovered python exits 0'
+if grep -qF "found via running process: $FIX/bin/python" "$FIX/out"; then
+  ok 'python discovered from the process cmdline (venv path, not /proc/exe)'
 else
-  new_fixture t11
-  # fake "server process": cmdline argv[0] is the shim, /proc/PID/exe is bash
-  FAKE_SERVER_SLEEP=1 FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" \
-    "$FIX/bin/python" "$BACKEND/manage.py" runserver &
-  SERVER_PID=$!
-  sleep 1
-  env FAKE_STATE="$FIX" FAKE_EXTENSIONS_DIR="$EXTDIR" FAKE_BACKEND="$BACKEND" \
-    PATH="$FIX/bin:$PATH" \
-    bash "$INSTALL" --backend "$BACKEND" --console "$CONSOLE" --yes >"$FIX/out" 2>"$FIX/err"
-  RC=$?
-  kill "$SERVER_PID" 2>/dev/null
-  assert_exit 0 'install with cmdline-discovered python exits 0'
-  if grep -qF "found via running process: $FIX/bin/python" "$FIX/out"; then
-    ok 'python discovered from the process cmdline (venv path, not /proc/exe)'
-  else
-    bad "cmdline python not discovered: $(grep -i python "$FIX/out" | head -3)"
-  fi
+  bad "cmdline python not discovered: $(grep -i python "$FIX/out" | head -3)"
 fi
 
 # ======================================================= 12. static guarantees
@@ -522,6 +556,20 @@ if grep 'print(settings.EXTENSIONS_DIR)' "$INSTALL" | grep -q "tr -d '\\\\r'"; t
   ok 'EXTENSIONS_DIR query strips only CR (whitespace-safe)'
 else
   bad 'EXTENSIONS_DIR query still strips whitespace'
+fi
+if grep -q "trap 'fail \"interrupted in step" "$INSTALL" \
+  && grep -qF 'trap - ERR INT TERM HUP' "$INSTALL"; then
+  ok 'SIGINT/SIGTERM/HUP trigger the rollback (and are cleared inside it)'
+else
+  bad 'signal interruption does not roll back'
+fi
+if grep -q 'mv "$STAGE" "$EXTENSIONS_DIR/pkgmgr"' "$INSTALL" \
+  && grep -q 'mv "$FSTAGE" "$CONSOLE_EXT_DIR/pkgmgr"' "$INSTALL" \
+  && grep -q 'find "$EXTENSIONS_DIR" -maxdepth 1' "$INSTALL" \
+  && grep -qF "'.pkgmgr-stage-" "$INSTALL"; then
+  ok 'backend+frontend copies are staged and swapped with an atomic mv'
+else
+  bad 'copy is not atomic (no staging + mv swap)'
 fi
 
 # ============================================ 12b. uninstall scheduler cleanup

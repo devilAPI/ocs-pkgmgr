@@ -12,6 +12,7 @@ import logging
 from django.core.management.base import BaseCommand
 
 from extensions.pkgmgr.services import DEFAULT_INDEX_URL, refresh_package_index
+from extensions.pkgmgr.storage import IndexLockUnavailable
 
 logger = logging.getLogger("extensions.pkgmgr")
 
@@ -26,9 +27,16 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        ok, message = refresh_package_index(
-            force=options["force"], url=options["url"]
-        )
+        try:
+            ok, message = refresh_package_index(
+                force=options["force"], url=options["url"]
+            )
+        except IndexLockUnavailable:
+            # Another worker holds the index lock; not an upstream failure.
+            self.stdout.write(
+                self.style.WARNING("index refresh already running; nothing to do")
+            )
+            return
         if ok:
             self.stdout.write(self.style.SUCCESS(message))
         else:

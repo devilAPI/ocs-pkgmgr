@@ -139,3 +139,19 @@ stderr is authoritative there.
 Scheduled auto-upgrades run server-side through the platform's automation
 runner; on the agent side they are ordinary generated `UpgradeAll`
 deployment packages — no agent-side scheduled task is needed.
+
+## Runner pre-check exit-code contract (production-review pass)
+
+- **winget**: `winget list --id <id> --exact` returns the not-found exit
+  family (`0x8A15002B` / `-1978335189`) when the package is simply not
+  installed; the runner treats that family — and an unrecognizable table
+  — as "absent, continue", and fails closed on every other nonzero code.
+- **brew (WSL)**: `brew list --versions <id>` exits 0 (found) or 1 (not
+  found) on a working brew; both are authoritative. Codes > 1 (crash,
+  missing brew, watchdog timeout) are treated as "state unproven" and the
+  action fails closed rather than guessing installed/absent.
+- **Unix collectors/runners**: every script exports `LC_ALL=C LANG=C`
+  before any package-manager call; output-label parsing is
+  locale-independent. The pacman AUR probe uses `yay -Si` (exact id);
+  check-only `flatpak update` invocations are non-interactive and never
+  read the caller's stdin.

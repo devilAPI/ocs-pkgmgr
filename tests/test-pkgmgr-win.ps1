@@ -264,7 +264,7 @@ Assert-That ($runnerSource -match 'function Test-ProcessToken') 'runner has an i
 Assert-That ('name-test' -match $sharedProcessRegex) 'ordinary process tokens remain accepted'
 Assert-That ('approved@+:~' -notmatch $sharedProcessRegex) 'package-only @ + : ~ process tokens are rejected'
 Assert-That ('bad*' -notmatch $sharedProcessRegex) 'wildcard process tokens remain rejected'
-Assert-That ($runnerSource -match 'Test-WingetIdInstalled') 'runner parses the winget list table for the installed pre-check (no line counting)'
+Assert-That ($runnerSource -match 'Get-WingetInstalledInfo') 'runner parses the winget list table for the installed pre-check (no line counting)'
 Assert-That ($runnerSource -match [regex]::Escape('OCSInventory\pkgmgr\logs')) 'runner logs to the pkgmgr log dir'
 Assert-That ($runnerSource -match [regex]::Escape('winget-action-')) 'runner keeps the winget-action-*.log prefix'
 

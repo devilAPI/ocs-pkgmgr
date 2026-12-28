@@ -59,11 +59,20 @@ def postgresql_advisory_lock(lock_id=AUTO_UPGRADE_LOCK_ID):
         try:
             yield True
         finally:
-            cursor = connection.cursor()
             try:
-                cursor.execute("SELECT pg_advisory_unlock(%s)", [lock_id])
-            finally:
-                cursor.close()
+                cursor = connection.cursor()
+                try:
+                    cursor.execute("SELECT pg_advisory_unlock(%s)", [lock_id])
+                finally:
+                    cursor.close()
+            except Exception:
+                # Never mask the body's error with an unlock failure; the
+                # session-level lock is also released when the connection
+                # is recycled or closed.
+                logger.warning(
+                    "pkgmgr auto-upgrade: advisory lock unlock failed",
+                    exc_info=True,
+                )
         return
 
     # SQLite/local test runs cannot execute pg_try_advisory_lock.  Keep the
@@ -83,6 +92,14 @@ def run_inventory_ingest():
     from .ingestion import ingest_all_stale
 
     ingested = ingest_all_stale()
+    # Orphaned runner/repo-definition FileManager rows are collected here,
+    # not on every store call (see storage.store_script).
+    try:
+        from .cleanup import collect_orphan_file_entries
+
+        collect_orphan_file_entries()
+    except Exception:
+        logger.exception("pkgmgr: orphaned file entry collection failed")
     return {"ingested": ingested, "task": INVENTORY_TASK_NAME}
 
 
@@ -205,13 +222,18 @@ def _run_auto_upgrade_locked(settings, asset_ids=None):
                 # Preflight every command before storing scripts or inserting
                 # packages.  The same reviewed close map is passed to build.
                 context = prepare_job_build(job)
-                files = runner_entries_for(job.asset_ids, manager=job.manager)
+                # Reuse the validated OS grouping instead of classifying the
+                # targets a second time per chunk.
+                files = runner_entries_for(
+                    job.asset_ids, manager=job.manager, groups=context["groups"]
+                )
                 build_deployment_packages(
                     job,
                     files,
                     close_map=context["close_map"],
                     expected_asset_ids=chunk,
                     settings_obj=context["settings"],
+                    groups=context["groups"],
                 )
                 created += 1
                 created_jobs.append(job)

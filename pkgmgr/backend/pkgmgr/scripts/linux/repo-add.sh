@@ -83,6 +83,9 @@
 # from running.
 
 set -u
+# Package-manager output parsing must be locale-independent (apt-get/dnf
+# messages are translated).  Force the C locale for every child process.
+export LC_ALL=C LANG=C
 
 TIMEOUT_SECONDS="${PKG_TIMEOUT_SECONDS:-120}"
 KILL_AFTER_SECONDS=5
@@ -101,8 +104,48 @@ FLATPAK_STATE="$STATE_DIR/flatpak-remotes.tsv"
 
 # ------------------------------------------------------------------ logging
 # log lines go to stderr (the agent captures stdout only) and, when the log
-# directory is writable, to the log file as well (fd 3)
-if ! exec 3>>"$LOG_FILE"; then
+# directory is writable, to the log file as well (fd 3).
+#
+# The same hardening as collector.sh/runner.sh: never write through a
+# symlink or into a directory another user controls.  An unSAFE log merely
+# degrades to /dev/null (this script's contract keeps diagnostics on
+# stderr) - it never prevents the registration from running, but it also
+# never follows an attacker-positioned path.
+secure_dir() {
+  local d=$1
+  [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || return 1
+  [ -z "$(find "$d" -maxdepth 0 -perm /022 -print 2>/dev/null)" ] || return 1
+  if [ "$EUID" -eq 0 ]; then
+    case "$d" in
+      /tmp|/tmp/*|/var/tmp|/var/tmp/*|"${TMPDIR:-/nonexistent}"|"${TMPDIR:-/nonexistent}"/*)
+        [ -z "$(find "$d" -maxdepth 0 -perm /077 -print 2>/dev/null)" ] || return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+open_log() {
+  if [ -e "$LOG_DIR" ] || [ -L "$LOG_DIR" ]; then
+    secure_dir "$LOG_DIR" || return 1
+  else
+    mkdir -p "$LOG_DIR" 2>/dev/null || return 1
+    secure_dir "$LOG_DIR" || return 1
+  fi
+  # exclusive create, then revalidate: a pre-positioned symlink at the log
+  # path is never followed (that candidate is simply not used)
+  if [ ! -e "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ]; then
+    ( set -C; : >"$LOG_FILE" ) 2>/dev/null || :
+  fi
+  [ -f "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -O "$LOG_FILE" ] || return 1
+  chmod 600 "$LOG_FILE" 2>/dev/null
+  # The 2>/dev/null must scope to the open attempt only: a bare
+  # ``exec 3>>... 2>/dev/null`` would silence the script's stderr forever.
+  { exec 3>>"$LOG_FILE"; } 2>/dev/null || return 1
+  return 0
+}
+
+if ! open_log; then
   exec 3>>/dev/null
 fi
 
@@ -414,14 +457,26 @@ fi
 # ------------------------------------------------- ownership state (flatpak)
 # pkgmgr records every flatpak remote it added itself (name + url) so a
 # later run can prove ownership before modifying a same-name remote.
+# The state directory is validated with secure_dir before every read or
+# write: a state file another user controls could falsely "prove"
+# ownership and let a later override re-point a remote pkgmgr never added.
+# An unsafe directory fails closed (lookup = unrecorded, record = error,
+# which rolls back the remote change).
 state_lookup() { # state_lookup <name> -> prints recorded url; rc 1 when absent
   [ -f "$FLATPAK_STATE" ] || return 1
+  [ ! -L "$FLATPAK_STATE" ] || return 1
+  secure_dir "$STATE_DIR" || return 1
   awk -F'\t' -v n="$1" '$1==n {print $2; f=1; exit} END {if (!f) exit 1}' \
     "$FLATPAK_STATE" 2>/dev/null
 }
 
 state_record() { # state_record <name> <url> : atomic upsert; rc 1 on error
-  mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+  if [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; then
+    secure_dir "$STATE_DIR" || return 1
+  else
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+    secure_dir "$STATE_DIR" || return 1
+  fi
   local tmp
   tmp="$(mktemp "$STATE_DIR/.pkgmgr-state-XXXXXX")" || return 1
   {
@@ -433,6 +488,29 @@ state_record() { # state_record <name> <url> : atomic upsert; rc 1 on error
 }
 
 # ------------------------------------------------- already-registered check
+# url_token_in_file URL FILE: rc 0 when the URL appears as a COMPLETE
+# whitespace-delimited token (apt "deb ... <url> ...", pacman "Server = <url>")
+# or as a "baseurl=<url>" value (dnf .repo files).  A substring of a longer
+# URL (https://example.com/repo inside a .../repo2 line) never matches.
+url_token_in_file() {
+  awk -v u="$1" '
+    { for (i = 1; i <= NF; i++) if ($i == u || $i == "baseurl=" u) { found = 1; exit } }
+    END { exit found ? 0 : 1 }
+  ' "$2" 2>/dev/null
+}
+
+# url_in_dir URL DIR EXCLUDE: rc 0 when any file in DIR other than EXCLUDE
+# carries the url as a complete token.  grep -rlF is only the candidate
+# prefilter; the authoritative check is token-scoped per file.
+url_in_dir() {
+  local f
+  while IFS= read -r f; do
+    [ "$f" = "$3" ] && continue
+    url_token_in_file "$1" "$f" && return 0
+  done < <(grep -rlF -- "$1" "$2" 2>/dev/null)
+  return 1
+}
+
 # Prints "own" when pkgmgr's config file for this repository exists AND
 # carries the definition's url, "own-mismatch" when pkgmgr's own file
 # exists but holds a different url (server-side url edits must surface,
@@ -446,45 +524,42 @@ already_registered() {
   case "$MANAGER" in
     apt)
       if [ -f "$APT_SOURCES_DIR/pkgmgr-$NAME.list" ]; then
-        if grep -qF -- "$URL" "$APT_SOURCES_DIR/pkgmgr-$NAME.list" 2>/dev/null; then
+        if url_token_in_file "$URL" "$APT_SOURCES_DIR/pkgmgr-$NAME.list"; then
           printf 'own\n'
         else
           printf 'own-mismatch\n'
         fi
         return 0
       fi
-      if grep -rlF -- "$URL" "$APT_SOURCES_DIR" 2>/dev/null \
-          | grep -qvF "$APT_SOURCES_DIR/pkgmgr-$NAME.list" \
-        || { [ -r "$APT_MAIN_LIST" ] && grep -qF -- "$URL" "$APT_MAIN_LIST"; }; then
+      if url_in_dir "$URL" "$APT_SOURCES_DIR" "$APT_SOURCES_DIR/pkgmgr-$NAME.list" \
+        || { [ -r "$APT_MAIN_LIST" ] && url_token_in_file "$URL" "$APT_MAIN_LIST"; }; then
         printf 'foreign\n'
       fi
       ;;
     pacman)
       if [ -f "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf" ]; then
-        if grep -qF -- "$URL" "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf" 2>/dev/null; then
+        if url_token_in_file "$URL" "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf"; then
           printf 'own\n'
         else
           printf 'own-mismatch\n'
         fi
         return 0
       fi
-      if grep -rlF -- "$URL" "$PACMAN_CONF_DIR" 2>/dev/null \
-          | grep -qvF "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf" \
-        || { [ -r "$PACMAN_MAIN" ] && grep -qF -- "$URL" "$PACMAN_MAIN"; }; then
+      if url_in_dir "$URL" "$PACMAN_CONF_DIR" "$PACMAN_CONF_DIR/pkgmgr-$NAME.conf" \
+        || { [ -r "$PACMAN_MAIN" ] && url_token_in_file "$URL" "$PACMAN_MAIN"; }; then
         printf 'foreign\n'
       fi
       ;;
     dnf)
       if [ -f "$YUM_REPOS_DIR/pkgmgr-$NAME.repo" ]; then
-        if grep -qF -- "$URL" "$YUM_REPOS_DIR/pkgmgr-$NAME.repo" 2>/dev/null; then
+        if url_token_in_file "$URL" "$YUM_REPOS_DIR/pkgmgr-$NAME.repo"; then
           printf 'own\n'
         else
           printf 'own-mismatch\n'
         fi
         return 0
       fi
-      if grep -rlF -- "$URL" "$YUM_REPOS_DIR" 2>/dev/null \
-          | grep -qvF "$YUM_REPOS_DIR/pkgmgr-$NAME.repo"; then
+      if url_in_dir "$URL" "$YUM_REPOS_DIR" "$YUM_REPOS_DIR/pkgmgr-$NAME.repo"; then
         printf 'foreign\n'
       fi
       ;;
