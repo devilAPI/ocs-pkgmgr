@@ -570,6 +570,13 @@ case "$1" in
         exit 0
         ;;
     install)
+        # Fail.App gives the suite a genuinely failing action
+        case "$*" in
+            *Fail.App*)
+                printf 'Installer failed with exit code 1603\n' >&2
+                exit 1
+                ;;
+        esac
         printf 'Successfully installed\n'
         exit 0
         ;;
@@ -672,6 +679,28 @@ exit 1
     Assert-That ($r.Code -eq 0) "Reinstall of an absent package exits 0 (was $($r.Code))"
     Assert-That ($r.Calls -contains 'winget install --id Absent.App --exact --scope machine --silent --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity') 'Reinstall of an absent package runs a plain install'
     Assert-That (@($r.Calls | Where-Object { $_ -match 'uninstall' }).Count -eq 0) 'Reinstall of an absent package skips the uninstall step'
+
+    Write-Host "== runner: successful action invalidates the collector cache =="
+    # The collector caches its payload for a day; after a successful change that
+    # cache describes the pre-action machine, so the next inventory would keep
+    # reporting the old version and the package would look upgradable forever.
+    $cacheDir = Join-Path (Join-Path $fwDir 'OCSInventory') 'pkgmgr'
+    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    $cacheFile = Join-Path $cacheDir 'last-scan.json'
+    Set-Content -Path $cacheFile -Value '[]' -NoNewline
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Upgrade', '-PackageId', '7zip.7zip') -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 0) "cache invalidation: Upgrade exits 0 (was $($r.Code))"
+    Assert-That (-not (Test-Path -LiteralPath $cacheFile)) 'cache invalidation: successful Upgrade removed the cached scan'
+
+    Set-Content -Path $cacheFile -Value '[]' -NoNewline
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'UpgradeAll') -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 0) "cache invalidation: UpgradeAll exits 0 (was $($r.Code))"
+    Assert-That (-not (Test-Path -LiteralPath $cacheFile)) 'cache invalidation: UpgradeAll removed the cached scan'
+
+    Set-Content -Path $cacheFile -Value '[]' -NoNewline
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Install', '-PackageId', 'Fail.App') -CallsFile $fwCalls
+    Assert-That ($r.Code -ne 0) "cache invalidation: failing Install does not exit 0 (was $($r.Code))"
+    Assert-That (Test-Path -LiteralPath $cacheFile) 'cache invalidation: failed action keeps the cached scan'
 
     $env:PATH = $savedPath
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $fwDir

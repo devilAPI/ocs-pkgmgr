@@ -193,8 +193,31 @@ function Write-FinalMarker {
     [Console]::Error.WriteLine($bounded)
 }
 
+function Clear-CollectorCache {
+    # The brew collector caches its payload for a day; after this action that
+    # cache describes the pre-action state, so the next inventory would keep
+    # reporting the old version. Drop it instead of waiting out the TTL.
+    param([string]$Reason = 'package changed')
+    $base = if ($env:ProgramData) { $env:ProgramData } else { $env:TEMP }
+    if (-not $base) { $base = [System.IO.Path]::GetTempPath() }
+    $cacheDir = if ($env:PKG_CACHE_DIR) { $env:PKG_CACHE_DIR } else { Join-Path $base 'OCSInventory\pkgmgr' }
+    $path = Join-Path $cacheDir 'brew-last-scan.json'
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    try {
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+        Write-Log "invalidated the brew collector cache after $Reason ($path)"
+    } catch {
+        Write-Log "could not invalidate the brew collector cache ${path}: $($_.Exception.Message)" 'Warning'
+    }
+}
+
 function Finish-Action {
     param([int]$ExitCode, [string]$Message)
+    # A successful action - with or without a pending reboot - invalidates the
+    # cached scan; a reboot-only completion still changed the machine state.
+    if (($ExitCode -eq 0 -and $Message -match '^SUCCESS') -or ($ExitCode -eq 3010 -and $Message -match '^REBOOT-REQUIRED')) {
+        Clear-CollectorCache -Reason "$Mode $PackageId"
+    }
     Write-FinalMarker -Message $Message
     Close-RunnerLog
     exit $ExitCode

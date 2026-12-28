@@ -59,7 +59,7 @@ run_collector() {
 }
 
 run_runner() {
-  OUT="$(PATH="$BIN" PKG_LOG_DIR="$LOGS" PKG_REBOOT_REQUIRED_FILE="$SB/no-reboot" \
+  OUT="$(PATH="$BIN" PKG_CACHE_DIR="$CACHE" PKG_LOG_DIR="$LOGS" PKG_REBOOT_REQUIRED_FILE="$SB/no-reboot" \
     FAKE_STATE="$STATE" OCS_PKGMGR_BUILD_USER="$BUILD_USER" \
     OCS_PKGMGR_BREW_USER="$BREW_USER" bash "$RUNNER" "$@" 2>>"$ERRF")"
   RC=$?
@@ -1701,6 +1701,39 @@ PY
   pyassert "not any(r['id'] == '../bad' or r['id'] == 7 for r in rows)" "legacy cache ID [$badid] is absent from fresh output"
 done
 
+
+echo '== 43. successful runner action invalidates the stale collector cache =='
+# The collector keeps its payload for up to 24h; after a successful change the
+# cached scan describes the pre-action machine, so the next inventory would
+# keep reporting the old version. The runner must drop that file.
+new_sandbox c43success
+apt_set
+printf '[]' >"$CACHE/last-scan.json"
+run_runner -Mode Install -PackageId 7zip
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'cache invalidation: Install succeeds'; else bad "cache invalidation Install: $OUT (rc=$RC)"; fi
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'cache invalidation: successful Install removed the cached scan'; else bad 'cache invalidation: stale scan survived a successful Install'; fi
+
+new_sandbox c43upgradeall
+apt_set
+printf '[]' >"$CACHE/last-scan.json"
+run_runner -Mode UpgradeAll
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'cache invalidation: UpgradeAll succeeds'; else bad "cache invalidation UpgradeAll: $OUT (rc=$RC)"; fi
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'cache invalidation: UpgradeAll removed the cached scan'; else bad 'cache invalidation: UpgradeAll kept the stale scan'; fi
+
+new_sandbox c43failure
+apt_set
+printf '[]' >"$CACHE/last-scan.json"
+run_runner -Mode Install -PackageId no-such-package
+if [ $RC -eq 1 ]; then ok 'cache invalidation: failing Install exits 1'; else bad "cache invalidation failure exit $RC"; fi
+if [ -e "$CACHE/last-scan.json" ]; then ok 'cache invalidation: failed action keeps the cached scan'; else bad 'cache invalidation: failed action dropped the cached scan'; fi
+
+new_sandbox c43reboot
+apt_set
+printf '[]' >"$CACHE/last-scan.json"
+touch "$SB/no-reboot"
+run_runner -Mode Install -PackageId 7zip
+if [ $RC -eq 194 ]; then ok 'cache invalidation: reboot-pending action reports 194'; else bad "cache invalidation reboot exit $RC"; fi
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'cache invalidation: reboot-pending success also removed the cached scan'; else bad 'cache invalidation: reboot-pending success kept the stale scan'; fi
 
 # -------------------------------------------------------------------- summary
 echo

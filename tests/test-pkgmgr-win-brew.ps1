@@ -105,6 +105,15 @@ Assert-That ($collectorSource -match 'ConvertTo-Json -InputObject') 'collector p
 Assert-That ($collectorSource -notmatch [regex]::Escape('& $script:WslExe')) 'collector has no direct untimed wsl.exe fallback'
 Assert-That ($runnerSource -notmatch [regex]::Escape('& $script:WslExe')) 'runner has no direct untimed wsl.exe fallback'
 Assert-That ($wrapperSource -match 'winget rows come FIRST') 'wrapper documents winget-first primary-provider ordering'
+# A successful action makes the collector's cached payload (24h TTL) describe
+# the pre-action machine, so the runner must drop it - also on the
+# reboot-pending path, where the change did happen.
+Assert-That ($runnerSource -match 'function Clear-CollectorCache') 'runner has a collector-cache invalidator'
+Assert-That ($runnerSource -match [regex]::Escape('brew-last-scan.json')) 'runner invalidates the brew cache file'
+Assert-That ($runnerSource -match [regex]::Escape('$ExitCode -eq 3010')) 'runner invalidates the cache on the reboot-pending success path'
+$clearOnFailure = [regex]::Match($runnerSource, '(?s)function Finish-Action \{.*?\n\}')
+Assert-That ($clearOnFailure.Success -and $clearOnFailure.Value -match 'Clear-CollectorCache' -and
+    $clearOnFailure.Value -match '\$ExitCode -eq 0' -and $clearOnFailure.Value -match '\$ExitCode -eq 3010') 'runner invalidates the cache only for success or reboot-pending (never for a failure)'
 
 Write-Host '== parser functions and token fixtures =='
 $parserSource = Get-FunctionSource -Path $collector -Names @(

@@ -38,7 +38,11 @@ Behavior guarantees:
   **inventory is never broken**.
 - Scans are cached locally for one day; `-NoCache` forces a rescan. Winget
   uses `last-scan.json` and Brew uses `brew-last-scan.json`, so one
-  provider cannot consume the other provider's cache.
+  provider cannot consume the other provider's cache. A **runner drops that
+  cache after a successful action** (including a success that only awaits a
+  reboot); otherwise the next inventory would re-report the pre-action state
+  and the package would stay listed as upgradable until the TTL expires.
+  Failed actions leave the cache untouched.
 - Windows WSL capture uses bounded UTF-8/UTF-16LE/UTF-16BE decoding,
   including BOM-less output. Ambiguous winget scope metadata becomes
   `scope=unknown` with a warning; it does not mark winget unavailable or

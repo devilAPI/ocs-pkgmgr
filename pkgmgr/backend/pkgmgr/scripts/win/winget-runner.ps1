@@ -464,6 +464,28 @@ function Stop-ProcessTree {
     Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
 }
 
+function Clear-CollectorCache {
+    # The collector caches its payload for a day. After a successful action that
+    # cache describes the machine as it was *before* the change, so the next
+    # inventory would keep reporting the old version and the package would stay
+    # listed as upgradable. Drop it (and its in-flight temp files) instead.
+    param([string]$Reason = 'package changed')
+    $base = if ($env:ProgramData) { $env:ProgramData } else { $env:TEMP }
+    if (-not $base) { $base = [System.IO.Path]::GetTempPath() }
+    $cacheDir = if ($env:PKG_CACHE_DIR) { $env:PKG_CACHE_DIR } else { Join-Path $base 'OCSInventory\pkgmgr' }
+    foreach ($name in @('last-scan.json')) {
+        $path = Join-Path $cacheDir $name
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        try {
+            Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+            Write-Log "invalidated the collector cache after $Reason ($path)"
+        } catch {
+            # A stale cache only delays the next inventory; never fail the action.
+            Write-Log "could not invalidate the collector cache ${path}: $($_.Exception.Message)" 'Warning'
+        }
+    }
+}
+
 function Find-WingetExe {
     $exe = Get-Command winget.exe -ErrorAction SilentlyContinue |
         Select-Object -First 1 -ExpandProperty Source
@@ -1072,10 +1094,12 @@ if ($Mode -eq 'UpgradeAll' -and ($noUpdateCodes -contains $code)) {
 }
 if ($code -eq 0) {
     Write-Log 'success'
+    Clear-CollectorCache -Reason "$Mode $PackageId"
     Write-Output "SUCCESS: $comment"
     exit 0
 } elseif ($rebootCodes -contains $code) {
     Write-Log 'success, reboot required' 'Warning'
+    Clear-CollectorCache -Reason "$Mode $PackageId (reboot pending)"
     Write-ResultSummary -Summary "REBOOT-REQUIRED: $comment" -IncludeStdErr
     exit 3010
 } else {

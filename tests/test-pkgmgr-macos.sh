@@ -1014,6 +1014,75 @@ if ! brew_version_ge 1.2.3-beta 1.2.3; then ok 'brew prerelease is older than re
 if brew_version_ge 1.2.3-beta.10 1.2.3-beta.2; then ok 'brew prerelease numeric segments compare naturally'; else fail 'brew prerelease numeric comparison failed'; fi
 if brew_version_ge 1.2.3_1 1.2.3 && brew_version_ge 1.2.3 1.2.3.0; then ok 'brew revisions and trailing zero segments compare correctly'; else fail 'brew revision comparison failed'; fi
 
+
+# ========================================================================
+echo "== 20. runner invalidates the stale collector cache after success =="
+T20="$WORK/cache-invalidate"
+FB20="$T20/bin"
+make_fake_brew "$FB20"
+mkdir -p "$T20/logs"
+: >"$T20/calls"
+# the collector caches its payload for up to 24h; a successful action must
+# drop that file or the next inventory re-reports the pre-action state
+printf '[]' >"$T20/last-scan.json"
+touch -d '2020-01-01 00:00:00' "$T20/last-scan.json" 2>/dev/null || true
+RUNNER_ARGS="-Mode Install -PackageId wget"
+run_runner "$T20/out.txt" \
+    "PATH=$FB20:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T20/logs" \
+    "PKG_CACHE_DIR=$T20/last-scan.json" \
+    "FAKE_BREW_CALLS=$T20/calls" \
+    "FAKE_BREW_LIST=vim 9.1"
+check "cache invalidation: runner Install exits 0" $? "$(cat "$T20/out.txt")"
+if [ ! -e "$T20/last-scan.json" ]; then
+    ok 'cache invalidation: successful action removed the cached scan'
+else
+    fail 'cache invalidation: stale scan survived a successful action'
+fi
+# a directory-valued PKG_CACHE_DIR (the Linux convention) is honoured too
+mkdir -p "$T20/dircache"
+printf '[]' >"$T20/dircache/last-scan.json"
+RUNNER_ARGS="-Mode Install -PackageId wget"
+run_runner "$T20/out2.txt" \
+    "PATH=$FB20:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T20/logs" \
+    "PKG_CACHE_DIR=$T20/dircache" \
+    "FAKE_BREW_CALLS=$T20/calls" \
+    "FAKE_BREW_LIST=vim 9.1"
+if [ ! -e "$T20/dircache/last-scan.json" ]; then
+    ok 'cache invalidation: directory-valued cache dir is honoured'
+else
+    fail 'cache invalidation: directory-valued cache dir was not invalidated'
+fi
+# a failed action must NOT drop the cache (the machine did not change)
+printf '[]' >"$T20/keep-scan.json"
+RUNNER_ARGS="-Mode Install -PackageId broken"
+run_runner "$T20/out3.txt" \
+    "PATH=$FB20:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T20/logs" \
+    "PKG_CACHE_DIR=$T20/keep-scan.json" \
+    "FAKE_BREW_CALLS=$T20/calls" \
+    "FAKE_BREW_INSTALL_FAIL=broken"
+if [ -e "$T20/keep-scan.json" ]; then
+    ok 'cache invalidation: failed action keeps the cached scan'
+else
+    fail 'cache invalidation: failed action dropped the cached scan'
+fi
+# UpgradeAll success path invalidates as well
+printf '[]' >"$T20/all-scan.json"
+RUNNER_ARGS="-Mode UpgradeAll"
+run_runner "$T20/out4.txt" \
+    "PATH=$FB20:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T20/logs" \
+    "PKG_CACHE_DIR=$T20/all-scan.json" \
+    "FAKE_BREW_CALLS=$T20/calls" \
+    "FAKE_BREW_OUTDATED=wget 9.1 9.2"
+if [ ! -e "$T20/all-scan.json" ]; then
+    ok 'cache invalidation: UpgradeAll removed the cached scan'
+else
+    fail 'cache invalidation: UpgradeAll kept the stale cached scan'
+fi
+
 # ========================================================================
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then

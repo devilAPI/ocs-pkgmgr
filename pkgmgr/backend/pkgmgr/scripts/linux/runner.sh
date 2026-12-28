@@ -207,6 +207,21 @@ finish_failure() {
   exit "$code"
 }
 
+# The collector caches its payload for up to 24h; after a successful change
+# that cache describes the machine as it was before, so the next inventory
+# would keep reporting the old version. Drop it instead of waiting out the TTL.
+invalidate_collector_cache() {
+  _dir="${PKG_CACHE_DIR:-${CACHE_DIR:-/var/lib/ocs-pkgmgr}}"
+  _file="$_dir/last-scan.json"
+  if [ -f "$_file" ] && [ ! -L "$_file" ]; then
+    if rm -f "$_file" 2>/dev/null; then
+      log "invalidated the collector cache after $1 ($_file)"
+    else
+      log "warning: could not invalidate the collector cache $_file"
+    fi
+  fi
+}
+
 # Every execution is bounded.  coreutils timeout gets a kill-after grace
 # period; the fallback uses a private watchdog directory and kills/reaps the
 # complete process group.  There is intentionally no direct, untimed fallback.
@@ -1483,10 +1498,12 @@ if [ "$MODE_LC" = "upgradeall" ]; then
   fi
   if [ "$UA_REBOOT" -eq 1 ]; then
     log "UpgradeAll: success, reboot required ($UA_REBOOT_MSG)"
+    invalidate_collector_cache "${MODE_LC} ${PACKAGE_ID:-UpgradeAll}"
     emit_result_summary "REBOOT-REQUIRED: $UA_REBOOT_MSG"
     exit 3010
   fi
   log "UpgradeAll: success for $UA_RUNNING"
+  invalidate_collector_cache "${MODE_LC} ${PACKAGE_ID:-UpgradeAll}"
   printf 'SUCCESS: %s UpgradeAll completed\n' "$UA_RUNNING"
   exit 0
 elif [ "$MODE_LC" = "uninstall" ]; then
@@ -1583,11 +1600,13 @@ fi
 
 if reboot_needed; then
   log "success, reboot required ($REBOOT_MSG)"
+  invalidate_collector_cache "${MODE_LC} ${PACKAGE_ID:-UpgradeAll}"
   emit_result_summary "REBOOT-REQUIRED: $REBOOT_MSG"
   exit 3010
 fi
 
 log "success"
+invalidate_collector_cache "${MODE_LC} ${PACKAGE_ID:-UpgradeAll}"
 if [ "$MODE_LC" = "upgradeall" ]; then
   printf 'SUCCESS: %s UpgradeAll completed\n' "$RESOLVED"
 else

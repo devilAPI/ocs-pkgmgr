@@ -834,6 +834,22 @@ esac
 
 # --------------------------------------------------------------- summary ----
 if [ "$rc" -eq 0 ]; then
+    # The collector caches its payload for up to 24h; after a successful change
+    # it describes the machine as it was before, so the next inventory would
+    # keep reporting the old version. Drop it instead of waiting out the TTL -
+    # also on the reboot-pending path, where the change did happen.
+    _cache="${PKG_CACHE_DIR:-/var/tmp/ocs-pkgmgr/last-scan.json}"
+    # PKG_CACHE_DIR may name the cache file or its directory (see the collector)
+    if [ -d "$_cache" ]; then
+        _cache="$_cache/last-scan.json"
+    fi
+    if [ -f "$_cache" ] && [ ! -L "$_cache" ]; then
+        if rm -f "$_cache" 2>/dev/null; then
+            log "invalidated the collector cache after $MODE_L ${PACKAGE_ID:-UpgradeAll} ($_cache)"
+        else
+            log "warning: could not invalidate the collector cache $_cache"
+        fi
+    fi
     # the brew output must STATE that a reboot is required - a mere
     # occurrence of the word "reboot" (release notes chatter etc.) is
     # not a reboot signal
