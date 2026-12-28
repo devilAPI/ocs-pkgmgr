@@ -541,8 +541,8 @@ else
   bad 'rollback does not disable the ERR trap'
 fi
 if grep -q 'rm -rf "\$BACKUP_DIR"' "$INSTALL"; then bad 'backup still deleted somewhere'; else ok 'backup is never rm -rf"d (preserved after success)'; fi
-if grep -q 'inst.fields' "$INSTALL" && grep -q 'reverse(cand)' "$INSTALL"; then
-  ok 'smoke checks instantiate serializers and reverse() real routes'
+if grep -q 'inst.fields' "$INSTALL" && grep -q 'reverse(c' "$INSTALL" && grep -q 'kwargs={"pk": 1}' "$INSTALL"; then
+  ok 'smoke checks instantiate serializers and reverse() real routes (incl. detail pk)'
 else
   bad 'smoke checks too weak (no instantiation/reverse)'
 fi

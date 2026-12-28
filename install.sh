@@ -711,16 +711,25 @@ for n in sorted(required):
         continue
     outcome = "missing"
     for cand in (n, "pkgmgr:" + n):
-        try:
-            reverse(cand)
-            outcome = "ok"
+        # Detail and detail-action routes need a primary key to reverse;
+        # a bare reverse() failing only for that reason is NOT a missing
+        # route. Try bare first, then with a dummy pk (kwargs and args).
+        for attempt in (lambda c: reverse(c),
+                        lambda c: reverse(c, kwargs={"pk": 1}),
+                        lambda c: reverse(c, args=[1])):
+            try:
+                attempt(cand)
+                outcome = "ok"
+                break
+            except NoReverseMatch:
+                continue
+            except Exception as exc:
+                # fail-closed: a real error is NOT a successful reverse
+                outcome = "error: %s: %s" % (type(exc).__name__, exc)
+                break
+        if outcome == "ok":
             break
-        except NoReverseMatch:
-            outcome = "missing"
-            continue
-        except Exception as exc:
-            # fail-closed: a real error is NOT a successful reverse
-            outcome = "error: %s: %s" % (type(exc).__name__, exc)
+        if outcome.startswith("error:"):
             break
     if outcome != "ok":
         problems.append(n + " (" + outcome + ")")
