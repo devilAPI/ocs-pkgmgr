@@ -107,13 +107,21 @@ function ConvertTo-AclSid {
     # Resolve an IdentityReference or owner to its locale-independent SID
     # string. Localized group names ("VORDEFINIERT\Administratoren",
     # "BUILTIN\Users", ...) differ per Windows language and must never be
-    # matched as text; untranslatable references fall back to raw text.
+    # matched as text. Get-Acl can return the Owner (and references) as a
+    # PLAIN STRING on some hosts, where .Translate() does not exist - those
+    # are re-resolved through NTAccount. Untranslatable references fall
+    # back to raw text (and fail the caller's SID checks, never a name match).
     param($Reference)
     try {
         if ($Reference -is [Security.Principal.SecurityIdentifier]) {
             return "$Reference"
         }
-        return "$($Reference.Translate([Security.Principal.SecurityIdentifier]))"
+        if ($Reference -is [System.Security.Principal.NTAccount]) {
+            return "$($Reference.Translate([Security.Principal.SecurityIdentifier]))"
+        }
+        # plain string (Get-Acl owner on some hosts / test environments)
+        $account = New-Object System.Security.Principal.NTAccount("$Reference")
+        return "$($account.Translate([Security.Principal.SecurityIdentifier]))"
     } catch {
         return "$Reference"
     }
