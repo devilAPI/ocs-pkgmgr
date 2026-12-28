@@ -76,12 +76,14 @@ STOP_SERVICES=""
 TIMEOUT_SECONDS=1800
 LOG_RETENTION_DAYS=30
 LOG_DIR="${PKG_LOG_DIR:-/var/tmp/ocs-pkgmgr/logs}"
+UPGRADE_POLICY_FILE=""
 
 usage() {
     printf '%s\n' \
         'usage: brew-runner.sh -Mode Install|Upgrade|UpgradeAll|Uninstall|Reinstall [-PackageId <id>]' \
         '                      [-StopServices <svc1,svc2>]' \
         '                      [-TimeoutSeconds 1800] [-LogRetentionDays 30]' \
+        '                      [-UpgradePolicyFile <path>]' \
         >&2
 }
 
@@ -90,18 +92,19 @@ while [ $# -gt 0 ]; do
     shift
     val=""
     case "$key" in
-        -Mode|-PackageId|-StopServices|-TimeoutSeconds|-LogRetentionDays)
+        -Mode|-PackageId|-StopServices|-TimeoutSeconds|-LogRetentionDays|-UpgradePolicyFile)
             if [ $# -gt 0 ]; then val="$1"; shift; fi
             ;;
     esac
     case "$key" in
-        -Mode)             MODE="$val" ;;
-        -PackageId)        PACKAGE_ID="$val" ;;
-        -StopServices)     STOP_SERVICES="$val" ;;
-        -TimeoutSeconds)   TIMEOUT_SECONDS="$val" ;;
-        -LogRetentionDays) LOG_RETENTION_DAYS="$val" ;;
-        -h|--help)         usage; exit 0 ;;
-        *)                 : ;;
+        -Mode)              MODE="$val" ;;
+        -PackageId)         PACKAGE_ID="$val" ;;
+        -StopServices)      STOP_SERVICES="$val" ;;
+        -TimeoutSeconds)    TIMEOUT_SECONDS="$val" ;;
+        -LogRetentionDays)  LOG_RETENTION_DAYS="$val" ;;
+        -UpgradePolicyFile) UPGRADE_POLICY_FILE="$val" ;;
+        -h|--help)          usage; exit 0 ;;
+        *)                  : ;;
     esac
 done
 
@@ -303,6 +306,9 @@ if [ -z "$TMP_DIR" ] || [ ! -d "$TMP_DIR" ] || ! secure_dir "$TMP_DIR"; then
     finish_failure 1 1
 fi
 cleanup() {
+    # Release every blacklist pin this run created before the temp dir (and
+    # the timeout helper it may need) disappears.
+    release_exclusions 2>/dev/null || true
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -652,6 +658,127 @@ if [ "$rc" -ne 0 ]; then
     finish_failure "$rc" 1
 fi
 
+# --------------------------------------------- UpgradeAll blacklist --------
+# The staged policy file lists formula/cask names which must never be upgraded
+# (settings "UpgradeAll blacklist").  brew can pin formulae, so they are pinned
+# for the duration of this action and unpinned again on exit - also on
+# failure.  Casks cannot be pinned; a blacklisted cask refuses the upgrade
+# instead of being upgraded silently.
+BLACKLIST_IDS="$TMP_DIR/blacklist.ids"
+PINS_ADDED="$TMP_DIR/pins.added"
+: >"$BLACKLIST_IDS"
+: >"$PINS_ADDED"
+POLICY_ERROR=""
+
+policy_load() {
+    [ -n "$UPGRADE_POLICY_FILE" ] || return 0
+    case "$UPGRADE_POLICY_FILE" in
+        /*) ;;
+        *) POLICY_ERROR="policy file path is not absolute"; return 1 ;;
+    esac
+    case "$UPGRADE_POLICY_FILE" in
+        *..*) POLICY_ERROR="policy file path contains .."; return 1 ;;
+    esac
+    if [ -L "$UPGRADE_POLICY_FILE" ] || [ ! -f "$UPGRADE_POLICY_FILE" ]; then
+        POLICY_ERROR="policy file is not a regular file: $UPGRADE_POLICY_FILE"
+        return 1
+    fi
+    if [ ! -r "$UPGRADE_POLICY_FILE" ]; then
+        POLICY_ERROR="policy file is unreadable: $UPGRADE_POLICY_FILE"
+        return 1
+    fi
+    # one identifier per line; strip CR and surrounding whitespace
+    tr -d '\r' <"$UPGRADE_POLICY_FILE" 2>/dev/null | while IFS= read -r line; do
+        line=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        [ -n "$line" ] || continue
+        printf '%s\n' "$line"
+    done >"$BLACKLIST_IDS"
+    log "policy: $(wc -l <"$BLACKLIST_IDS" | tr -d ' ') blacklisted package id(s) from $UPGRADE_POLICY_FILE"
+    return 0
+}
+
+policy_count() { wc -l <"$BLACKLIST_IDS" | tr -d ' '; }
+
+# is_formula <id>: 0 when brew has that formula installed
+is_formula() {
+    run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" list --versions "$1"
+    local rc=$?
+    log_brew_output "$BREW_OUT"
+    log_brew_output "$BREW_ERR"
+    [ "$rc" -eq 0 ] || return 1
+    awk -v id="$1" '$1 == id { found = 1; exit } END { exit found ? 0 : 1 }' "$BREW_OUT"
+}
+
+# is_cask <id>: 0 when brew has that cask installed
+is_cask() {
+    run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" list --cask --versions "$1"
+    local rc=$?
+    log_brew_output "$BREW_OUT"
+    log_brew_output "$BREW_ERR"
+    [ "$rc" -eq 0 ] || return 1
+    awk -v id="$1" '$1 == id { found = 1; exit } END { exit found ? 0 : 1 }' "$BREW_OUT"
+}
+
+apply_exclusions() {
+    [ "$(policy_count)" -gt 0 ] || return 0
+    local pinned_file="$TMP_DIR/pinned.now" id
+    run_brew "$TIMEOUT_SECONDS" "$pinned_file" "$BREW_ERR" list --pinned
+    log_brew_output "$pinned_file"
+    log_brew_output "$BREW_ERR"
+    while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        if is_cask "$id"; then
+            log "blacklist: brew cask '$id' cannot be pinned - refusing the brew upgrade"
+            return 1
+        fi
+        if ! is_formula "$id"; then
+            log "blacklist: '$id' is not an installed formula - nothing to protect"
+            continue
+        fi
+        if awk -v id="$id" '$1 == id { found = 1; exit } END { exit found ? 0 : 1 }' "$pinned_file"; then
+            log "blacklist: formula '$id' is already pinned - leaving that pin in place"
+            continue
+        fi
+        run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" pin "$id"
+        if [ $? -ne 0 ]; then
+            log_brew_output "$BREW_OUT"
+            log_brew_output "$BREW_ERR"
+            log "blacklist: brew pin '$id' failed - refusing the brew upgrade"
+            return 1
+        fi
+        log "blacklist: pinned formula '$id' for this action"
+        printf '%s\n' "$id" >>"$PINS_ADDED"
+    done <"$BLACKLIST_IDS"
+    return 0
+}
+
+release_exclusions() {
+    local id
+    [ -s "$PINS_ADDED" ] || return 0
+    while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        if run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" unpin "$id"; then
+            log "blacklist: unpinned formula '$id'"
+        else
+            log_brew_output "$BREW_OUT"
+            log_brew_output "$BREW_ERR"
+            log "blacklist: warning - could not unpin '$id'; run 'brew unpin $id' manually"
+        fi
+    done <"$PINS_ADDED"
+    : >"$PINS_ADDED"
+}
+
+# A policy file that cannot be read must fail closed: without it a blacklisted
+# package could be upgraded.
+if [ -n "$UPGRADE_POLICY_FILE" ]; then
+    if [ "$MODE_L" != "upgradeall" ]; then
+        log "ignoring -UpgradePolicyFile for mode $MODE_L (UpgradeAll only)"
+    elif ! policy_load; then
+        log "policy: $POLICY_ERROR"
+        finish_failure 1 1
+    fi
+fi
+
 # ---------------------------------------------- idempotency pre-checks ----
 IS_CASK=0
 INSTALLED_VER=""
@@ -763,6 +890,10 @@ case "$MODE_L" in
         fi
         ;;
     upgradeall)
+        # Blacklisted formulae must be pinned before brew touches anything.
+        if ! apply_exclusions; then
+            finish_failure 1 1
+        fi
         # brew update is guarded: a failure here is NOT fatal
         run_brew "$TIMEOUT_SECONDS" "$BREW_OUT" "$BREW_ERR" update
         rcu=$?
@@ -775,6 +906,7 @@ case "$MODE_L" in
         rc=$?
         log_brew_output "$BREW_OUT"
         log_brew_output "$BREW_ERR"
+        release_exclusions
         ;;
     uninstall)
         if [ "$IS_CASK" -eq 1 ]; then

@@ -88,3 +88,45 @@ def validate_process_name(value):
             "containing only letters, digits and . _ -, with no leading -, ~ or ."
         )
     return value
+
+# ---------------------------------------------------------------- blacklist --
+# The UpgradeAll blacklist holds package identifiers which the runners must
+# exclude with each provider's native pin/hold/mask mechanism.  Entries go
+# into a staged policy file, never onto a command line, so this limit bounds
+# the number of provider calls per action rather than the command length.
+UPGRADE_BLACKLIST_MAX_ENTRIES = 200
+
+
+def normalize_upgrade_blacklist(value):
+    """Return a de-duplicated, sorted blacklist or raise :class:`ValueError`.
+
+    Entries must be ordinary package identifiers (the same contract as a job's
+    package id) because they are handed to provider commands.  Order is not
+    significant; the runner treats the list as a set.
+    """
+
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("upgrade blacklist must be a list of package identifiers")
+    seen = {}
+    for entry in value:
+        if not isinstance(entry, str):
+            raise ValueError("every blacklist entry must be a string package identifier")
+        token = entry.strip()
+        if not token:
+            raise ValueError("blacklist entries must not be empty")
+        if token.casefold() in seen:
+            continue
+        if not is_safe_token(token, PACKAGE_ID_MAX_LENGTH):
+            raise ValueError(
+                f"blacklist entry {token[:60]!r} is not a safe package identifier "
+                "(255 chars max; no spaces, paths, quotes or leading -, ~, / or @ "
+                "unless the exact @scope/package form)"
+            )
+        seen[token.casefold()] = token
+    if len(seen) > UPGRADE_BLACKLIST_MAX_ENTRIES:
+        raise ValueError(
+            f"upgrade blacklist holds at most {UPGRADE_BLACKLIST_MAX_ENTRIES} entries"
+        )
+    return sorted(seen.values(), key=str.casefold)

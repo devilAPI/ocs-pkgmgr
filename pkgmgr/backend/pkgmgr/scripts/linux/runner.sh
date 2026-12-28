@@ -8,7 +8,16 @@
 #             [-PackageId <id>]
 #             [-Manager <apt|pacman|flatpak|snap|dnf|pkg|brew>]
 #             [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]
-#             [-LogRetentionDays 30]
+#             [-LogRetentionDays 30] [-UpgradePolicyFile <path>]
+#
+# An UpgradeAll job may name a policy file holding one package identifier per
+# line: those packages must never be upgraded.  The runner enforces that with
+# each provider's native exclusion mechanism - apt-mark hold, pacman
+# --ignore, flatpak mask, snap refresh --hold, dnf versionlock and brew pin -
+# for the duration of the action, and releases every lock it created
+# afterwards (also when the action fails).  A provider without a working
+# exclusion mechanism refuses its upgrade instead of silently upgrading an
+# excluded package.
 #
 # A final single-line summary is printed on stdout (the only stdout write):
 #   "SUCCESS: ..." / "ALREADY-SATISFIED: <id>" / "ALREADY-UP-TO-DATE" /
@@ -83,6 +92,7 @@ MANAGER_ARG=""
 STOP_SERVICES=""
 TIMEOUT_SECONDS=1800
 RETENTION_DAYS=30
+UPGRADE_POLICY_FILE=""
 REBOOT_FILE="${PKG_REBOOT_REQUIRED_FILE:-/var/run/reboot-required}"
 
 usage() {
@@ -90,7 +100,8 @@ usage() {
     'usage: runner.sh -Mode Install|Upgrade|UpgradeAll|Uninstall|Reinstall [-PackageId <id>]' \
     '                [-Manager <apt|pacman|flatpak|snap|dnf|pkg|brew>]' \
     '                [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]' \
-    '                [-LogRetentionDays 30]' >&2
+    '                [-LogRetentionDays 30]' \
+    '                [-UpgradePolicyFile <path>]' >&2
 }
 
 # ------------------------------------------------------------- argument parse
@@ -99,7 +110,7 @@ while [ $# -gt 0 ]; do
   shift
   val=""
   case "$key" in
-    -Mode|-PackageId|-Manager|-StopServices|-TimeoutSeconds|-LogRetentionDays)
+    -Mode|-PackageId|-Manager|-StopServices|-TimeoutSeconds|-LogRetentionDays|-UpgradePolicyFile)
       if [ $# -gt 0 ]; then val=$1; shift; fi
       ;;
   esac
@@ -110,6 +121,7 @@ while [ $# -gt 0 ]; do
     -StopServices) STOP_SERVICES=$val ;;
     -TimeoutSeconds) TIMEOUT_SECONDS=$val ;;
     -LogRetentionDays) RETENTION_DAYS=$val ;;
+    -UpgradePolicyFile) UPGRADE_POLICY_FILE=$val ;;
     -h|--help) usage; exit 0 ;;
     *) : ;;
   esac
@@ -242,6 +254,9 @@ else
 fi
 
 cleanup_runner() {
+  # Release every blacklist lock this run created before the temp dir (and the
+  # timeout helper it may need) disappears.
+  release_exclusions 2>/dev/null || true
   [ -z "$RUN_TMP_DIR" ] || rm -rf "$RUN_TMP_DIR" 2>/dev/null
 }
 trap cleanup_runner EXIT
@@ -1228,6 +1243,202 @@ run_operation() { # Install / Upgrade of PACKAGE_ID with RESOLVED manager
   return $rc
 }
 
+# --------------------------------------------------- UpgradeAll blacklist ----
+# The staged policy file lists package identifiers which must never be
+# upgraded (settings "UpgradeAll blacklist").  Enforcement uses the provider's
+# own exclusion mechanism for the duration of this action; everything this run
+# locked is released again on exit, including on failure.
+BLACKLIST=()
+LOCKED=()             # "<manager>|<id>" locks created by this run
+PACMAN_IGNORE_ARGS=() # pacman has no lock: --ignore travels on the command
+POLICY_ERROR=""
+
+policy_load() {
+  [ -n "$UPGRADE_POLICY_FILE" ] || return 0
+  case "$UPGRADE_POLICY_FILE" in
+    /*) ;;
+    *) POLICY_ERROR="policy file path is not absolute"; return 1 ;;
+  esac
+  case "$UPGRADE_POLICY_FILE" in
+    *..*) POLICY_ERROR="policy file path contains .."; return 1 ;;
+  esac
+  if [ -L "$UPGRADE_POLICY_FILE" ] || [ ! -f "$UPGRADE_POLICY_FILE" ]; then
+    POLICY_ERROR="policy file is not a regular file: $UPGRADE_POLICY_FILE"
+    return 1
+  fi
+  local content line
+  content=$(cat "$UPGRADE_POLICY_FILE" 2>/dev/null) || {
+    POLICY_ERROR="policy file is unreadable: $UPGRADE_POLICY_FILE"
+    return 1
+  }
+  if [ "${#content}" -gt 65536 ]; then
+    POLICY_ERROR="policy file is larger than 64 KiB"
+    return 1
+  fi
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [ -n "$line" ] || continue
+    BLACKLIST+=("$line")
+  done <<<"$content"
+  log "policy: ${#BLACKLIST[@]} blacklisted package id(s) from $UPGRADE_POLICY_FILE"
+  return 0
+}
+
+blacklist_empty() { [ "${#BLACKLIST[@]}" -eq 0 ]; }
+
+policy_ids_for() { # policy_ids_for <manager>: ids this provider actually has
+  local m=$1 id
+  for id in ${BLACKLIST[@]+"${BLACKLIST[@]}"}; do
+    if is_installed "$m" "$id" >/dev/null 2>&1; then
+      printf '%s\n' "$id"
+    fi
+  done
+}
+
+lock_add() { LOCKED+=("$1|$2"); }
+
+list_has() { # list_has <id> <multiline list>
+  local want=$1
+  printf '%s\n' "$2" | awk -v id="$want" '
+    { line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) }
+    line == id { found = 1; exit }
+    END { exit found ? 0 : 1 }'
+}
+
+apply_exclusions() { # apply_exclusions <manager>: 0 protected, 1 refuse upgrade
+  local m=$1 id pre
+  blacklist_empty && return 0
+  case "$m" in
+    apt)
+      pre=$(tmo 60 apt-mark showhold 2>/dev/null)
+      for id in $(policy_ids_for apt); do
+        if list_has "$id" "$pre"; then
+          log "blacklist: apt package $id is already held - leaving that hold in place"
+          continue
+        fi
+        if ! tmo 120 apt-mark hold "$id" >/dev/null 2>&1; then
+          log "blacklist: apt-mark hold $id failed - refusing the apt upgrade"
+          return 1
+        fi
+        log "blacklist: apt-mark hold $id (released after this action)"
+        lock_add apt "$id"
+      done
+      ;;
+    pacman)
+      # pacman keeps no lock file; --ignore on the upgrade line is the
+      # provider's documented exclusion and leaves no trace behind.
+      local ignore=""
+      for id in $(policy_ids_for pacman); do
+        if [ -n "$ignore" ]; then ignore="$ignore,$id"; else ignore=$id; fi
+      done
+      if [ -n "$ignore" ]; then
+        PACMAN_IGNORE_ARGS=(--ignore "$ignore")
+        log "blacklist: pacman --ignore $ignore"
+      fi
+      ;;
+    flatpak)
+      pre=$(tmo 60 flatpak mask 2>/dev/null)
+      for id in $(policy_ids_for flatpak); do
+        if list_has "$id" "$pre"; then
+          log "blacklist: flatpak $id is already masked - leaving that mask in place"
+          continue
+        fi
+        if ! tmo 120 flatpak mask "$id" >/dev/null 2>&1; then
+          log "blacklist: flatpak mask $id failed - refusing the flatpak update"
+          return 1
+        fi
+        log "blacklist: flatpak mask $id (unmasked after this action)"
+        lock_add flatpak "$id"
+      done
+      ;;
+    snap)
+      for id in $(policy_ids_for snap); do
+        if ! tmo 120 snap refresh --hold="$id" >/dev/null 2>&1; then
+          log "blacklist: snap hold for $id is unsupported on this snapd - refusing the snap refresh"
+          return 1
+        fi
+        log "blacklist: snap refresh --hold=$id (released after this action)"
+        lock_add snap "$id"
+      done
+      ;;
+    dnf)
+      if ! tmo 60 dnf -q versionlock list >/dev/null 2>&1; then
+        if [ -n "$(policy_ids_for dnf)" ]; then
+          log "blacklist: the dnf versionlock plugin is missing - refusing the dnf upgrade"
+          return 1
+        fi
+        return 0
+      fi
+      pre=$(tmo 60 dnf -q versionlock list 2>/dev/null)
+      for id in $(policy_ids_for dnf); do
+        if printf '%s\n' "$pre" | grep -q -- "$id"; then
+          log "blacklist: dnf $id is already versionlocked - leaving that lock in place"
+          continue
+        fi
+        if ! tmo 120 dnf -q versionlock add "$id" >/dev/null 2>&1; then
+          log "blacklist: dnf versionlock add $id failed - refusing the dnf upgrade"
+          return 1
+        fi
+        log "blacklist: dnf versionlock add $id (released after this action)"
+        lock_add dnf "$id"
+      done
+      ;;
+    pkg)
+      for id in $(policy_ids_for pkg); do
+        log "blacklist: FreeBSD pkg offers no per-package exclusion; $id cannot be protected - refusing the pkg upgrade"
+        return 1
+      done
+      ;;
+    brew)
+      pre=$(brew_op list --pinned 2>/dev/null || true)
+      local casks
+      casks=$(brew_op list --cask 2>/dev/null || true)
+      for id in $(policy_ids_for brew); do
+        if list_has "$id" "$casks"; then
+          log "blacklist: brew cask $id cannot be pinned - refusing the brew upgrade"
+          return 1
+        fi
+        if list_has "$id" "$pre"; then
+          log "blacklist: brew formula $id is already pinned - leaving that pin in place"
+          continue
+        fi
+        if ! brew_op pin "$id" >/dev/null 2>&1; then
+          log "blacklist: brew pin $id failed - refusing the brew upgrade"
+          return 1
+        fi
+        log "blacklist: brew pin $id (unpinned after this action)"
+        lock_add brew "$id"
+      done
+      ;;
+  esac
+  return 0
+}
+
+release_exclusions() {
+  local entry m id
+  [ "${#LOCKED[@]}" -gt 0 ] || return 0
+  for entry in "${LOCKED[@]}"; do
+    m=${entry%%|*}
+    id=${entry#*|}
+    case "$m" in
+      apt) tmo 120 apt-mark unhold "$id" >/dev/null 2>&1 ;;
+      flatpak) tmo 120 flatpak unmask "$id" >/dev/null 2>&1 ;;
+      snap) tmo 120 snap refresh --unhold="$id" >/dev/null 2>&1 ;;
+      dnf) tmo 120 dnf -q versionlock delete "$id" >/dev/null 2>&1 ;;
+      brew) brew_op unpin "$id" >/dev/null 2>&1 ;;
+    esac
+    if [ $? -eq 0 ]; then
+      log "blacklist: released the $m lock on $id"
+    else
+      log "blacklist: warning - could not release the $m lock on $id; remove it manually"
+    fi
+  done
+  LOCKED=()
+  PACMAN_IGNORE_ARGS=()
+}
+
 run_upgrade_all() { # UpgradeAll with RESOLVED manager
   local rc=0 rcu
   case "$RESOLVED" in
@@ -1236,7 +1447,7 @@ run_upgrade_all() { # UpgradeAll with RESOLVED manager
       DEBIAN_FRONTEND=noninteractive op apt-get -y --no-remove upgrade "${APT_DPKG_OPTS[@]}"
       rc=$?
       ;;
-    pacman) op pacman -Syu --noconfirm; rc=$? ;;
+    pacman) op pacman -Syu --noconfirm "${PACMAN_IGNORE_ARGS[@]}"; rc=$? ;;
     flatpak) op flatpak update -y --noninteractive; rc=$? ;;
     snap) op snap refresh; rc=$? ;;
     dnf) op dnf -y upgrade; rc=$? ;;
@@ -1398,6 +1609,18 @@ reboot_needed() {
 
 # ---------------------------------------------------------------------- main
 
+# The UpgradeAll blacklist only applies to UpgradeAll.  A policy file that
+# cannot be read must fail closed: without it a blacklisted package could be
+# upgraded.
+if [ -n "$UPGRADE_POLICY_FILE" ]; then
+  if [ "$MODE_LC" != "upgradeall" ]; then
+    log "ignoring -UpgradePolicyFile for mode $MODE_LC (UpgradeAll only)"
+  elif ! policy_load; then
+    log "policy: $POLICY_ERROR"
+    finish_failure 1 1
+  fi
+fi
+
 if [ "$MODE_LC" = "upgradeall" ]; then
   UA_MANAGERS=()
   if [ -n "$MANAGER_ARG" ]; then
@@ -1473,8 +1696,15 @@ if [ "$MODE_LC" = "upgradeall" ]; then
   for UA_M in "${UA_PENDING[@]}"; do
     RESOLVED=$UA_M
     log "UpgradeAll: running $UA_M"
+    if ! apply_exclusions "$UA_M"; then
+      UA_FAILED=1
+      [ "$UA_FAIL_CODE" -ne 0 ] || UA_FAIL_CODE=1
+      log "UpgradeAll: $UA_M skipped - blacklisted packages cannot be protected"
+      continue
+    fi
     run_upgrade_all
     UA_RC=$?
+    release_exclusions
     if [ "$UA_RC" -ne 0 ]; then
       UA_FAILED=1
       [ "$UA_FAIL_CODE" -ne 0 ] || UA_FAIL_CODE=$UA_RC

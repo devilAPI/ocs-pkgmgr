@@ -25,7 +25,10 @@ INTEGRATION CONTRACT (backend integration is intentionally not done here)
 MODES
   Install      brew install '<id>'; on "No available formula" retry --cask
   Upgrade      brew upgrade '<id>' (installed casks use --cask)
-  UpgradeAll   guarded brew update, then brew upgrade --greedy
+  UpgradeAll   guarded brew update, then brew upgrade --greedy; blacklisted
+               formulae (-UpgradePolicyFile) are pinned for the run and
+               unpinned afterwards. A blacklisted cask, or a pin that cannot
+               be applied, refuses the upgrade instead of upgrading it.
   Uninstall    brew uninstall '<id>' (installed casks use --cask + retry)
   Reinstall    native brew reinstall '<id>' (casks use --cask + retry); an
                absent package degrades to a plain install. A failed reinstall
@@ -100,7 +103,11 @@ param(
     [ValidateRange(1, 3650)]
     [int]$LogRetentionDays = 30,
 
-    [string]$LogDir = ''
+    [string]$LogDir = '',
+
+    # Staged UpgradeAll policy: one blacklisted package id per line.  Those
+    # formulae are pinned for the duration of the action.
+    [string]$UpgradePolicyFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -495,6 +502,104 @@ function Get-BrewInstalledState {
     }
 }
 
+function Get-UpgradeBlacklist {
+    # One package id per line.  An unreadable policy file must fail closed.
+    param([string]$Path)
+    if (-not $Path) { return @() }
+    if ($Path -notmatch '^[A-Za-z]:\\' -and $Path -notmatch '^/') {
+        throw "policy file path is not absolute: $Path"
+    }
+    if ($Path -match '\.\.') { throw "policy file path contains ..: $Path" }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "policy file is not a regular file: $Path"
+    }
+    if ($item.Length -gt 65536) { throw "policy file is larger than 64 KiB: $Path" }
+    $ids = @()
+    foreach ($line in [System.IO.File]::ReadAllLines($item.FullName)) {
+        $token = $line.Trim()
+        if (-not $token) { continue }
+        $ids += $token
+    }
+    return $ids
+}
+
+function Test-BrewInstalled {
+    # Test-BrewInstalled <id> <cask>: returns the raw capture for the listing
+    param([string]$Id, [switch]$Cask)
+    $quoted = ConvertTo-ShellQuotedToken $Id
+    $args = if ($Cask) { "list --cask --versions $quoted" } else { "list --versions $quoted" }
+    return Invoke-BrewCapture -BrewArguments $args -TimeoutSec $TimeoutSeconds
+}
+
+function Add-BrewExclusions {
+    # Pin every installed, blacklisted formula.  Casks cannot be pinned, so a
+    # blacklisted cask refuses the action instead of being upgraded silently.
+    param([string[]]$Blacklist)
+    $script:PinsAdded = @()
+    if (-not $Blacklist -or $Blacklist.Count -eq 0) { return $true }
+    $pinned = Invoke-BrewCapture -BrewArguments 'list --pinned' -TimeoutSec $TimeoutSeconds
+    $pinnedIds = @()
+    if ($pinned.Code -eq 0) {
+        $pinnedIds = @($pinned.Stdout | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    } else {
+        Write-Log "blacklist: cannot read the current brew pins (exit $($pinned.Code)) - refusing the upgrade" 'Error'
+        return $false
+    }
+    foreach ($id in $Blacklist) {
+        $asCask = Test-BrewInstalled -Id $id -Cask
+        if ($asCask.Code -eq 0) {
+            $caskName = @($asCask.Stdout | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+            if ($caskName.Count -gt 0 -and ($caskName -join ' ').Contains($id)) {
+                Write-Log "blacklist: brew cask $id cannot be pinned - refusing the brew upgrade" 'Error'
+                return $false
+            }
+        }
+        $asFormula = Test-BrewInstalled -Id $id
+        $formulaLine = @($asFormula.Stdout | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        $isInstalled = $false
+        foreach ($line in $formulaLine) {
+            if (($line -split '\s+')[0] -eq $id) { $isInstalled = $true; break }
+        }
+        if (-not $isInstalled) {
+            Write-Log "blacklist: $id is not an installed brew formula - nothing to protect"
+            continue
+        }
+        $alreadyPinned = $false
+        foreach ($line in $pinnedIds) {
+            if (($line -split '\s+')[0] -eq $id) { $alreadyPinned = $true; break }
+        }
+        if ($alreadyPinned) {
+            Write-Log "blacklist: formula $id is already pinned - leaving that pin in place"
+            continue
+        }
+        $quoted = ConvertTo-ShellQuotedToken $id
+        $result = Invoke-BrewCapture -BrewArguments "pin $quoted" -TimeoutSec $TimeoutSeconds
+        if ($result.Code -ne 0) {
+            Write-Log "blacklist: brew pin $id failed (exit $($result.Code)) - refusing the brew upgrade" 'Error'
+            Remove-BrewExclusions | Out-Null
+            return $false
+        }
+        Write-Log "blacklist: pinned formula $id for this action"
+        $script:PinsAdded += $id
+    }
+    return $true
+}
+
+function Remove-BrewExclusions {
+    if (-not $script:PinsAdded -or $script:PinsAdded.Count -eq 0) { return }
+    foreach ($id in @($script:PinsAdded)) {
+        $quoted = ConvertTo-ShellQuotedToken $id
+        $result = Invoke-BrewCapture -BrewArguments "unpin $quoted" -TimeoutSec $TimeoutSeconds
+        if ($result.Code -eq 0) {
+            Write-Log "blacklist: unpinned formula $id"
+        } else {
+            Write-Log "blacklist: warning - could not unpin $id (exit $($result.Code)); run 'brew unpin $id' manually" 'Warning'
+        }
+    }
+    $script:PinsAdded = @()
+}
+
 function Test-BrewOutputMatches {
     param($Result, [string]$Pattern)
     $text = @($Result.Output) -join "`n"
@@ -607,6 +712,23 @@ try {
         }
     }
 
+    # UpgradeAll blacklist: parse it before pinning or upgrading anything.  A
+    # policy file that cannot be read fails closed.
+    $script:UpgradeBlacklist = @()
+    $script:PinsAdded = @()
+    if ($UpgradePolicyFile) {
+        if ($Mode -ne 'UpgradeAll') {
+            Write-Log "ignoring -UpgradePolicyFile for mode $Mode (UpgradeAll only)"
+        } else {
+            try {
+                $script:UpgradeBlacklist = @(Get-UpgradeBlacklist -Path $UpgradePolicyFile)
+            } catch {
+                Finish-Action 1 "FAILURE exit=1 : policy: $($_.Exception.Message)"
+            }
+            Write-Log "policy: $($script:UpgradeBlacklist.Count) blacklisted package id(s) from $UpgradePolicyFile"
+        }
+    }
+
     switch ($Mode) {
         'Install' {
             if ($installed.Installed) {
@@ -644,11 +766,20 @@ try {
             if ($outdated.Code -eq 0 -and $outdatedLines.Count -eq 0) {
                 Finish-Action 0 'ALREADY-UP-TO-DATE'
             }
-            $update = Invoke-BrewCapture -BrewArguments 'update' -TimeoutSec $TimeoutSeconds
-            if ($update.Code -ne 0) {
-                Write-Log "brew update failed (exit $($update.Code)); non-fatal, continuing" 'Warning'
+            # Blacklisted formulae must be pinned before brew updates anything.
+            $pinsReady = Add-BrewExclusions -Blacklist $script:UpgradeBlacklist
+            try {
+                if (-not $pinsReady) {
+                    Finish-Action 1 "FAILURE exit=1 : blacklisted packages cannot be protected: $(Get-LogTail)"
+                }
+                $update = Invoke-BrewCapture -BrewArguments 'update' -TimeoutSec $TimeoutSeconds
+                if ($update.Code -ne 0) {
+                    Write-Log "brew update failed (exit $($update.Code)); non-fatal, continuing" 'Warning'
+                }
+                $result = Invoke-BrewCapture -BrewArguments 'upgrade --greedy' -TimeoutSec $TimeoutSeconds
+            } finally {
+                Remove-BrewExclusions
             }
-            $result = Invoke-BrewCapture -BrewArguments 'upgrade --greedy' -TimeoutSec $TimeoutSeconds
         }
         'Uninstall' {
             if (-not $installed.Installed) {

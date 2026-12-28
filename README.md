@@ -51,6 +51,8 @@
 
 Every provider can be disabled in Settings — its tabs and dashboard/search choices disappear. Enabled providers keep their tabs even when they have no inventory data yet.
 
+Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* and the automatic upgrade. The runner applies each provider's own lock (winget pin, apt-mark hold, brew pin, flatpak mask, snap hold, pacman `--ignore`) for that run and releases it afterwards, so nothing stays pinned on the machine.
+
 Status notes: winget / apt / pacman / flatpak / snap are stable; dnf / pkg
 are beta; brew is beta on Linux, macOS and Windows (through WSL2). **Real
 WSL/brew, macOS and FreeBSD machines remain untested** — those providers are

@@ -111,6 +111,18 @@ Assert-That ($wrapperSource -match 'winget rows come FIRST') 'wrapper documents 
 Assert-That ($runnerSource -match 'function Clear-CollectorCache') 'runner has a collector-cache invalidator'
 Assert-That ($runnerSource -match [regex]::Escape('brew-last-scan.json')) 'runner invalidates the brew cache file'
 Assert-That ($runnerSource -match [regex]::Escape('$ExitCode -eq 3010')) 'runner invalidates the cache on the reboot-pending success path'
+# UpgradeAll blacklist: brew can pin formulae, so the runner pins the staged
+# list for the duration of the action and releases only its own pins.
+Assert-That ($runnerSource -match ([regex]::Escape('[string]$UpgradePolicyFile'))) 'runner accepts -UpgradePolicyFile'
+Assert-That ($runnerSource -match 'function Add-BrewExclusions') 'runner has a brew pin step for the blacklist'
+Assert-That ($runnerSource -match 'function Remove-BrewExclusions') 'runner releases the pins it created'
+Assert-That ($runnerSource -match ([regex]::Escape('cannot be pinned - refusing the brew upgrade'))) 'a blacklisted cask refuses the upgrade instead of being upgraded'
+Assert-That ($runnerSource -match [regex]::Escape('blacklisted packages cannot be protected')) 'an unappliable pin refuses the upgrade'
+$policyGuard = [regex]::Match($runnerSource, "(?s)if \(.UpgradePolicyFile\) \{.*?\n    \}")
+Assert-That ($policyGuard.Success -and $policyGuard.Value -match "Mode -ne 'UpgradeAll'") 'the policy file is only honoured for UpgradeAll'
+$uaBranch = [regex]::Match($runnerSource, "(?s)'UpgradeAll' \{.*?\n        \}")
+Assert-That ($uaBranch.Success -and $uaBranch.Value -match 'Add-BrewExclusions' -and $uaBranch.Value -match 'Remove-BrewExclusions') 'UpgradeAll pins before the upgrade and releases in a finally block'
+
 $clearOnFailure = [regex]::Match($runnerSource, '(?s)function Finish-Action \{.*?\n\}')
 Assert-That ($clearOnFailure.Success -and $clearOnFailure.Value -match 'Clear-CollectorCache' -and
     $clearOnFailure.Value -match '\$ExitCode -eq 0' -and $clearOnFailure.Value -match '\$ExitCode -eq 3010') 'runner invalidates the cache only for success or reboot-pending (never for a failure)'

@@ -402,6 +402,99 @@ class TestSettings:
         assert row.active is False
 
 
+class TestUpgradeBlacklist:
+    """The UpgradeAll blacklist travels as a staged policy file, not a CLI arg."""
+
+    def test_serializer_normalizes_and_rejects(self, db):
+        from extensions.pkgmgr.serializers import PkgSettingsSerializer
+
+        serializer = PkgSettingsSerializer(
+            PkgSettings.load(),
+            data={"upgrade_blacklist": [" Microsoft.Edge ", "vim", "VIM"]},
+            partial=True,
+        )
+        assert serializer.is_valid(), serializer.errors
+        assert serializer.validated_data["upgrade_blacklist"] == ["Microsoft.Edge", "vim"]
+
+        for bad in ("Microsoft.Edge", [1], [""], ["a b"], ["../escape"]):
+            serializer = PkgSettingsSerializer(
+                PkgSettings.load(), data={"upgrade_blacklist": bad}, partial=True
+            )
+            assert not serializer.is_valid(), f"{bad!r} was accepted"
+            assert "upgrade_blacklist" in serializer.errors
+
+    def test_upgrade_all_job_stages_policy_and_passes_its_path(self, assets, user):
+        from deployment.action.models import DeploymentAction
+        from extensions.pkgmgr.services import (
+            UPGRADE_POLICY_FILE_NAME,
+            build_deployment_packages,
+            upgrade_policy_path,
+        )
+        from extensions.pkgmgr.views import RUNNER_FILES, _store_script
+
+        settings = PkgSettings.load()
+        settings.upgrade_blacklist = ["Microsoft.Edge", "vim"]
+        settings.save()
+
+        job = create_job(
+            "upgrade_all", "", "machine", [assets[0].id], user=user, manager="apt"
+        )
+        packages = build_deployment_packages(
+            job, {"LIN": _store_script(RUNNER_FILES["LIN"])}
+        )
+        package = packages[0]
+        actions = list(
+            DeploymentAction.objects.filter(package=package).order_by("priority")
+        )
+        assert [a.action_type for a in actions] == ["STORE", "STORE", "EXEC"]
+        assert actions[1].original_file_name == UPGRADE_POLICY_FILE_NAME
+        body = actions[1].file.file.read().decode("utf-8")
+        assert body == "Microsoft.Edge\nvim\n"
+        assert f"-UpgradePolicyFile {upgrade_policy_path('LIN')}" in actions[2].command
+        assert len(actions[2].command) <= 200
+
+    def test_empty_blacklist_keeps_the_two_action_layout(self, assets, user):
+        from deployment.action.models import DeploymentAction
+        from extensions.pkgmgr.services import build_deployment_packages
+        from extensions.pkgmgr.views import RUNNER_FILES, _store_script
+
+        settings = PkgSettings.load()
+        settings.upgrade_blacklist = []
+        settings.save()
+        job = create_job(
+            "upgrade_all", "", "machine", [assets[0].id], user=user, manager="apt"
+        )
+        package = build_deployment_packages(
+            job, {"LIN": _store_script(RUNNER_FILES["LIN"])}
+        )[0]
+        actions = list(
+            DeploymentAction.objects.filter(package=package).order_by("priority")
+        )
+        assert [a.action_type for a in actions] == ["STORE", "EXEC"]
+        assert "-UpgradePolicyFile" not in actions[1].command
+
+    def test_non_upgrade_all_jobs_never_carry_the_policy(self, assets, user):
+        from deployment.action.models import DeploymentAction
+        from extensions.pkgmgr.services import build_deployment_packages
+        from extensions.pkgmgr.views import RUNNER_FILES, _store_script
+
+        settings = PkgSettings.load()
+        settings.upgrade_blacklist = ["vim"]
+        settings.save()
+        PkgPackage.objects.create(manager="apt", package_id="vim")
+        job = create_job(
+            "upgrade", "vim", "machine", [assets[0].id], user=user, manager="apt"
+        )
+        package = build_deployment_packages(
+            job, {"LIN": _store_script(RUNNER_FILES["LIN"])}
+        )[0]
+        actions = list(
+            DeploymentAction.objects.filter(package=package).order_by("priority")
+        )
+        assert [a.action_type for a in actions] == ["STORE", "EXEC"]
+        assert "-UpgradePolicyFile" not in actions[1].command
+
+
 class TestCleanup:
     def test_cleanup_removes_stale_terminal_jobs_keeps_fresh(self, db, user, assets):
         from datetime import timedelta

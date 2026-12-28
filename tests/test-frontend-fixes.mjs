@@ -1835,6 +1835,40 @@ test("settings names a stale backend instead of showing a bare unknown", async (
 	assert.equal(current.updateInfoMessage, "pkgmgr.version_up_to_date")
 })
 
+test("settings keeps the UpgradeAll blacklist as one id per line", async () => {
+	const comp = await component("components/PkgSettingsPanel.js")
+	const state = comp.data()
+	assert.deepEqual(state.settings.upgrade_blacklist, [])
+	assert.equal(state.blacklistText, "")
+
+	// blank lines, padding and duplicates are normalised before saving
+	const ctx = instantiate(comp, {
+		data: { blacklistText: "  Microsoft.Edge \n\nvim\nMicrosoft.Edge\n" },
+	})
+	assert.deepEqual(ctx.blacklistEntries(), ["Microsoft.Edge", "vim"])
+
+	// the panel sends exactly the parsed list
+	assert.match(
+		readFileSync(join(FRONTEND, "components/PkgSettingsPanel.js"), "utf8"),
+		/upgrade_blacklist: this\.blacklistEntries\(\)/
+	)
+})
+
+test("settings renders the blacklist editor with its hint", async () => {
+	const source = readFileSync(
+		join(FRONTEND, "components/PkgSettingsPanel.js"),
+		"utf8"
+	)
+	assert.match(source, /pkgmgr\.settings_blacklist/)
+	assert.match(source, /pkgmgr\.settings_blacklist_hint/)
+	assert.match(source, /blacklistText/)
+	const locale = JSON.parse(
+		readFileSync(join(FRONTEND, "locales/en.json"), "utf8")
+	)
+	assert.equal(typeof locale.pkgmgr.settings_blacklist, "string")
+	assert.match(locale.pkgmgr.settings_blacklist_hint, /winget pin/)
+})
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

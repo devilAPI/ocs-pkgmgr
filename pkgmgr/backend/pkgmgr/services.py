@@ -148,6 +148,39 @@ OS_WIN = "WIN"
 OS_LIN = "LIN"
 OS_MAC = "MAC"
 
+# UpgradeAll jobs carry the operator's package blacklist in a staged policy
+# file: a command line is capped at 200 characters by core, so the list cannot
+# travel as an argument.
+# One package identifier per line: bash and PowerShell both read that without
+# a JSON parser, and the identifiers are validated to contain no whitespace.
+UPGRADE_POLICY_FILE_NAME = "pkgmgr-upgrade-policy.txt"
+
+
+def upgrade_policy_payload(settings_obj):
+    """Return the blacklisted identifiers to stage, or ``None`` when empty."""
+
+    entries = [
+        str(entry) for entry in (getattr(settings_obj, "upgrade_blacklist", None) or [])
+    ]
+    entries = [entry for entry in entries if entry]
+    return entries or None
+
+
+def upgrade_policy_content(entries):
+    """Return the staged policy file body for ``entries``."""
+
+    return "\n".join(entries) + "\n"
+
+
+def upgrade_policy_path(os_key):
+    """Absolute path the runner reads the policy file from (it is STOREd there)."""
+
+    if os_key == OS_WIN:
+        return WIN_STAGE_DIR + "\\" + UPGRADE_POLICY_FILE_NAME
+    if os_key in (OS_LIN, OS_MAC):
+        return LIN_STAGE_DIR + "/" + UPGRADE_POLICY_FILE_NAME
+    raise ValueError("unknown runner OS")
+
 
 class TargetResolutionError(ValueError):
     """A target was unknown, malformed, or outside the caller's asset scope."""
@@ -579,6 +612,11 @@ def _runner_command(job, os_key, close, settings_obj):
         if os_key == OS_WIN and job.manager in ("", "winget"):
             if winget_package_source(job) == "msstore":
                 parts.extend(["-Source", "msstore"])
+    # An UpgradeAll job must know which packages the operator excluded.  The
+    # list itself is staged as a file (a command line is capped at 200 chars);
+    # only its path travels here.
+    if job.type == "upgrade_all" and upgrade_policy_payload(settings_obj):
+        parts.extend(["-UpgradePolicyFile", upgrade_policy_path(os_key)])
     # A per-manager UpgradeAll job must retain its provider hint too; without
     # it the Linux runner may select a different provider with the same ID.
     if os_key == OS_LIN and job.manager:
@@ -750,6 +788,16 @@ def build_deployment_packages(
     commands = context["commands"]
     by_os = context["close_map"]
     job.asset_ids = asset_ids
+    policy_payload = upgrade_policy_payload(context["settings"])
+    if policy_payload is not None and job.type != "upgrade_all":
+        # Only UpgradeAll consults the blacklist; other job types would carry
+        # a file their runner never reads.
+        policy_payload = None
+    policy_entry = (
+        _store_content(UPGRADE_POLICY_FILE_NAME, upgrade_policy_content(policy_payload))
+        if policy_payload is not None
+        else None
+    )
 
     packages = []
     for os_key, os_asset_ids in groups.items():
@@ -786,10 +834,28 @@ def build_deployment_packages(
             file=file_entry,
             original_file_name=Path(runner_file_name).name,
         )
+        exec_priority = 2
+        if policy_payload is not None:
+            # The runner reads the blacklist from this staged file, so it must
+            # land before the EXEC action runs.
+            DeploymentAction.objects.create(
+                package=package,
+                name=f"Store {os_key} upgrade policy",
+                priority=2,
+                action_type="STORE",
+                command=(
+                    WIN_STAGE_DIR
+                    if os_key == OS_WIN
+                    else (MAC_STAGE_DIR if os_key == OS_MAC else LIN_STAGE_DIR)
+                ),
+                file=policy_entry,
+                original_file_name=UPGRADE_POLICY_FILE_NAME,
+            )
+            exec_priority = 3
         DeploymentAction.objects.create(
             package=package,
             name=f"Run {os_key} action",
-            priority=2,
+            priority=exec_priority,
             action_type="EXEC",
             command=commands[os_key],
             file=None,

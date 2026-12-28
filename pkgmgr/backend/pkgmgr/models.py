@@ -258,6 +258,11 @@ class PkgSettings(models.Model):
     # providers whose tabs (and dashboard pie slices) are hidden in the
     # console; collection itself is unaffected
     disabled_managers = models.JSONField(default=list, blank=True)
+    # package identifiers that UpgradeAll / auto-upgrade must never upgrade.
+    # The runners enforce this with each provider's native exclusion
+    # mechanism (winget pin --blocking, apt-mark hold, brew pin, flatpak
+    # mask, snap hold, pacman --ignore) for the duration of the action.
+    upgrade_blacklist = models.JSONField(default=list, blank=True)
     last_index_refresh = models.DateTimeField(null=True, blank=True)
 
     def save(self, *args, **kwargs):

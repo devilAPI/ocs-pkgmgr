@@ -151,6 +151,9 @@ case "$cmd" in
             esac
         done
         [ "$cask" -eq 1 ] && data="${FAKE_BREW_CASK_LIST:-}"
+        case " $* " in
+            *' --pinned '*) data="${FAKE_BREW_PINNED:-}" ;;
+        esac
         if [ -n "${names// /}" ]; then
             data=$(printf '%s\n' "$data" | while read -r n rest; do
                 [ -n "$n" ] || continue
@@ -276,6 +279,14 @@ case "$cmd" in
         else
             printf '%s\n' "==> Reinstalling $pkg"
         fi
+        exit 0
+        ;;
+    pin)
+        printf '==> Pinning %s\n' "${!#}"
+        exit "${FAKE_BREW_PIN_RC:-0}"
+        ;;
+    unpin)
+        printf '==> Unpinning %s\n' "${!#}"
         exit 0
         ;;
     services)
@@ -1082,6 +1093,96 @@ if [ ! -e "$T20/all-scan.json" ]; then
 else
     fail 'cache invalidation: UpgradeAll kept the stale cached scan'
 fi
+
+
+# ========================================================================
+echo "== 21. UpgradeAll blacklist (policy file) =="
+T21="$WORK/blacklist"
+FB21="$T21/bin"
+make_fake_brew "$FB21"
+mkdir -p "$T21/logs"
+: >"$T21/calls"
+printf 'wget\n' >"$T21/policy.txt"
+RUNNER_ARGS="-Mode UpgradeAll -UpgradePolicyFile $T21/policy.txt"
+run_runner "$T21/out.txt" \
+    "PATH=$FB21:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T21/logs" \
+    "FAKE_BREW_CALLS=$T21/calls" \
+    "FAKE_BREW_LIST=wget 1.21" \
+    "FAKE_BREW_OUTDATED=wget 1.21 1.22"
+check "blacklist: UpgradeAll exits 0" $? "$(cat "$T21/out.txt")"
+file_contains "blacklist: the excluded formula is pinned before the upgrade" "$T21/calls" '^pin wget$'
+file_contains "blacklist: the pin is released afterwards" "$T21/calls" '^unpin wget$'
+file_contains "blacklist: the upgrade still runs" "$T21/calls" '^upgrade --greedy$'
+if [ "$(grep -n '^pin wget$' "$T21/calls" | cut -d: -f1)" -lt "$(grep -n '^upgrade --greedy$' "$T21/calls" | cut -d: -f1)" ]; then
+    ok 'blacklist: the pin is applied before brew upgrades anything'
+else
+    fail 'blacklist: the pin was applied after the upgrade started'
+fi
+
+# an operator pin is left untouched: the runner only releases its own pins
+: >"$T21/calls2"
+RUNNER_ARGS="-Mode UpgradeAll -UpgradePolicyFile $T21/policy.txt"
+run_runner "$T21/out2.txt" \
+    "PATH=$FB21:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T21/logs" \
+    "FAKE_BREW_CALLS=$T21/calls2" \
+    "FAKE_BREW_LIST=wget 1.21" \
+    "FAKE_BREW_OUTDATED=wget 1.21 1.22" \
+    "FAKE_BREW_PINNED=wget"
+check "blacklist: an already-pinned formula still completes" $? "$(cat "$T21/out2.txt")"
+file_not_contains "blacklist: an operator pin is never released" "$T21/calls2" '^unpin'
+
+# a failing pin must refuse the upgrade rather than upgrade the package
+: >"$T21/calls3"
+RUNNER_ARGS="-Mode UpgradeAll -UpgradePolicyFile $T21/policy.txt"
+run_runner "$T21/out3.txt" \
+    "PATH=$FB21:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T21/logs" \
+    "FAKE_BREW_CALLS=$T21/calls3" \
+    "FAKE_BREW_LIST=wget 1.21" \
+    "FAKE_BREW_OUTDATED=wget 1.21 1.22" \
+    "FAKE_BREW_PIN_RC=1"
+check "blacklist: a failed pin fails the action" \
+    $([ $? -ne 0 ]; echo $?) "$(cat "$T21/out3.txt")"
+file_not_contains "blacklist: nothing is upgraded when the pin fails" "$T21/calls3" '^upgrade --greedy$'
+
+# casks cannot be pinned, so a blacklisted cask refuses the upgrade
+printf 'slack\n' >"$T21/cask-policy.txt"
+: >"$T21/calls4"
+RUNNER_ARGS="-Mode UpgradeAll -UpgradePolicyFile $T21/cask-policy.txt"
+run_runner "$T21/out4.txt" \
+    "PATH=$FB21:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T21/logs" \
+    "FAKE_BREW_CALLS=$T21/calls4" \
+    "FAKE_BREW_LIST=vim 9.1" \
+    "FAKE_BREW_CASK_LIST=slack 4.0" \
+    "FAKE_BREW_OUTDATED=slack 4.0 4.1"
+check "blacklist: a blacklisted cask fails the action" \
+    $([ $? -ne 0 ]; echo $?) "$(cat "$T21/out4.txt")"
+file_not_contains "blacklist: no upgrade runs for an unpinnable cask" "$T21/calls4" '^upgrade --greedy$'
+
+# a policy file that cannot be read must fail closed
+RUNNER_ARGS="-Mode UpgradeAll -UpgradePolicyFile $T21/missing/policy.txt"
+run_runner "$T21/out5.txt" \
+    "PATH=$FB21:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T21/logs" \
+    "FAKE_BREW_CALLS=$T21/calls" \
+    "FAKE_BREW_LIST=wget 1.21" \
+    "FAKE_BREW_OUTDATED=wget 1.21 1.22"
+check "blacklist: a missing policy file fails closed" \
+    $([ $? -ne 0 ]; echo $?) "$(cat "$T21/out5.txt")"
+
+# other modes ignore the policy file
+: >"$T21/calls6"
+RUNNER_ARGS="-Mode Install -PackageId wget -UpgradePolicyFile $T21/policy.txt"
+run_runner "$T21/out6.txt" \
+    "PATH=$FB21:/usr/bin:/bin" \
+    "PKG_LOG_DIR=$T21/logs" \
+    "FAKE_BREW_CALLS=$T21/calls6" \
+    "FAKE_BREW_LIST=vim 9.1"
+check "blacklist: Install ignores the policy file" $? "$(cat "$T21/out6.txt")"
+file_not_contains "blacklist: Install never pins anything" "$T21/calls6" '^pin'
 
 # ========================================================================
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

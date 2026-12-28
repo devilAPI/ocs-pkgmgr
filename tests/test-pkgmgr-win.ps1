@@ -584,6 +584,29 @@ case "$1" in
         printf 'Successfully upgraded\n'
         exit 0
         ;;
+    pin)
+        # pin list / pin add --id X --blocking / pin remove --id X
+        case "$2" in
+            list)
+                printf 'Name   Id   Version  Source\n'
+                printf -- '-----  ---  -------  ------\n'
+                [ -z "${FAKE_WINGET_PINNED:-}" ] || printf '%s\n' "$FAKE_WINGET_PINNED"
+                exit 0
+                ;;
+            add)
+                case "$*" in
+                    *Fail.App*) printf 'Pin failed\n' >&2; exit 1 ;;
+                esac
+                printf 'Pinned\n'
+                exit 0
+                ;;
+            remove)
+                printf 'Unpinned\n'
+                exit 0
+                ;;
+        esac
+        exit 1
+        ;;
 esac
 exit 1
 '@ | Set-Content -Path $fakeExe
@@ -679,6 +702,51 @@ exit 1
     Assert-That ($r.Code -eq 0) "Reinstall of an absent package exits 0 (was $($r.Code))"
     Assert-That ($r.Calls -contains 'winget install --id Absent.App --exact --scope machine --silent --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity') 'Reinstall of an absent package runs a plain install'
     Assert-That (@($r.Calls | Where-Object { $_ -match 'uninstall' }).Count -eq 0) 'Reinstall of an absent package skips the uninstall step'
+
+
+    Write-Host "== runner: UpgradeAll blacklist (policy file) =="
+    # The staged policy file lists package ids that must never be upgraded.
+    # UpgradeAll pins each of them blocking for the run and removes exactly the
+    # pins it created; a pin that cannot be applied refuses the upgrade.
+    $policyFile = Join-Path $fwDir 'policy.txt'
+    Set-Content -Path $policyFile -Value "7zip.7zip`n" -NoNewline
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'UpgradeAll', '-UpgradePolicyFile', $policyFile) -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 0) "blacklist: UpgradeAll exits 0 (was $($r.Code))"
+    Assert-That ($r.Calls -contains 'winget pin add --id 7zip.7zip --blocking --disable-interactivity') 'blacklist: the excluded package is pinned blocking before the upgrade'
+    Assert-That ($r.Calls -contains 'winget pin remove --id 7zip.7zip --disable-interactivity') 'blacklist: the pin is removed after the upgrade'
+    $pinIdx = [array]::IndexOf($r.Calls, 'winget pin add --id 7zip.7zip --blocking --disable-interactivity')
+    $upgradeIdx = -1
+    for ($i = 0; $i -lt $r.Calls.Count; $i++) {
+        if ($r.Calls[$i] -like 'winget upgrade --all*') { $upgradeIdx = $i; break }
+    }
+    Assert-That ($pinIdx -ge 0 -and $upgradeIdx -gt $pinIdx) 'blacklist: the pin is applied before winget upgrades anything'
+
+    # an operator pin is left untouched and never released by the runner
+    $env:FAKE_WINGET_PINNED = '7-Zip  7zip.7zip  24.08  winget'
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'UpgradeAll', '-UpgradePolicyFile', $policyFile) -CallsFile $fwCalls
+    Remove-Item Env:FAKE_WINGET_PINNED -ErrorAction SilentlyContinue
+    Assert-That ($r.Code -eq 0) "blacklist: an already pinned package still completes (was $($r.Code))"
+    Assert-That (@($r.Calls | Where-Object { $_ -like 'winget pin add*' }).Count -eq 0) 'blacklist: an already pinned package is not pinned again'
+    Assert-That (@($r.Calls | Where-Object { $_ -like 'winget pin remove*' }).Count -eq 0) 'blacklist: an operator pin is never released'
+
+    # a failing pin must refuse the upgrade instead of upgrading the package
+    Set-Content -Path $policyFile -Value "Fail.App`n" -NoNewline
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'UpgradeAll', '-UpgradePolicyFile', $policyFile) -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 1) "blacklist: a failed pin fails the action (was $($r.Code))"
+    Assert-That (($r.Output -join ' ') -match 'blacklisted packages cannot be protected') 'blacklist: the refusal names the blacklist'
+    Assert-That (@($r.Calls | Where-Object { $_ -like 'winget upgrade --all*' }).Count -eq 0) 'blacklist: nothing is upgraded when the pin fails'
+
+    # a policy file that cannot be read fails closed before any winget call
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'UpgradeAll', '-UpgradePolicyFile', (Join-Path $fwDir 'missing/policy.txt')) -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 1) "blacklist: a missing policy file fails closed (was $($r.Code))"
+    Assert-That (($r.Output -join ' ') -match 'policy file is not a regular file') 'blacklist: the missing policy file is named'
+    Assert-That (@($r.Calls | Where-Object { $_ -like 'winget upgrade*' }).Count -eq 0) 'blacklist: a missing policy file blocks the upgrade'
+
+    # other modes ignore the policy file entirely
+    Set-Content -Path $policyFile -Value "7zip.7zip`n" -NoNewline
+    $r = Invoke-RunnerFixture -RunnerArgs @('-Mode', 'Install', '-PackageId', '7zip.7zip', '-UpgradePolicyFile', $policyFile) -CallsFile $fwCalls
+    Assert-That ($r.Code -eq 0) "blacklist: Install ignores the policy file (was $($r.Code))"
+    Assert-That (@($r.Calls | Where-Object { $_ -like 'winget pin*' }).Count -eq 0) 'blacklist: Install never pins anything'
 
     Write-Host "== runner: successful action invalidates the collector cache =="
     # The collector caches its payload for a day; after a successful change that

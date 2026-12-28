@@ -15,7 +15,12 @@ from .models import (
     PkgRepository,
     PkgSettings,
 )
-from .validation import SAFE_TOKEN_RE, is_safe_process_name, is_safe_token
+from .validation import (
+    SAFE_TOKEN_RE,
+    is_safe_process_name,
+    is_safe_token,
+    normalize_upgrade_blacklist,
+)
 
 # Backwards-compatible import for callers which used the old module constant.
 # The shared expression also allows the shell-safe @, +, : and ~ characters.
@@ -248,6 +253,12 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             )
         return list(dict.fromkeys(value))
 
+    def validate_upgrade_blacklist(self, value):
+        try:
+            return normalize_upgrade_blacklist(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
+
     def validate_disabled_managers(self, value):
         if value is None:
             return []
@@ -312,6 +323,7 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             "index_refresh_interval_hours",
             "package_retention_days",
             "disabled_managers",
+            "upgrade_blacklist",
             "last_index_refresh",
         ]
 

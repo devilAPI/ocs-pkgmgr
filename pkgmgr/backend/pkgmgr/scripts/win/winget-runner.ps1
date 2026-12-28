@@ -7,6 +7,12 @@
   secure unique logging, process-tree termination on timeout, and explicit
   reinstall partial-failure reporting.  No direct untimed winget fallback is
   used for version, list, or action commands.
+
+  -UpgradePolicyFile names a staged file with one blacklisted package id per
+  line.  UpgradeAll pins each of those packages blocking for the duration of
+  the run (so 'upgrade --all' skips them) and removes exactly the pins it
+  created afterwards, also when the action fails.  If a pin cannot be applied
+  the upgrade is refused instead of upgrading an excluded package.
 #>
 
 [CmdletBinding()]
@@ -29,7 +35,10 @@ param(
     [int]$LogRetentionDays = 30,
     [ValidateSet('Error', 'Warning', 'Info')]
     [string]$LogLevel = 'Info',
-    [string]$LogDir = ''
+    [string]$LogDir = '',
+    # Staged UpgradeAll policy: one blacklisted package id per line.  Those
+    # packages are pinned for the duration of the action.
+    [string]$UpgradePolicyFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -484,6 +493,89 @@ function Clear-CollectorCache {
             Write-Log "could not invalidate the collector cache ${path}: $($_.Exception.Message)" 'Warning'
         }
     }
+}
+
+function Get-UpgradeBlacklist {
+    # The staged policy file holds one package identifier per line.  A file that
+    # cannot be read must fail closed: without it a blacklisted package could be
+    # upgraded by 'winget upgrade --all'.
+    param([string]$Path)
+    if (-not $Path) { return @() }
+    # Windows drive path in production; a POSIX path keeps the runner testable
+    # on the fixture hosts.
+    if ($Path -notmatch '^[A-Za-z]:\\' -and $Path -notmatch '^/') {
+        throw "policy file path is not absolute: $Path"
+    }
+    if ($Path -match '\.\.') { throw "policy file path contains ..: $Path" }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "policy file is not a regular file: $Path"
+    }
+    if ($item.Length -gt 65536) { throw "policy file is larger than 64 KiB: $Path" }
+    $ids = @()
+    foreach ($line in [System.IO.File]::ReadAllLines($item.FullName)) {
+        $token = $line.Trim()
+        if (-not $token) { continue }
+        $ids += $token
+    }
+    return $ids
+}
+
+function Get-WingetPinnedIds {
+    $result = Invoke-WingetCapture -WingetArgs @('pin', 'list') -TimeoutSec ([math]::Min(120, $TimeoutSeconds))
+    if ($result.Code -ne 0) {
+        Write-Log "winget pin list failed (exit $($result.Code)) - treating pins as unknown" 'Warning'
+        return $null
+    }
+    return @($result.Output)
+}
+
+function Add-UpgradeExclusions {
+    # Pin every blacklisted id so 'upgrade --all' skips it.  Only packages this
+    # run pins are recorded for removal; an operator pin is never touched.
+    param([string[]]$Blacklist)
+    $script:PinsAdded = @()
+    if (-not $Blacklist -or $Blacklist.Count -eq 0) { return $true }
+    $pinLines = Get-WingetPinnedIds
+    if ($null -eq $pinLines) {
+        Write-Log 'blacklist: cannot read the current winget pins - refusing the upgrade' 'Error'
+        return $false
+    }
+    foreach ($id in $Blacklist) {
+        $alreadyPinned = $false
+        foreach ($line in $pinLines) {
+            foreach ($token in ($line -split '\s+')) {
+                if ($token -eq $id) { $alreadyPinned = $true; break }
+            }
+            if ($alreadyPinned) { break }
+        }
+        if ($alreadyPinned) {
+            Write-Log "blacklist: $id is already pinned - leaving that pin in place"
+            continue
+        }
+        $result = Invoke-WingetCommand -WingetArgs @('pin', 'add', '--id', $id, '--blocking', '--disable-interactivity')
+        if ($result.Code -ne 0) {
+            Write-Log "blacklist: pinning $id failed (exit $($result.Code)) - refusing the upgrade" 'Error'
+            Remove-UpgradeExclusions | Out-Null
+            return $false
+        }
+        Write-Log "blacklist: pinned $id for this action"
+        $script:PinsAdded += $id
+    }
+    return $true
+}
+
+function Remove-UpgradeExclusions {
+    if (-not $script:PinsAdded -or $script:PinsAdded.Count -eq 0) { return }
+    foreach ($id in @($script:PinsAdded)) {
+        $result = Invoke-WingetCommand -WingetArgs @('pin', 'remove', '--id', $id, '--disable-interactivity')
+        if ($result.Code -eq 0) {
+            Write-Log "blacklist: unpinned $id"
+        } else {
+            Write-Log "blacklist: warning - could not unpin $id (exit $($result.Code)); run 'winget pin remove --id $id' manually" 'Warning'
+        }
+    }
+    $script:PinsAdded = @()
 }
 
 function Find-WingetExe {
@@ -1010,6 +1102,26 @@ $uninstallArgs = @(
 )
 $uninstallSucceeded = $false
 
+# UpgradeAll blacklist: read it before anything is pinned or upgraded.  A
+# policy file that cannot be read fails closed.
+$script:UpgradeBlacklist = @()
+$script:PinsAdded = @()
+if ($UpgradePolicyFile) {
+    if ($Mode -ne 'UpgradeAll') {
+        Write-Log "ignoring -UpgradePolicyFile for mode $Mode (UpgradeAll only)"
+    } else {
+        try {
+            $script:UpgradeBlacklist = @(Get-UpgradeBlacklist -Path $UpgradePolicyFile)
+        } catch {
+            $message = "policy: $($_.Exception.Message)"
+            Write-Log $message 'Error'
+            Write-ResultSummary -Summary "FAILURE exit=1 : $message" -IncludeStdErr
+            exit 1
+        }
+        Write-Log "policy: $($script:UpgradeBlacklist.Count) blacklisted package id(s) from $UpgradePolicyFile"
+    }
+}
+
 switch ($Mode) {
     'Install' {
         $result = Invoke-WingetCommand -WingetArgs (@('install', '--id', $PackageId, '--exact', '--scope', 'machine') + $commonArgs)
@@ -1028,7 +1140,19 @@ switch ($Mode) {
         }
     }
     'UpgradeAll' {
-        $result = Invoke-WingetCommand -WingetArgs (@('upgrade', '--all', '--include-unknown') + $commonArgs)
+        # Blacklisted packages are pinned (blocking) for the duration of the
+        # run so 'upgrade --all' skips them; the pin is removed afterwards.
+        $pinsReady = Add-UpgradeExclusions -Blacklist $script:UpgradeBlacklist
+        try {
+            if (-not $pinsReady) {
+                Write-Log 'blacklisted packages cannot be protected - refusing the upgrade' 'Error'
+                Write-ResultSummary -Summary "FAILURE exit=1 : blacklisted packages cannot be protected: $(Get-LogTail)" -IncludeStdErr
+                exit 1
+            }
+            $result = Invoke-WingetCommand -WingetArgs (@('upgrade', '--all', '--include-unknown') + $commonArgs)
+        } finally {
+            Remove-UpgradeExclusions
+        }
     }
     'Uninstall' {
         $result = Invoke-WingetCommand -WingetArgs $uninstallArgs

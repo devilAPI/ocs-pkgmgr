@@ -62,7 +62,10 @@ export async function createComponent(api) {
 					index_refresh_interval_hours: 24,
 					package_retention_days: 14,
 					disabled_managers: [],
+					upgrade_blacklist: [],
 				},
+				// textarea buffer: one package id per line
+				blacklistText: "",
 			}
 		},
 
@@ -139,6 +142,20 @@ export async function createComponent(api) {
 				this.settings.disabled_managers = [...disabled]
 			},
 
+			// The textarea holds one package id per line.  Blank lines and
+			// surrounding spaces are dropped here; the backend validates the
+			// identifiers again and rejects anything unsafe.
+			blacklistEntries() {
+				return [
+					...new Set(
+						String(this.blacklistText || "")
+							.split(/\r?\n/)
+							.map((line) => line.trim())
+							.filter((line) => line.length > 0)
+					),
+				]
+			},
+
 			async load() {
 				const gen = ++this.loadGen
 				this.loading = true
@@ -147,6 +164,7 @@ export async function createComponent(api) {
 					const settings = await this.$api.generic.get("/pkgmgr/settings/")
 					if (gen !== this.loadGen) return
 					this.settings = { ...this.settings, ...settings }
+					this.blacklistText = (this.settings.upgrade_blacklist || []).join("\n")
 					// does not block the panel and never throws
 					this.refreshUpdateInfo(false)
 				} catch (e) {
@@ -188,6 +206,7 @@ export async function createComponent(api) {
 						index_refresh_interval_hours: this.settings.index_refresh_interval_hours,
 						package_retention_days: this.settings.package_retention_days,
 						disabled_managers: this.settings.disabled_managers || [],
+						upgrade_blacklist: this.blacklistEntries(),
 					}
 					const res = await this.$api.generic.patch("/pkgmgr/settings/", payload)
 					// The settings PATCH returns the updated object on the
@@ -428,6 +447,24 @@ export async function createComponent(api) {
 											min="1"
 										/>
 										<div class="text-muted small">{{ $t('pkgmgr.settings_package_retention_hint') }}</div>
+									</div>
+								</div>
+								<div class="col-md-6">
+									<h6>{{ $t('pkgmgr.settings_blacklist') }}</h6>
+									<div class="mb-2">
+										<textarea
+											v-model="blacklistText"
+											class="form-control"
+											rows="6"
+											spellcheck="false"
+											:placeholder="$t('pkgmgr.settings_blacklist_placeholder')"
+										></textarea>
+										<div class="text-muted small mt-1">
+											{{ $t('pkgmgr.settings_blacklist_hint') }}
+										</div>
+										<div class="text-muted small">
+											{{ $t('pkgmgr.settings_blacklist_count', { count: blacklistEntries().length }) }}
+										</div>
 									</div>
 								</div>
 							</div>

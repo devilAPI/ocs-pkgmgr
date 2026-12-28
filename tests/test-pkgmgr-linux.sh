@@ -1735,6 +1735,116 @@ run_runner -Mode Install -PackageId 7zip
 if [ $RC -eq 194 ]; then ok 'cache invalidation: reboot-pending action reports 194'; else bad "cache invalidation reboot exit $RC"; fi
 if [ ! -e "$CACHE/last-scan.json" ]; then ok 'cache invalidation: reboot-pending success also removed the cached scan'; else bad 'cache invalidation: reboot-pending success kept the stale scan'; fi
 
+echo '== 44. UpgradeAll blacklist (policy file) =='
+# The blacklist is enforced with each provider's own exclusion mechanism for
+# the duration of the action and released afterwards.
+new_sandbox c44apt
+apt_set
+fake apt-mark <<'EOF'
+#!/bin/bash
+echo "apt-mark $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  showhold) exit 0 ;;
+  hold)     echo "held" ; exit 0 ;;
+  unhold)   echo "unheld" ; exit 0 ;;
+esac
+exit 0
+EOF
+printf 'bash\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager apt -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'blacklist: apt UpgradeAll succeeds'; else bad "blacklist apt: $OUT (rc=$RC)"; fi
+if called 'apt-mark hold bash'; then ok 'blacklist: blacklisted apt package is held before the upgrade'; else bad 'blacklist: apt package was not held before the upgrade'; fi
+if grep -q 'apt-mark showhold' "$STATE/calls.log"; then ok 'blacklist: pre-existing holds are inspected first'; else bad 'blacklist: pre-existing holds were not inspected'; fi
+if called 'apt-get -y --no-remove upgrade'; then ok 'blacklist: apt upgrade still runs after locking'; else bad 'blacklist: apt upgrade was skipped'; fi
+if called 'apt-mark unhold bash'; then ok 'blacklist: the hold is released after the action'; else bad 'blacklist: the hold was left behind'; fi
+
+new_sandbox c44apthold
+apt_set
+fake apt-mark <<'EOF'
+#!/bin/bash
+echo "apt-mark $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  showhold) echo "heldpkg" ; exit 0 ;;
+esac
+exit 0
+EOF
+printf 'heldpkg\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager apt -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ]; then ok 'blacklist: already-held package does not fail the run'; else bad "blacklist already-held: $OUT (rc=$RC)"; fi
+if ! called 'apt-mark unhold'; then ok 'blacklist: an operator hold is never released by the runner'; else bad 'blacklist: the runner released an operator hold'; fi
+
+new_sandbox c44aptfail
+apt_set
+fake apt-mark <<'EOF'
+#!/bin/bash
+echo "apt-mark $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  showhold) exit 0 ;;
+  hold) exit 1 ;;
+esac
+exit 0
+EOF
+printf 'bash\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager apt -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 1 ] && contains 'FAILURE'; then ok 'blacklist: a failed hold refuses the upgrade'; else bad "blacklist hold failure: $OUT (rc=$RC)"; fi
+if ! called 'apt-get -y --no-remove upgrade'; then ok 'blacklist: no package is upgraded when the lock cannot be applied'; else bad 'blacklist: upgrade ran although the lock failed'; fi
+
+new_sandbox c44invalid
+apt_set
+printf 'bash\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager apt -UpgradePolicyFile "$SB/missing/policy.txt"
+if [ $RC -eq 1 ] && contains 'policy file is not a regular file'; then ok 'blacklist: an unreadable policy file fails closed'; else bad "blacklist missing policy: $OUT (rc=$RC)"; fi
+printf 'bash\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager apt -UpgradePolicyFile "../etc/passwd"
+if [ $RC -eq 1 ] && contains 'policy file path is not absolute'; then ok 'blacklist: a relative policy path is refused'; else bad "blacklist relative policy: $OUT (rc=$RC)"; fi
+
+new_sandbox c44mode
+apt_set
+printf 'bash\n' >"$SB/policy.txt"
+run_runner -Mode Install -PackageId 7zip -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ] && ! called 'apt-mark hold'; then ok 'blacklist: a non-UpgradeAll mode ignores the policy file'; else bad "blacklist other mode: $OUT (rc=$RC)"; fi
+
+new_sandbox c44pacman
+mk_pacman_basic; mk_pacman_aur; mk_expac
+printf 'firefox\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager pacman -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ]; then ok 'blacklist: pacman UpgradeAll succeeds'; else bad "blacklist pacman: $OUT (rc=$RC)"; fi
+if called 'pacman -Syu --noconfirm --ignore firefox'; then ok 'blacklist: pacman excludes the package with --ignore (no persistent state)'; else bad 'blacklist: pacman --ignore missing'; fi
+
+new_sandbox c44flatpak
+mk_flatpak
+fake flatpak <<'EOF'
+#!/bin/bash
+echo "flatpak $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "Flatpak 1.14.7"; exit 0 ;;
+  list) printf 'org.mozilla.firefox\tFirefox\t125.0.1\tflathub\n'; exit 0 ;;
+  mask)   exit 0 ;;
+  unmask) exit 0 ;;
+  update)
+    case " $* " in
+      *' --no-deploy '*|*' --dry-run '*)
+        printf '\tID\tArch\tBranch\tRemote\tDownload\n'
+        printf '\t1.)\torg.mozilla.firefox\tx86_64\tstable\tflathub\t< 141.5 MB\n'
+        ;;
+      *) echo "Updating org.mozilla.firefox" ;;
+    esac
+    exit 0 ;;
+esac
+exit 0
+EOF
+printf 'org.mozilla.firefox\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager flatpak -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ]; then ok 'blacklist: flatpak UpgradeAll succeeds'; else bad "blacklist flatpak: $OUT (rc=$RC)"; fi
+if called 'flatpak mask org.mozilla.firefox'; then ok 'blacklist: flatpak masks the excluded app'; else bad 'blacklist: flatpak mask was not applied'; fi
+if called 'flatpak unmask org.mozilla.firefox'; then ok 'blacklist: flatpak mask is removed afterwards'; else bad 'blacklist: flatpak mask was left behind'; fi
+
+new_sandbox c44pkg
+mk_pkg
+printf 'somethings\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager pkg -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ] || ! called 'pkg upgrade -y'; then ok 'blacklist: pkg never upgrades when the exclusion cannot be enforced'; else bad "blacklist pkg: $OUT (rc=$RC)"; fi
+
 # -------------------------------------------------------------------- summary
 echo
 echo "$PASS passed, $FAIL failed"
