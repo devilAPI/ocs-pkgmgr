@@ -352,6 +352,7 @@ if [ -z "$PYTHON" ]; then
     "$BACKEND/../.venv/bin/python" "$BACKEND/../env/bin/python" \
     "$BACKEND/../ocs-venv/bin/python" \
     /opt/venv/bin/python /opt/*/venv/bin/python /opt/*/*/venv/bin/python \
+    /usr/lib/*/venv/bin/python /usr/lib/*/*/venv/bin/python \
     /usr/share/ocsinventory*/venv/bin/python /usr/share/ocsinventory*/.venv/bin/python \
     /srv/venv/bin/python /srv/*/venv/bin/python; do
     if [ -x "$cand" ] && "$cand" -c 'import django' >/dev/null 2>&1; then PYTHON="$cand"; break; fi
