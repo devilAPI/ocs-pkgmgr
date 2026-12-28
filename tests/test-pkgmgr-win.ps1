@@ -292,6 +292,44 @@ Assert-That ($null -ne $runnerJpInfo) 'runner finds an installed package in a ja
 Assert-That ($runnerJpInfo.version -eq '128.0') 'runner reads the installed version in a japanese list'
 Assert-That ($null -eq (Get-WingetInstalledInfo -Lines $runnerDeList -Id 'Absent.App')) 'runner reports a missing package as absent'
 
+Write-Host "== fixture: installed version never merges with available version =="
+# Regression: a column RANGE spanning Version..Source used to yield
+# "14.44.35211.0   14.52.37029.0" in the installed-version field.
+$sepList = New-Table -Headers @('Name', 'ID', 'Version', $germanAvail, $germanSource) -Columns $lcols -Rows @(
+    @('VC++ 2015-2022 (x64)', 'Microsoft.VCRedist.2015+.x64', '14.44.35211.0', '14.52.37029.0', 'winget')
+)
+$sepRows = Convert-WingetList -Lines $sepList
+Assert-That ($sepRows.Count -eq 1) 'upgradable list row parses'
+Assert-That ($sepRows[0].version -eq '14.44.35211.0') 'installed version excludes the available column'
+Assert-That ($sepRows[0].version -notmatch '\s') 'installed version is a single token'
+Assert-That ($sepRows[0].source -eq 'winget') 'source survives next to the available column'
+$sepUp = Convert-WingetUpgrade -Lines $sepList
+Assert-That ($sepUp[0].installed_version -eq '14.44.35211.0') 'upgrade row installed version is a single token'
+Assert-That ($sepUp[0].available_version -eq '14.52.37029.0') 'upgrade row available version is a single token'
+
+Write-Host "== fixture: cache replay rejects a merged-version payload =="
+$cacheTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('pkgmgr-cache-' + [guid]::NewGuid().ToString('N') + '.json')
+try {
+    $badCache = @([pscustomobject]@{
+        id = 'A.B'; name = 'A'; version = '1.0   1.1'; available_version = '1.1'
+        manager = 'winget'; manager_available = $true; manager_version = 'v1'
+        manager_error = ''; error = ''
+    })
+    Set-Content -LiteralPath $cacheTmp -Value (ConvertTo-Json -InputObject @($badCache) -Depth 6) -Encoding UTF8
+    Assert-That (-not (Test-CachePayload -Path $cacheTmp)) 'cache row with a merged version is rejected'
+    $goodCache = @([pscustomobject]@{
+        id = 'A.B'; name = 'A'; version = '1.0'; available_version = '1.1'
+        manager = 'winget'; manager_available = $true; manager_version = 'v1'
+        manager_error = ''; error = ''
+    })
+    Set-Content -LiteralPath $cacheTmp -Value (ConvertTo-Json -InputObject @($goodCache) -Depth 6) -Encoding UTF8
+    Assert-That (Test-CachePayload -Path $cacheTmp) 'cache row with clean versions is accepted'
+} finally {
+    Remove-Item -LiteralPath $cacheTmp -Force -ErrorAction SilentlyContinue
+}
+$collectorSource = Get-Content $collector -Raw
+Assert-That ($collectorSource -match 'cache predates the current collector script') 'a cache written by an older script is not replayed'
+
 Write-Host "== collector: shared package contract and unsafe-row fixtures =="
 Assert-PackageContractVectors 'Windows collector'
 $script:InvalidPackageIdCount = 0

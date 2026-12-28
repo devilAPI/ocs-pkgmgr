@@ -748,6 +748,12 @@ function Test-CachePayload {
             if ("$($row.error)" -or "$($row.manager_error)") { return $false }
             if ($null -eq $row.id -or $row.id -isnot [string]) { return $false }
             if ($row.id -and -not (Test-PackageToken -Token $row.id)) { return $false }
+            # A version is a single token. Whitespace here means the payload
+            # came from a parser that read a column range spanning two columns
+            # (the installed version plus the available one), which must never
+            # be replayed from cache.
+            if ("$($row.version)" -match '\s') { return $false }
+            if ("$($row.available_version)" -match '\s') { return $false }
         }
         $represented = @($cached | Where-Object { $_.manager -eq 'winget' })
         if ($represented.Count -eq 0) { return $false }
@@ -789,8 +795,22 @@ if (-not (Test-SecureDirectory -Path $CacheDir)) {
     Write-Log "cache directory unsafe or unwritable; cache ignored: $CacheDir" 'Warning'
 } elseif (-not $NoCache -and (Test-Path -LiteralPath $cacheFile)) {
     try {
-        $age = (Get-Date) - (Get-Item -LiteralPath $cacheFile).LastWriteTime
-        if ($age.TotalDays -lt 1 -and (Test-CachePayload -Path $cacheFile)) {
+        $cacheFileItem = Get-Item -LiteralPath $cacheFile
+        $age = (Get-Date) - $cacheFileItem.LastWriteTime
+        # A payload written by an older parser must never be replayed after an
+        # upgrade: it can carry pre-fix rows (for example "1.0.0   1.1.0" in
+        # the installed-version field) and would shadow the fixed parser for a
+        # day. Deployment rewrites this script, so its timestamp marks the
+        # parser generation.
+        $cacheStale = $false
+        $scriptPath = "$($MyInvocation.MyCommand.Path)"
+        if ($scriptPath -and (Test-Path -LiteralPath $scriptPath) -and
+            (Get-Item -LiteralPath $scriptPath).LastWriteTime -gt $cacheFileItem.LastWriteTime) {
+            $cacheStale = $true
+        }
+        if ($cacheStale) {
+            Write-Log 'cache predates the current collector script; re-scanning' 'Info'
+        } elseif ($age.TotalDays -lt 1 -and (Test-CachePayload -Path $cacheFile)) {
             $cached = @(Get-Content -LiteralPath $cacheFile -Raw | ConvertFrom-Json)
             ConvertTo-Json -InputObject @($cached) -Depth 6 -Compress
             exit 0
