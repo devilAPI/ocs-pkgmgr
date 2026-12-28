@@ -36,6 +36,14 @@ Behavior guarantees:
 
 - No package manager on the machine → `pm_available: false` row, exit 0 —
   **inventory is never broken**.
+- The Windows collector probes both winget sources (`winget` repo and
+  `msstore`). The Store source prints its terms-of-transaction notice until
+  those terms are accepted for the running account, and Windows never
+  persists that acceptance for `LocalSystem`. The collector therefore accepts
+  them automatically once per scan (`winget source update
+  --accept-source-agreements`), re-probes, and otherwise logs the notice as a
+  warning and skips the source: it is never an inventory error and never
+  blocks caching. `-NoStoreSource` skips the source entirely.
 - Scans are cached locally for one day; `-NoCache` forces a rescan. Winget
   uses `last-scan.json` and Brew uses `brew-last-scan.json`, so one
   provider cannot consume the other provider's cache. A **runner drops that

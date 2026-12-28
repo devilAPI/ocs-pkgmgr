@@ -16,6 +16,10 @@ param(
     [ValidateRange(1, 86400)]
     [int]$TimeoutSeconds = 120,
     [switch]$NoCache,
+    # Windows never persists the Microsoft Store source agreements for the
+    # LocalSystem account, so probing that source can only fail there.  This
+    # switch skips it entirely (winget-repo packages are inventoried either way).
+    [switch]$NoStoreSource,
     [string]$CacheDir = $(
         $base = if ($env:ProgramData) { $env:ProgramData } else { $env:TEMP }
         if (-not $base) { $base = [System.IO.Path]::GetTempPath() }
@@ -39,6 +43,11 @@ $script:LastTableColumnsResolved = $false
 # winget-repo and Microsoft Store packages live in separate sources and each
 # source reports only its own actionable package id, so both are inventoried.
 $script:WingetSources = @('winget', 'msstore')
+if ($NoStoreSource) { $script:WingetSources = @('winget') }
+# The Store source prints its terms of transaction and geographic-region
+# notice whenever the acceptance is not persisted for this account.
+$script:SourceAgreementPattern = 'requires that you view|Terms of Transaction|microsoft-store-terms-of-transaction|geographic region|Vereinbarungen|Nutzungsbedingungen|geografische Region|Conditions d.utilisation|Termini di transazione|Condiciones de uso'
+$script:AgreementsConfirmed = $false
 # APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND: an empty source is not an error.
 $script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
 $script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Kein|Aucun|Aucune|No hay|No se |Nessun|Non ci sono|Ning|Nenhum|Geen|Brak|Niczego|Yok|Yukseltme|Nincs|Ingen|Ei paiv|requires that you view|Terms of Transaction|microsoft-store-terms-of-transaction|geographic region|Vereinbarungen|Nutzungsbedingungen|geografische Region|Conditions d.utilisation|Termini di transazione|Condiciones de uso'
@@ -691,6 +700,23 @@ function Get-WingetScopeMap {
     return @{ Map = $map; Complete = $complete; Conflict = $conflict }
 }
 
+function Confirm-WingetSourceAgreements {
+    # Windows records the Microsoft Store source acceptance per user and never
+    # for LocalSystem, so --accept-source-agreements does not persist it across
+    # runs.  `winget source update` is the one automatic way to push it, so try
+    # exactly once per scan and report the outcome instead of failing the scan.
+    $result = Invoke-WingetCapture -WingetArgs @('source', 'update',
+        '--accept-source-agreements', '--disable-interactivity') `
+        -TimeoutSec ([math]::Min(120, $TimeoutSeconds))
+    if ($result.Code -eq 0) {
+        Write-Log 'winget source agreements accepted (winget source update)'
+        return $true
+    }
+    Write-Log ("winget source agreements could not be accepted automatically (exit " +
+        "$($result.Code)): $(@($result.Output)[0])") 'Warning'
+    return $false
+}
+
 function Get-WingetListProbe {
     # One `winget list` probe for a single source. An empty source is not an
     # error (APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND), and output that
@@ -698,9 +724,10 @@ function Get-WingetListProbe {
     param([string]$Source)
     $result = Invoke-WingetCapture -WingetArgs @('list', '--source', $Source,
         '--disable-interactivity', '--accept-source-agreements') -TimeoutSec $TimeoutSeconds
-    $probe = @{ Rows = @(); Ok = $true; Error = '' }
+    $probe = @{ Rows = @(); Ok = $true; Error = ''; Agreements = $false }
     if ($result.Code -eq 0) {
         $lines = @($result.Output | ForEach-Object { "$_" })
+        $probe.Agreements = [bool](@($lines | Where-Object { $_ -match $script:SourceAgreementPattern }).Count -gt 0)
         $probe.Rows = @(Convert-WingetList -Lines $lines)
         if ($script:LastTableHeaderIndex -lt 0) {
             $meaning = Resolve-NoTableMeaning -Lines $lines
@@ -744,6 +771,18 @@ function Invoke-WingetScan {
     foreach ($source in $script:WingetSources) {
         $countBefore = $script:InvalidPackageIdCount
         $probe = Get-WingetListProbe -Source $source
+        if ($probe.Agreements -and -not $script:AgreementsConfirmed) {
+            # One acceptance attempt, then one re-probe: a source that needs an
+            # interactive acceptance must not turn into a repeated prompt storm.
+            $script:AgreementsConfirmed = Confirm-WingetSourceAgreements
+            if ($script:AgreementsConfirmed) { $probe = Get-WingetListProbe -Source $source }
+        }
+        if ($probe.Agreements) {
+            Write-Log ("source '$source' requires its terms to be accepted interactively " +
+                '(Windows does not persist that acceptance for the LocalSystem account); ' +
+                "packages from this source are skipped - accept once as the interactive user " +
+                'or run this collector with -NoStoreSource') 'Warning'
+        }
         if (-not $probe.Ok) {
             if ($errorText) { $errorText += '; ' }
             $errorText += $probe.Error

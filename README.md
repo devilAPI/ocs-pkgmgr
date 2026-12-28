@@ -53,6 +53,42 @@ Every provider can be disabled in Settings — its tabs and dashboard/search cho
 
 Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* and the automatic upgrade. The runner applies each provider's own lock (winget pin, apt-mark hold, brew pin, flatpak mask, snap hold, pacman `--ignore`) for that run and releases it afterwards, so nothing stays pinned on the machine.
 
+### Microsoft Store source and its terms of acceptance
+
+The Windows collector inventories two winget sources: the community `winget`
+repo and `msstore`. The Store source prints *"The `msstore` source requires
+that you view the following agreements before using"* (terms of transaction +
+the 2-letter region note) until those terms are accepted for the account that
+runs winget. **Windows only persists that acceptance per user, never for the
+`LocalSystem` account** under which the OCS agent runs, so a scan can hit that
+notice on every run.
+
+What the collector does about it:
+
+1. every winget call already passes `--accept-source-agreements`;
+2. when the notice is detected in a probe, the collector runs
+   `winget source update --accept-source-agreements` **once per scan** to
+   accept the terms automatically, then re-probes the source;
+3. if Windows still refuses to persist the acceptance, the notice is logged
+   once as a warning (*"source 'msstore' requires its terms to be accepted
+   interactively… packages from this source are skipped"*) and the scan
+   continues with the `winget` rows. It is never an inventory error, it never
+   blocks caching, and it never prompts in a loop.
+
+When even that is not enough, either accept the terms once in an interactive
+session as the user who owns the machine (run `winget list --source msstore`
+and answer `Y`), or skip the source entirely:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File C:\ProgramData\OCSInventory\pkgmgr\winget-collector.ps1 -NoStoreSource
+```
+
+`-NoStoreSource` probes only the `winget` repo: Store apps are not inventoried,
+but nothing else changes. Machines whose Store apps cannot be upgraded by
+winget are unaffected either way, and Store packages that *are* upgradeable
+stay addressable through the `winget` source when they carry an actionable id.
+
 Status notes: winget / apt / pacman / flatpak / snap are stable; dnf / pkg
 are beta; brew is beta on Linux, macOS and Windows (through WSL2). **Real
 WSL/brew, macOS and FreeBSD machines remain untested** — those providers are

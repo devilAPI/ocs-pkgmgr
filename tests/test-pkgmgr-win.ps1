@@ -500,6 +500,68 @@ Assert-That ($brokenStoreScan.error -match 'table header not recognized') 'a tab
 Assert-That ($brokenStoreScan.error -match 'Spalte Eins') 'the error names the offending line'
 Assert-That (-not $brokenStoreScan.cacheable) 'an unparsed table blocks caching'
 
+
+Write-Host "== collector: Store source agreements are accepted automatically =="
+# Windows never persists the msstore acceptance for LocalSystem, so the
+# collector tries `winget source update --accept-source-agreements` exactly once
+# and then re-probes; the scan stays clean either way.
+$script:AgreementsConfirmed = $false
+$script:SourceAgreementPattern = ([regex]::Match($scanSource, '\$script:SourceAgreementPattern = ''([^'']*)''')).Groups[1].Value
+$msstoreNotice = @(
+    'The `msstore` source requires that you view the following agreements before using.',
+    'Terms of Transaction: https://aka.ms/microsoft-store-terms-of-transaction',
+    'The source requires the current machine''s 2-letter geographic region to be sent to the backend service to function properly (ex. "US").',
+    '',
+    'No installed package found matching input criteria.'
+)
+$script:sourceUpdateCalls = 0
+function Invoke-WingetCapture {
+    param([string[]]$WingetArgs, [int]$TimeoutSec)
+    if ($WingetArgs -contains 'upgrade') {
+        return @{ Code = 0; Output = @('Keine verfuegbaren Upgrades gefunden.') }
+    }
+    if (($WingetArgs -join ' ') -match '^source update') {
+        $script:sourceUpdateCalls = $script:sourceUpdateCalls + 1
+        return @{ Code = ${env:FAKE_SOURCE_UPDATE_RC} -eq $null ? 0 : [int]$env:FAKE_SOURCE_UPDATE_RC; Output = @('') }
+    }
+    if (($WingetArgs -join ' ') -match '--source msstore') {
+        if ($script:AgreementsConfirmed) {
+            return @{ Code = 0; Output = @($(New-Table -Headers @('Name','ID','Version',$germanAvail,$germanSource) -Columns $lcols -Rows @(
+                @('Store App', '9NBLGGH4NNS1', '1.2.3', '', 'msstore')))) }
+        }
+        return @{ Code = 0; Output = $msstoreNotice }
+    }
+    return @{ Code = 0; Output = @($t1RowsFixture) }
+}
+$accepted = Invoke-WingetScan
+Assert-That ($script:sourceUpdateCalls -eq 1) "the agreements are accepted exactly once per scan (was $($script:sourceUpdateCalls))"
+Assert-That ([string]::IsNullOrEmpty($accepted.error)) 'an accepted Store source reports no error'
+Assert-That ($accepted.cacheable) 'an accepted Store source keeps the payload cacheable'
+Assert-That (@($accepted.installed | Where-Object { $_.source -eq 'msstore' }).Count -eq 1) 'the Store row is inventoried after acceptance'
+Assert-That ($script:AgreementsConfirmed) 'the acceptance state is remembered for the rest of the scan'
+
+# When Windows refuses to persist the acceptance, the scan stays clean and the
+# source is simply skipped - never a repeated prompt storm.
+$script:AgreementsConfirmed = $false
+$script:sourceUpdateCalls = 0
+$env:FAKE_SOURCE_UPDATE_RC = '1'
+$refused = Invoke-WingetScan
+Remove-Item Env:FAKE_SOURCE_UPDATE_RC -ErrorAction SilentlyContinue
+Assert-That ($script:sourceUpdateCalls -eq 1) 'a refused acceptance is attempted only once'
+Assert-That ([string]::IsNullOrEmpty($refused.error)) 'a refused Store acceptance is not an inventory error'
+Assert-That ($refused.cacheable) 'a refused Store acceptance keeps the payload cacheable'
+Assert-That (@($refused.installed | Where-Object { $_.source -eq 'msstore' }).Count -eq 0) 'no Store rows without an accepted agreement'
+
+# -NoStoreSource skips the source entirely (no probe, no acceptance attempt).
+$script:AgreementsConfirmed = $false
+$script:sourceUpdateCalls = 0
+$script:WingetSources = @('winget')
+$noStore = Invoke-WingetScan
+Assert-That ($script:sourceUpdateCalls -eq 0) '-NoStoreSource never touches the source agreements'
+Assert-That ($noStore.installed.Count -eq 1) '-NoStoreSource still inventories winget-repo rows'
+Assert-That ([string]::IsNullOrEmpty($noStore.error)) '-NoStoreSource leaves no error behind'
+$script:WingetSources = @('winget', 'msstore')
+
 Write-Host "== collector without winget: inventory never breaks =="
 # run the collector with the same interpreter running this test
 $pwshExe = (Get-Process -Id $PID).Path
