@@ -2,6 +2,10 @@ export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
 	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
+	// shared with the dashboard notice; the manual check bypasses the cache
+	const updateCheckMod = await api.importModule(
+		"/extensions/pkgmgr/lib/updateCheck.js"
+	)
 
 	const ALL_MANAGERS = [
 		"winget",
@@ -36,6 +40,10 @@ export async function createComponent(api) {
 				runningAutomation: false,
 				automationMsg: null,
 				automationOk: false,
+				// version + manual update check (diagnoses a silent notice)
+				checkingUpdate: false,
+				latestRelease: null,
+				updateChecked: false,
 				allManagers: ALL_MANAGERS,
 				settings: {
 					auto_upgrade_enabled: false,
@@ -59,6 +67,28 @@ export async function createComponent(api) {
 			// a provider missing from the fleet must still be re-enableable.
 			managerList() {
 				return this.allManagers
+			},
+			// Version card: spoken status for the manual update check. A failed
+			// lookup says so instead of silently showing nothing, which is what
+			// made a silent dashboard notice impossible to diagnose.
+			updateInfoMessage() {
+				if (!this.updateChecked || this.checkingUpdate) return ""
+				if (!this.latestRelease) return this.$t("pkgmgr.version_check_failed")
+				const installed = String(this.settings.installed_version || "")
+				if (!installed) return this.$t("pkgmgr.version_unknown")
+				return updateCheckMod.isNewerVersion(this.latestRelease.version, installed)
+					? this.$t("pkgmgr.update_available", {
+							version: this.latestRelease.version,
+							installed,
+					  })
+					: this.$t("pkgmgr.version_up_to_date")
+			},
+			updateInfoClass() {
+				if (!this.latestRelease) return "text-warning"
+				const installed = String(this.settings.installed_version || "")
+				return updateCheckMod.isNewerVersion(this.latestRelease.version, installed)
+					? "text-warning"
+					: "text-success"
 			},
 		},
 
@@ -85,12 +115,28 @@ export async function createComponent(api) {
 					const settings = await this.$api.generic.get("/pkgmgr/settings/")
 					if (gen !== this.loadGen) return
 					this.settings = { ...this.settings, ...settings }
+					// does not block the panel and never throws
+					this.refreshUpdateInfo(false)
 				} catch (e) {
 					if (gen !== this.loadGen) return
 					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
 					if (gen === this.loadGen) this.loading = false
+				}
+			},
+
+			async refreshUpdateInfo(force = true) {
+				if (this.checkingUpdate) return
+				this.checkingUpdate = true
+				try {
+					const latest = await updateCheckMod.fetchLatestRelease({ force })
+					this.latestRelease = latest || null
+				} catch (e) {
+					this.latestRelease = null
+				} finally {
+					this.updateChecked = true
+					this.checkingUpdate = false
 				}
 			},
 
@@ -247,6 +293,38 @@ export async function createComponent(api) {
 								{{ formatDate(settings.last_index_refresh) }}
 							</div>
 							<div class="text-muted small">{{ $t('pkgmgr.settings_sources_hint') }}</div>
+						</div>
+					</div>
+					<div class="card mb-3">
+						<div class="card-header">{{ $t('pkgmgr.version_title') }}</div>
+						<div class="card-body">
+							<dl class="row mb-2">
+								<dt class="col-sm-4">{{ $t('pkgmgr.version_installed') }}</dt>
+								<dd class="col-sm-8">{{ settings.installed_version || $t('pkgmgr.version_unknown') }}</dd>
+								<dt class="col-sm-4">{{ $t('pkgmgr.version_latest') }}</dt>
+								<dd class="col-sm-8">
+									<span v-if="checkingUpdate" class="text-muted">{{ $t('pkgmgr.version_checking') }}</span>
+									<span v-else-if="latestRelease">{{ latestRelease.version }}</span>
+									<span v-else-if="updateChecked" class="text-warning">{{ $t('pkgmgr.version_check_failed') }}</span>
+									<span v-else class="text-muted">{{ $t('pkgmgr.version_unknown') }}</span>
+								</dd>
+							</dl>
+							<p v-if="updateInfoMessage" class="mb-2" :class="updateInfoClass">{{ updateInfoMessage }}</p>
+							<div class="d-flex gap-2 flex-wrap align-items-center">
+								<button
+									class="btn btn-secondary btn-sm"
+									:disabled="checkingUpdate"
+									@click="refreshUpdateInfo(true)"
+								>
+									{{ $t('pkgmgr.version_check_now') }}
+								</button>
+								<a
+									v-if="latestRelease"
+									:href="latestRelease.url"
+									target="_blank"
+									rel="noopener"
+								>{{ $t('pkgmgr.view_on_github') }}</a>
+							</div>
 						</div>
 					</div>
 					<div class="card mb-3">

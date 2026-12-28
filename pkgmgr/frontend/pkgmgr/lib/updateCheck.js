@@ -39,44 +39,42 @@ export function isNewerVersion(latest, installed) {
 	return false
 }
 
-// Resolves { version, url } when a newer release exists, else null.
-// fetchImpl/storage/now are injectable so the console tests can run offline.
-export async function checkForUpdate(
-	installed,
-	{ fetchImpl, storage, now = Date.now(), timeoutMs = 5000 } = {}
-) {
-	if (!installed || !parseVersion(installed)) return null
+// Resolves { version, url } for the latest release, or null when it cannot be
+// determined. `force` skips the cache (used by the manual check in Settings).
+// The cache is shared with checkForUpdate so a manual check also primes the
+// dashboard notice.
+export async function fetchLatestRelease({
+	fetchImpl,
+	storage,
+	now = Date.now(),
+	timeoutMs = 5000,
+	force = false,
+} = {}) {
 	const doFetch = fetchImpl ?? (typeof fetch === "function" ? fetch : null)
 	if (!doFetch) return null
 	const store =
 		storage ?? (typeof localStorage !== "undefined" ? localStorage : null)
 
-	// A fresh cached lookup skips the network entirely.
-	let cached = null
-	try {
-		const raw = store?.getItem?.(CACHE_KEY)
-		if (raw) {
-			const data = JSON.parse(raw)
-			if (
-				data &&
-				typeof data.ts === "number" &&
-				now - data.ts < UPDATE_CHECK_TTL_MS &&
-				data.version &&
-				data.url
-			) {
-				cached = data
+	if (!force) {
+		try {
+			const raw = store?.getItem?.(CACHE_KEY)
+			if (raw) {
+				const data = JSON.parse(raw)
+				if (
+					data &&
+					typeof data.ts === "number" &&
+					now - data.ts < UPDATE_CHECK_TTL_MS &&
+					data.version &&
+					data.url
+				) {
+					return { version: data.version, url: data.url }
+				}
 			}
+		} catch (e) {
+			/* unreadable cache: fall through to the network */
 		}
-	} catch (e) {
-		cached = null
-	}
-	if (cached) {
-		return isNewerVersion(cached.version, installed)
-			? { version: cached.version, url: cached.url }
-			: null
 	}
 
-	// Bounded fetch: an unresponsive API must not hang the dashboard.
 	let controller = null
 	let timer = null
 	if (typeof AbortController === "function") {
@@ -102,10 +100,22 @@ export async function checkForUpdate(
 		} catch (e) {
 			/* storage unavailable (private mode, quota): ignore */
 		}
-		return isNewerVersion(version, installed) ? { version, url } : null
+		return { version, url }
 	} catch (e) {
-		return null // offline / timeout / rate limit: no notice
+		return null // offline / timeout / rate limit
 	} finally {
 		if (timer) clearTimeout(timer)
 	}
+}
+
+// Resolves { version, url } when a newer release exists, else null.
+// fetchImpl/storage/now are injectable so the console tests can run offline.
+export async function checkForUpdate(
+	installed,
+	options = {}
+) {
+	if (!installed || !parseVersion(installed)) return null
+	const latest = await fetchLatestRelease(options)
+	if (!latest) return null
+	return isNewerVersion(latest.version, installed) ? latest : null
 }

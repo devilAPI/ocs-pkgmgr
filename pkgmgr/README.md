@@ -63,11 +63,14 @@ rollout and Settings.
   packages stop those processes/services first and the confirmation
   modal names them.
 - **Self-update notice** — the Dashboard compares the installed extension
-  version (read from the core extension registry) against the latest
-  GitHub release of this repository and shows a dismissible "PkgMgr
-  x.y.z is available" banner linking to the release. The check runs in
-  the browser, is cached for an hour, and every failure (offline, rate
-  limit, unparseable tag) silently yields no banner.
+  version (read from the extension manifest that ships with the deployed
+  files) against the latest GitHub release of this repository and shows a
+  **non-dismissible** "PkgMgr x.y.z is available" banner linking to the
+  release; it clears only when the newer version is actually installed.
+  Settings → *Version & updates* shows the installed version, the latest
+  release and an explicit reason when the lookup fails, with a
+  cache-bypassing "Check now". The check runs in the browser, is cached
+  for an hour, and never breaks the page.
 
 ## Requirements
 

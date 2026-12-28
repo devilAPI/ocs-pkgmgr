@@ -1166,15 +1166,85 @@ def test_dashboard_exposes_the_installed_extension_version(
     assert response.data["installed_version"] == "1.2.3"
 
 
-def test_installed_extension_version_survives_a_missing_registry(monkeypatch):
+def test_installed_extension_version_never_raises(db, monkeypatch):
+    """The dashboard calls this on every request, so it must never raise."""
+
+    from pathlib import Path
+
     from django.apps import apps as django_apps
 
     def boom(*args, **kwargs):
         raise LookupError("no registry")
 
-    # No exception may escape: the dashboard calls this on every request.
+    # Registry unusable: the manifest on disk still answers.
     monkeypatch.setattr(django_apps, "get_model", boom)
+    assert views._installed_extension_version() != ""
+
+    # Manifest unusable too: empty string, still no exception.
+    def broken_read_text(self, *args, **kwargs):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(Path, "read_text", broken_read_text)
     assert views._installed_extension_version() == ""
 
-    monkeypatch.undo()
-    assert isinstance(views._installed_extension_version(), str)
+
+def test_installed_version_prefers_the_manifest_over_a_stale_registry(
+    db, monkeypatch
+):
+    """The registry row keeps the version recorded at install time.
+
+    Deploying new files without reinstalling the extension leaves that row
+    behind (observed: files at 1.1.0, registry at 0.1.0), which would make the
+    dashboard notice fire forever. The manifest next to the app ships with the
+    deployed code, so it wins; the registry is only a fallback.
+    """
+
+    import json as jsonlib
+    from pathlib import Path
+
+    manifest = Path(views.__file__).resolve().parent / "extension.json"
+    expected = jsonlib.loads(manifest.read_text(encoding="utf-8"))["version"]
+    assert views._installed_extension_version() == expected
+
+    from django.apps import apps as django_apps
+
+    real_get_model = django_apps.get_model
+
+    class _Row:
+        version = "0.0.1"
+
+    class _Manager:
+        def filter(self, **kwargs):
+            return self
+
+        def first(self):
+            return _Row()
+
+    class _FakeModel:
+        objects = _Manager()
+
+    def fake_get_model(app_label, model_name=None, *args, **kwargs):
+        if app_label == "extension":
+            return _FakeModel
+        return real_get_model(app_label, model_name, *args, **kwargs)
+
+    # Manifest wins even when the registry disagrees.
+    monkeypatch.setattr(django_apps, "get_model", fake_get_model)
+    assert views._installed_extension_version() == expected
+
+
+def test_settings_payload_includes_the_installed_version(api_rf, user, db):
+    view = views.PkgSettingsView()
+    request = _get_request(view, api_rf, "/pkgmgr/settings/", user)
+    response = view.get(request)
+    assert response.status_code == 200
+    assert response.data["installed_version"] == views._installed_extension_version()
+    # read-only: the PATCH response carries it too, and saving must not choke
+    # on the extra key (it is not a serializer field).
+    patch_request = view.initialize_request(
+        api_rf.patch("/pkgmgr/settings/", {}, format="json")
+    )
+    patch_request.user = user
+    response = view.patch(patch_request)
+    assert response.status_code == 200
+    assert response.data["installed_version"] == views._installed_extension_version()

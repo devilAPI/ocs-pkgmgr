@@ -77,10 +77,11 @@ export async function createComponent(api) {
 				errored: false,
 				errormsg: null,
 				stats: null,
-				// self-update notice: installed version + newer GitHub release
+				// self-update notice: installed version + newer GitHub release.
+				// Deliberately not dismissible: it disappears only when the newer
+				// release is actually installed.
 				installedVersion: "",
 				updateAvailable: null,
-				updateDismissed: false,
 				// automation is a separate lightweight endpoint on the new
 				// backend; null falls back to legacy stats.automation
 				automationStatus: null,
@@ -443,8 +444,8 @@ export async function createComponent(api) {
 				<Loader v-else-if="loading" />
 				<template v-else>
 					<div
-						v-if="updateAvailable && !updateDismissed"
-						class="alert alert-info alert-dismissible fade show d-flex align-items-center gap-2"
+						v-if="updateAvailable"
+						class="alert alert-info d-flex align-items-center gap-2"
 						role="alert"
 					>
 						<span>
@@ -456,12 +457,6 @@ export async function createComponent(api) {
 							rel="noopener"
 							class="alert-link"
 						>{{ $t('pkgmgr.view_on_github') }}</a>
-						<button
-							type="button"
-							class="btn-close ms-auto"
-							:aria-label="$t('pkgmgr.dismiss')"
-							@click="updateDismissed = true"
-						></button>
 					</div>
 					<div v-if="automationWarning" class="alert alert-warning alert-dismissible fade show" role="alert">
 						{{ automationWarning }}

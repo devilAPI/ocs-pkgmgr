@@ -603,7 +603,11 @@ class PkgSettingsView(APIView):
     queryset = PkgSettings.objects.all()
 
     def get(self, request):
-        return Response(PkgSettingsSerializer(PkgSettings.load()).data)
+        data = dict(PkgSettingsSerializer(PkgSettings.load()).data)
+        # The Settings panel shows the running version and offers a manual
+        # update check; the value is read-only and never saved back.
+        data["installed_version"] = _installed_extension_version()
+        return Response(data)
 
     def _update(self, request, partial=False):
         settings = PkgSettings.load()
@@ -613,7 +617,9 @@ class PkgSettingsView(APIView):
         from .automation_task import sync_scheduler_row
 
         sync_scheduler_row(settings)
-        return Response(serializer.data)
+        data = dict(serializer.data)
+        data["installed_version"] = _installed_extension_version()
+        return Response(data)
 
     def put(self, request):
         return self._update(request, partial=False)
@@ -850,13 +856,24 @@ def _pending_bucket(pending):
 
 
 def _installed_extension_version():
-    """Installed version from the core extension registry, '' when unknown.
+    """Version of the extension code that is actually running, '' if unknown.
 
-    The console compares this against the latest GitHub release to show an
-    update notice; a registry that is missing or unreadable must never break
-    the dashboard, so every failure degrades to an empty string.
+    The manifest next to the app wins: it ships with the deployed files, while
+    the core registry row keeps whatever version was recorded when the
+    extension was installed and goes stale after an upgrade (observed in
+    practice: files at 1.1.0, registry still at 0.1.0). The registry is only a
+    fallback for a missing/unreadable manifest. Every failure degrades to an
+    empty string - this runs on every dashboard request and must never raise.
     """
 
+    try:
+        manifest = Path(__file__).resolve().parent / "extension.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        version = str(data.get("version") or "").strip()
+        if version:
+            return version
+    except Exception:  # pragma: no cover - defensive
+        pass
     try:
         from django.apps import apps
 

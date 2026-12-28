@@ -1715,11 +1715,81 @@ test("dashboard exposes the installed version for the update notice", async () =
 	const state = comp.data()
 	assert.equal(state.installedVersion, "")
 	assert.equal(state.updateAvailable, null)
-	assert.equal(state.updateDismissed, false)
+	// the notice is not dismissible: it clears only when the release is installed
+	assert.equal(Object.prototype.hasOwnProperty.call(state, "updateDismissed"), false)
 	const source = readFileSync(join(FRONTEND, "components/PkgDashboard.js"), "utf8")
 	assert.match(source, /checkForUpdate/)
 	assert.match(source, /stats\?\.installed_version/)
 	assert.match(source, /pkgmgr\.update_available/)
+})
+
+test("fetchLatestRelease reports the release even when it is not newer", async () => {
+	const { fetchLatestRelease } = await loadFrontend("lib/updateCheck.js")
+	const latest = await fetchLatestRelease({
+		fetchImpl: async () => ({
+			ok: true,
+			json: async () => ({ tag_name: "v1.1.0", html_url: "https://example.test/1.1.0" }),
+		}),
+		storage: memoryStorage(),
+		now: 1000,
+	})
+	assert.deepEqual(latest, { version: "1.1.0", url: "https://example.test/1.1.0" })
+	// Every test passes fetchImpl explicitly: a test must never touch the
+	// network (Node ships a global fetch, so silence it here).
+	const savedFetch = globalThis.fetch
+	globalThis.fetch = undefined
+	try {
+		assert.equal(await fetchLatestRelease({ storage: memoryStorage() }), null)
+	} finally {
+		globalThis.fetch = savedFetch
+	}
+})
+
+test("fetchLatestRelease force=true ignores a warm cache", async () => {
+	const { fetchLatestRelease } = await loadFrontend("lib/updateCheck.js")
+	const storage = memoryStorage()
+	let calls = 0
+	const fetchImpl = async () => {
+		calls++
+		return { ok: true, json: async () => ({ tag_name: "v2.0.0" }) }
+	}
+	await fetchLatestRelease({ fetchImpl, storage, now: 1000 })
+	const cached = await fetchLatestRelease({ fetchImpl, storage, now: 1500 })
+	assert.equal(cached.version, "2.0.0")
+	assert.equal(calls, 1)
+	const forced = await fetchLatestRelease({ fetchImpl, storage, now: 1500, force: true })
+	assert.equal(forced.version, "2.0.0")
+	assert.equal(calls, 2, "force must bypass the cache")
+})
+
+test("the dashboard notice is not dismissible", async () => {
+	const comp = await component("components/PkgDashboard.js")
+	const state = comp.data()
+	assert.equal(
+		Object.prototype.hasOwnProperty.call(state, "updateDismissed"),
+		false,
+		"no dismissed flag: the notice clears only when the release is installed"
+	)
+	const source = readFileSync(join(FRONTEND, "components/PkgDashboard.js"), "utf8")
+	const notice = source.slice(source.indexOf("updateAvailable"), source.indexOf("updateAvailable") + 1200)
+	assert.doesNotMatch(notice, /btn-close/)
+	assert.doesNotMatch(source, /updateDismissed/)
+})
+
+test("settings shows the installed version and can check on demand", async () => {
+	const comp = await component("components/PkgSettingsPanel.js")
+	const state = comp.data()
+	assert.equal(state.checkingUpdate, false)
+	assert.equal(state.latestRelease, null)
+	assert.equal(state.updateChecked, false)
+	assert.equal(typeof comp.methods.refreshUpdateInfo, "function")
+	const source = readFileSync(
+		join(FRONTEND, "components/PkgSettingsPanel.js"),
+		"utf8"
+	)
+	assert.match(source, /pkgmgr\.version_installed/)
+	assert.match(source, /installed_version/)
+	assert.match(source, /fetchLatestRelease/)
 })
 
 // ---------------------------------------------------------------------------

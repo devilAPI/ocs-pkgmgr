@@ -146,15 +146,23 @@ deployment packages — no agent-side scheduled task is needed.
   family (`0x8A15002B` / `-1978335189`) when the package is simply not
   installed; the runner treats that family — and an unrecognizable table
   — as "absent, continue", and fails closed on every other nonzero code.
-- **Self-update notice**: `/pkgmgr/dashboard/` returns `installed_version`
-  from the core `extension.Extension` registry row (`django_app="pkgmgr"`);
+- **Self-update notice**: `/pkgmgr/dashboard/` and `/pkgmgr/settings/` return
+  `installed_version`, read from `backend/pkgmgr/extension.json` first (it
+  ships with the deployed files) and only then from the core
+  `extension.Extension` registry row, which keeps the version recorded at
+  install time and goes stale after an upgrade (seen in practice: files at
+  1.1.0, registry at 0.1.0);
   any lookup failure degrades to `""`. The console compares it against
   `https://api.github.com/repos/devilAPI/ocs-pkgmgr/releases/latest` in the
   browser (`lib/updateCheck.js`), caches the answer in `localStorage` for an
   hour, and never surfaces an error — a malformed tag or a rate-limited API
   means "no banner", not a broken dashboard. Keep the version in
   `backend/pkgmgr/extension.json` and the Git tag in step, or the notice
-  fires (or fails to fire) wrongly.
+  fires (or fails to fire) wrongly. The banner is intentionally **not
+  dismissible** - it clears only when the newer release is installed - and
+  Settings carries a version card with the installed version, the latest
+  release and an explicit failure reason plus a cache-bypassing "Check now",
+  so a silent notice is diagnosable instead of invisible.
 - **winget table parsing (locale)**: winget localizes its table output and
   there is no `LC_ALL` lever on Windows, so detection must not depend on
   translated words. `Find-WingetTableHeader` anchors on the dashed rule
