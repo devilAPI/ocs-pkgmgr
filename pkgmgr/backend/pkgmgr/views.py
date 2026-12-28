@@ -90,6 +90,17 @@ def _runner_entries_for(asset_ids, manager="", groups=None):
     return runner_entries_for(asset_ids, manager=manager, groups=groups)
 
 
+def _failure_detail(prefix, exc, limit=300):
+    """Name the cause of an unexpected failure in the API response.
+
+    "see server logs" made every failure a log hunt; the traceback still goes
+    to the log, but the response now carries the exception text.
+    """
+
+    reason = " ".join(str(exc).strip().split()) or exc.__class__.__name__
+    return f"{prefix}: {reason[:limit]} (full traceback in the server log)"
+
+
 class JobBuildError(Exception):
     """A build failure inside the job's creation transaction."""
 
@@ -161,9 +172,11 @@ def _build_and_assign(job, request, context=None):
         )
     except (ValueError, TargetResolutionError) as exc:
         raise JobBuildError(exc, 400)
-    except Exception:
+    except Exception as exc:
         logger.exception("pkgmgr job %s: package creation failed", job.id)
-        raise JobBuildError("package creation failed; see server logs", 500)
+        # An opaque "see server logs" forced a log hunt for every build
+        # failure; name the cause and keep the traceback in the log.
+        raise JobBuildError(_failure_detail("package creation failed", exc), 500)
 
 
 class BoundedLimitOffsetPagination(LimitOffsetPagination):
@@ -744,9 +757,9 @@ class PkgmgrRepoRolloutView(APIView):
             packages, skipped = build_repository_rollout(repos, asset_ids, override=override)
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=400)
-        except Exception:
+        except Exception as exc:
             logger.exception("pkgmgr: repository rollout failed")
-            return Response({"detail": "rollout failed; see server logs"}, status=500)
+            return Response({"detail": _failure_detail("rollout failed", exc)}, status=500)
         notices = [
             f"{repo.name}: {PACMAN_FULL_SYNC_NOTICE}"
             for repo in repos
@@ -1282,9 +1295,9 @@ class PkgmgrAutomationRunView(APIView):
                 return Response({"detail": str(exc)}, status=400)
         try:
             result = run_auto_upgrade(asset_ids=resolved_scope)
-        except Exception:
+        except Exception as exc:
             logger.exception("pkgmgr: manual automation run failed")
-            return Response({"detail": "run failed; see server logs"}, status=500)
+            return Response({"detail": _failure_detail("run failed", exc)}, status=500)
         return Response(result)
 
 

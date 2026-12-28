@@ -1286,3 +1286,76 @@ def test_by_manager_chart_counts_only_available_managers(assets, user, api_rf, m
     assert by_manager["none"] == 1
     # The frontend plots exactly these keys.
     assert set(by_manager) == {"apt", "flatpak", "none"}
+
+
+def test_storage_failure_names_the_media_root():
+    """An unwritable file store must not surface as an opaque failure.
+
+    Package creation stores the runner script through the core FileManager; on
+    an apt install MEDIA_ROOT is often root-owned while the API runs as a
+    service user, so the write fails. The message has to say what to fix.
+    """
+
+    from extensions.pkgmgr import storage
+
+    class _FailingFile:
+        def save(self, name, content, save=True):
+            raise PermissionError(13, "Permission denied")
+
+    class _Handle:
+        file = _FailingFile()
+
+    with pytest.raises(storage.StorageWriteError) as excinfo:
+        storage._save_stored_file(_Handle(), "winget-runner.ps1", b"x")
+    message = str(excinfo.value)
+    assert "winget-runner.ps1" in message
+    assert "MEDIA_ROOT=" in message
+    assert "must be writable by the API service user" in message
+
+
+def test_job_build_error_report_includes_the_reason(assets, user, api_rf, monkeypatch):
+    """The 500 detail carries the cause instead of "see server logs"."""
+
+    from extensions.pkgmgr import storage
+
+    def boom(*args, **kwargs):
+        raise storage.StorageWriteError(
+            "cannot store 'winget-runner.ps1' in the core file store: "
+            "[Errno 13] Permission denied; MEDIA_ROOT=/srv/media must be writable"
+        )
+
+    monkeypatch.setattr(views, "_runner_entries_for", boom)
+    assets[0].osname = "Microsoft Windows 11 Pro"
+    assets[0].save()
+    from django.contrib.auth.models import Permission
+
+    for codename, app_label in (("add_pkgjob", "pkgmgr"), ("view_pkgjob", "pkgmgr")):
+        user.user_permissions.add(
+            Permission.objects.get(codename=codename, content_type__app_label=app_label)
+        )
+    view = views.PkgJobViewSet()
+    view.action_map = {"post": "create"}
+    view.action = "create"
+    request = view.initialize_request(
+        api_rf.post(
+            "/pkgmgr/jobs/",
+            {
+                "type": "upgrade",
+                "package_id": "angryziber.AngryIPScanner",
+                "manager": "winget",
+                "target_type": "machine",
+                "target_ids": [assets[0].id],
+                "confirmed_asset_ids": [assets[0].id],
+                "confirmed_close_processes": [],
+                "confirmed_close_processes_by_os": {"WIN": [], "LIN": [], "MAC": []},
+            },
+            format="json",
+        )
+    )
+    request.user = user
+    response = view.create(request)
+    assert response.status_code == 500
+    detail = str(response.data["detail"])
+    assert "package creation failed:" in detail
+    assert "MEDIA_ROOT=/srv/media" in detail
+    assert "see server logs" not in detail

@@ -35,6 +35,31 @@ class IndexLockUnavailable(RuntimeError):
     """Another worker holds the index refresh lock."""
 
 
+class StorageWriteError(RuntimeError):
+    """The core file store rejected a write (usually MEDIA_ROOT permissions).
+
+    Package creation stores the runner script through the core FileManager, so
+    an unwritable MEDIA_ROOT aborts the whole job build. The message names the
+    directory and the reason instead of leaving an opaque failure behind.
+    """
+
+
+def _save_stored_file(handle, file_name, content):
+    """Save *content* into the core file store, naming the cause on failure."""
+
+    try:
+        handle.file.save(file_name, content, save=True)
+    except OSError as exc:
+        from django.conf import settings
+
+        media_root = getattr(settings, "MEDIA_ROOT", "<unset>")
+        raise StorageWriteError(
+            f"cannot store '{file_name}' in the core file store: {exc}; "
+            f"MEDIA_ROOT={media_root} must be writable by the API service user"
+        ) from exc
+    return handle
+
+
 def package_dir():
     return Path(__file__).resolve().parent
 
@@ -61,8 +86,7 @@ def store_script(file_name, linked_model=PKGMGR_FILE_LINKED_MODEL):
         mimetype=mimetypes.guess_type(file_name)[0] or "application/octet-stream",
         linked_model=PKGMGR_FILE_LINKED_MODEL,
     )
-    fm.file.save(file_name, ContentFile(content), save=True)
-    return fm
+    return _save_stored_file(fm, file_name, ContentFile(content))
 
 
 def store_content(file_name, content, linked_model=PKGMGR_FILE_LINKED_MODEL):
@@ -78,8 +102,7 @@ def store_content(file_name, content, linked_model=PKGMGR_FILE_LINKED_MODEL):
         mimetype="application/json",
         linked_model=PKGMGR_FILE_LINKED_MODEL,
     )
-    fm.file.save(file_name, ContentFile(raw), save=True)
-    return fm
+    return _save_stored_file(fm, file_name, ContentFile(raw))
 
 
 def read_bounded(response, max_bytes=DEFAULT_MAX_HTTP_BYTES):
