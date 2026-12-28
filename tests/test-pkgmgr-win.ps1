@@ -454,7 +454,15 @@ function Invoke-WingetCapture {
         return @{ Code = 0; Output = @('Keine verfuegbaren Upgrades gefunden.') }
     }
     if (($WingetArgs -join ' ') -match '--source msstore') {
-        return @{ Code = 0; Output = @('Kein installiertes Paket gefunden, das den Eingabekriterien entspricht.') }
+        # verbatim output of `winget list --source msstore` on a machine with no
+        # Store packages: the agreements preamble plus the notice, no table
+        return @{ Code = 0; Output = @(
+            'The `msstore` source requires that you view the following agreements before using.',
+            'Terms of Transaction: https://aka.ms/microsoft-store-terms-of-transaction',
+            'The source requires the current machine''s 2-letter geographic region to be sent to the backend service to function properly (ex. "US").',
+            '',
+            'No installed package found matching input criteria.'
+        ) }
     }
     if (($WingetArgs -join ' ') -match '--scope') {
         return @{ Code = 0; Output = @($t1RowsFixture) }
@@ -477,10 +485,12 @@ function Invoke-WingetCapture {
         return @{ Code = 0; Output = @('Keine verfuegbaren Upgrades gefunden.') }
     }
     if (($WingetArgs -join ' ') -match '--source msstore') {
+        # prose lines are NOT a table (single spaces only), even when the
+        # alignment-based parse finds no header
         return @{ Code = 0; Output = @(
-            'Spalte Eins     Spalte Zwei   Spalte Drei',
-            'foo             bar           baz',
-            'alpha           beta          gamma'
+            'The msstore source requires that you view the following agreements before using.',
+            'Spalte Eins   Spalte Zwei   Spalte Drei',
+            'foo           bar           baz'
         ) }
     }
     return @{ Code = 0; Output = @($t1RowsFixture) }

@@ -41,7 +41,7 @@ $script:LastTableColumnsResolved = $false
 $script:WingetSources = @('winget', 'msstore')
 # APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND: an empty source is not an error.
 $script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
-$script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Kein|Aucun|Aucune|No hay|No se |Nessun|Non ci sono|Ning|Nenhum|Geen|Brak|Niczego|Yok|Yukseltme|Nincs|Ingen|Ei paiv|Keine Pakete|Geen pakket'
+$script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Kein|Aucun|Aucune|No hay|No se |Nessun|Non ci sono|Ning|Nenhum|Geen|Brak|Niczego|Yok|Yukseltme|Nincs|Ingen|Ei paiv|requires that you view|Terms of Transaction|microsoft-store-terms-of-transaction|geographic region|Vereinbarungen|Nutzungsbedingungen|geografische Region|Conditions d.utilisation|Termini di transazione|Condiciones de uso'
 if (-not $LogDir) {
     $LogDir = if ($env:PKG_LOG_DIR) { $env:PKG_LOG_DIR } else { Join-Path $CacheDir 'logs' }
 }
@@ -398,10 +398,11 @@ function Resolve-NoTableMeaning {
     if ($unrecognized.Count -eq 0) {
         return @{ Empty = $true; Detail = '' }
     }
-    # Two column-ish lines or three unknown lines mean a table we failed to
-    # recognise rather than a notice.
+    # A table is recognised by ALIGNMENT (>= 2 spaces between columns), never
+    # by line count: msstore's agreements preamble is three prose lines with
+    # single spaces only and must not be mistaken for a table.
     $columnish = @($unrecognized | Where-Object { $_ -match '\S\s{2,}\S' })
-    $looksTabular = ($unrecognized.Count -ge 3) -or ($columnish.Count -ge 2)
+    $looksTabular = $columnish.Count -ge 2
     return @{ Empty = (-not $looksTabular); Detail = "$($unrecognized[0])" }
 }
 
