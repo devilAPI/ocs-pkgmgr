@@ -110,8 +110,12 @@ export async function createComponent(api) {
 
 		computed: {
 			managerTabs() {
+				// Only providers that are actually AVAILABLE on this machine get a
+				// sub-tab: e.g. Windows without WSL reports a brew state with
+				// pm_available=false and must not show a Homebrew pill.
 				const keys = []
 				for (const state of this.states) {
+					if (state.pm_available === false || state.pm_available === "false") continue
 					const key = this.stateManager(state)
 					if (!keys.includes(key)) keys.push(key)
 				}

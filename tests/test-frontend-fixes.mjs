@@ -1324,6 +1324,44 @@ test("asset slot renders per-manager states and accepts legacy/empty responses",
 	assert.deepEqual(ctx.states, [])
 })
 
+test("asset slot hides sub-tabs of unavailable providers", async () => {
+	// Windows with winget available but WSL/brew not installed: the brew
+	// state row (pm_available=false) must not produce a Homebrew pill.
+	let machineResponse = {
+		results: [
+			{ id: 1, manager: "winget", pm_available: true },
+			{ id: 2, manager: "brew", pm_available: false },
+		],
+	}
+	const generic = makeGeneric({
+		get: async () => {
+			if (machineResponse.results) {
+				return machineResponse
+			}
+			return machineResponse
+		},
+	})
+	const comp = await component("components/PkgAssetSlot.js")
+	const ctx = instantiate(comp, {
+		props: { assetId: "5" },
+		mocks: { $api: { generic } },
+	})
+	ctx.permsOk = true
+	ctx.permsChecked = true
+	await ctx.load()
+	assert.equal(ctx.states.length, 2)
+	assert.deepEqual(ctx.managerTabs, [])
+	machineResponse = {
+		results: [
+			{ id: 1, manager: "winget", pm_available: true },
+			{ id: 2, manager: "brew", pm_available: false },
+			{ id: 3, manager: "apt", pm_available: true },
+		],
+	}
+	await ctx.load()
+	assert.deepEqual(ctx.managerTabs.map((t) => t.key), ["", "winget", "apt"])
+})
+
 test("asset navigation to an empty ID invalidates the previous load", async () => {
 	const pending = deferred()
 	const generic = makeGeneric({ get: () => pending.promise })
