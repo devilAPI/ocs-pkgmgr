@@ -1731,16 +1731,22 @@ def upstream_search(manager, query):
         # Chocolatey's public OData v2 feed.  The filter restricts the result
         # to latest versions, so one package appears once; $top caps the page
         # and the shared search cache/throttle bound the request rate.
+        # The search term is an OData quoted literal, so an apostrophe in the
+        # query would end it early (and could inject further OData syntax).
+        # Doubling it is the OData escape; the length cap keeps the URL bounded.
+        term = query.replace("'", "''")[:120]
         url = (
             "https://community.chocolatey.org/api/v2/Search()?"
             "%24filter=IsLatestVersion&%24search="
-            + urllib.parse.quote("'" + query + "'")
+            + urllib.parse.quote("'" + term + "'")
             + "&%24top=20&%24skip=0"
         )
         data = _http_get_json(url, headers={"Accept": "application/json"})
         results = []
         for entry in (data or {}).get("d", {}).get("results") or []:
-            name = entry.get("Id") or entry.get("Title") or ""
+            # The id is what a deployment names, so an entry without one is
+            # useless - a display title is never a substitute for it.
+            name = (entry.get("Id") or "").strip()
             if not name or len(results) >= 50:
                 continue
             results.append(

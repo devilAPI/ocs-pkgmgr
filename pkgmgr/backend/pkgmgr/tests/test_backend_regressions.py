@@ -1849,3 +1849,48 @@ def test_ingested_choco_and_apk_rows_feed_the_dashboard(assets, user, api_rf, mo
     assert by_manager["apk"] == 1
     assert response.data["coverage"]["pending_upgrades"] == 1
     assert PkgInstalled.objects.filter(manager="choco", is_upgradable=True).count() == 1
+
+
+def test_choco_search_escapes_the_odata_literal(monkeypatch):
+    """An apostrophe in the query must not end the OData literal early."""
+
+    seen = {}
+
+    def fake_get_json(url, headers=None):
+        seen["url"] = url
+        return {
+            "d": {
+                "results": [
+                    {"Id": "7zip", "Title": "7-Zip", "Version": "24.09"},
+                    {"Title": "no id - skipped"},
+                ]
+            }
+        }
+
+    monkeypatch.setattr(services, "_http_get_json", fake_get_json)
+    results = services.upstream_search("choco", "handbrake's tool")
+
+    from urllib.parse import unquote
+
+    assert "IsLatestVersion" in unquote(seen["url"])
+    # doubled apostrophe = the OData escape, not an early terminator
+    assert "'handbrake''s tool'" in unquote(seen["url"])
+    assert results == [
+        {
+            "PackageIdentifier": "7zip",
+            "Name": "7-Zip",
+            "Version": "24.09",
+            "Publisher": "Chocolatey",
+        }
+    ]
+
+
+def test_apk_and_nix_have_no_upstream_search(monkeypatch):
+    """No invented search results for the two providers without a query API."""
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("apk/nix must not call an upstream search API")
+
+    monkeypatch.setattr(services, "_http_get_json", boom)
+    assert services.upstream_search("apk", "curl") == []
+    assert services.upstream_search("nix", "ripgrep") == []
