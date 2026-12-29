@@ -241,6 +241,26 @@ python manage.py pkgmgr_setup                # template sections + scheduler row
 # restart the application server, reload the console
 ```
 
+**Upgrading an existing installation** is the same copy plus one migration run;
+the extension keeps its `.installed` marker, so do not delete the directory:
+
+```bash
+sudo tar xzf ocs-pkgmgr-extension-<version>.tar.gz -C /tmp
+sudo rsync -a /tmp/pkgmgr/backend/  /opt/ocs-backend/extensions/pkgmgr/
+sudo rsync -a /tmp/pkgmgr/frontend/ /var/www/ocsfrontend/public/extensions/pkgmgr/
+
+cd /opt/ocs-backend
+python manage.py showmigrations pkgmgr | tail -3   # which migration is applied
+python manage.py migrate pkgmgr                    # apply the new one
+python manage.py makemigrations pkgmgr --check --dry-run   # must say "No changes"
+python manage.py pkgmgr_setup                      # refreshes sections + bootstrap scripts
+sudo systemctl restart ocsinventory-backend        # your unit name
+```
+
+`pkgmgr_setup` is what pushes the new collector scripts (`choco-collector.ps1`
+in 1.5.0, `pkgmgr-runner.ps1` in 1.6.0) to the fleet, so it is not optional after
+an upgrade that adds a provider or renames a script.
+
 The console picks up the **PkgMgr** menu entry automatically. Production
 deployment details (permissions, cron housekeeping, agent fleet rollout,
 updates): [`docs/DEPLOY.md`](docs/DEPLOY.md) — full usage documentation:
