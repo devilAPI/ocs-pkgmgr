@@ -258,7 +258,8 @@
     "machines_total": "Maschinen mit Paketdaten",
     "machines_filter": "Nach Maschinenname filtern",
     "machines_empty": "Noch keine Maschine hat Paketdaten gemeldet.",
-    "machines_hint": "Eine Zeile pro Maschine: die Badges zeigen jeden Paketmanager mit seinen ausstehenden Updates, die Zahl ist die Summe über alle verfügbaren Manager. Die Daten aktualisieren sich beim nächsten Agent-Kontakt."
+    "machines_hint": "Eine Zeile pro Maschine: die Badges zeigen jeden Paketmanager mit seinen ausstehenden Updates, die Zahl ist die Summe über alle verfügbaren Manager. Die Daten aktualisieren sich beim nächsten Agent-Kontakt.",
+    "group_identical": "Identische Pakete gruppieren"
   },
   "category.Package managers": "Paket-Manager"
 }

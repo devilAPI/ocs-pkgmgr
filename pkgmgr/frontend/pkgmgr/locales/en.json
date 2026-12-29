@@ -258,7 +258,8 @@
     "machines_total": "Machines with package data",
     "machines_filter": "Filter by machine name",
     "machines_empty": "No machine has reported package data yet.",
-    "machines_hint": "One row per machine: the badges show each package manager with its pending upgrades, the number is the sum over all available providers. Data refreshes on the next agent contact."
+    "machines_hint": "One row per machine: the badges show each package manager with its pending upgrades, the number is the sum over all available providers. Data refreshes on the next agent contact.",
+    "group_identical": "Group identical packages"
   },
   "category.Package managers": "Package managers"
 }

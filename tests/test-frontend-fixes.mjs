@@ -288,6 +288,49 @@ test("installed row actions target row.asset rather than assetFilter", async () 
 	assert.equal(opened, true)
 })
 
+test("installed table collapses identical packages into one machine line", async () => {
+	const comp = await component("components/PkgInstalledTable.js")
+	const base = {
+		manager: "winget",
+		package_id: "Microsoft.Edge",
+		name: "Microsoft Edge",
+		available_version: "",
+		is_upgradable: false,
+		scope: "machine",
+		source: "winget",
+	}
+	const states = [
+		{ ...base, id: 1, asset: 3, asset_name: "PPNB100", installed_version: "159.0.4402.78" },
+		{ ...base, id: 2, asset: 1, asset_name: "Hyper-V2025-1", installed_version: "159.0.4402.78" },
+		{ ...base, id: 3, asset: 4, asset_name: "PPMX", installed_version: "159.0.4402.78" },
+		// an older build on another machine stays its own row
+		{ ...base, id: 4, asset: 1, asset_name: "Hyper-V2025-1", installed_version: "158.0.4400.11" },
+	]
+	const generic = makeGeneric({
+		get: (url) => (url === "/pkgmgr/installed/" ? { results: states, next: null } : undefined),
+	})
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+	assert.equal(ctx.rowdata.length, 2)
+	const grouped = ctx.rowdata.find((row) => row.installed_version === "159.0.4402.78")
+	assert.equal(grouped.asset_name, "Hyper-V2025-1, PPMX, PPNB100")
+	assert.deepEqual(grouped.asset_ids, [1, 4, 3])
+	assert.equal(grouped.machine_count, 3)
+	assert.equal(grouped.asset, 1)
+
+	// the row action targets every machine in the group
+	ctx.$refs.jobModal.open = () => {}
+	ctx.openActionModal(grouped, "upgrade")
+	await flush()
+	assert.deepEqual(ctx.fixedTarget, { type: "machine", ids: [1, 4, 3] })
+
+	// turning the grouping off restores one row per machine
+	ctx.groupByPackage = false
+	await ctx.load()
+	assert.equal(ctx.rowdata.length, 4)
+	assert.equal(ctx.rowdata[0].machine_count, 1)
+})
+
 test("installed pagination ignores stale responses", async () => {
 	const first = deferred()
 	const second = deferred()
@@ -314,15 +357,21 @@ test("installed pagination ignores stale responses", async () => {
 })
 
 test("installed-table pagination exposes its hard-cap truncation", async () => {
+	let page = 0
 	const generic = makeGeneric({
-		get: async () => ({
-			results: Array.from({ length: 500 }, (_, id) => ({
-				asset: id + 1,
-				package_id: `pkg-${id}`,
-				is_upgradable: false,
-			})),
-			next: "next-page",
-		}),
+		get: async () => {
+			// every page must carry distinct packages, otherwise the grouping
+			// correctly collapses the repeated rows into one line
+			const base = page++ * 500
+			return {
+				results: Array.from({ length: 500 }, (_, id) => ({
+					asset: id + 1,
+					package_id: `pkg-${base + id}`,
+					is_upgradable: false,
+				})),
+				next: "next-page",
+			}
+		},
 	})
 	const comp = await component("components/PkgInstalledTable.js")
 	const ctx = instantiate(comp, { mocks: { $api: { generic } } })

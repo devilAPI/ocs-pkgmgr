@@ -39,6 +39,10 @@ export async function createComponent(api) {
 				truncated: false,
 				rowdata: [],
 				upgradableOnly: false,
+				// identical packages reported by several machines collapse
+				// into one row whose machine column lists every machine;
+				// switch off to get one row per machine again
+				groupByPackage: true,
 				assetFilter: "",
 				jobModalKey: 0,
 				upgradePackageId: null,
@@ -67,6 +71,61 @@ export async function createComponent(api) {
 		},
 
 		methods: {
+			// Collapse rows that describe the same package state on several
+			// machines into one line, listing every machine in the machine
+			// column ("PC-1, PC-2, PC-3").  The identity keeps the versions
+			// and the upgradable flag, so a package installed in two different
+			// versions stays two rows instead of hiding one of them.
+			compactRows(rows) {
+				if (!this.groupByPackage) {
+					return rows.map((row) => ({
+						...row,
+						asset_ids: row.asset === null || row.asset === undefined ? [] : [row.asset],
+						machine_count: 1,
+					}))
+				}
+				const groups = new Map()
+				for (const row of rows) {
+					const key = [
+						row.manager || "",
+						row.package_id || "",
+						row.installed_version || "",
+						row.available_version || "",
+						row.is_upgradable ? 1 : 0,
+						row.scope || "",
+					].join("|")
+					let group = groups.get(key)
+					if (!group) {
+						group = { row, assets: [] }
+						groups.set(key, group)
+					}
+					if (row.asset !== null && row.asset !== undefined) {
+						group.assets.push({
+							id: row.asset,
+							name: row.asset_name || `#${row.asset}`,
+						})
+					}
+				}
+				return [...groups.values()].map(({ row, assets }) => {
+					const seen = new Set()
+					const unique = assets.filter((asset) => {
+						if (seen.has(asset.id)) return false
+						seen.add(asset.id)
+						return true
+					})
+					unique.sort((a, b) => a.name.localeCompare(b.name))
+					return {
+						...row,
+						asset: unique.length ? unique[0].id : row.asset,
+						asset_ids: unique.map((asset) => asset.id),
+						asset_name: unique.length
+							? unique.map((asset) => asset.name).join(", ")
+							: row.asset_name,
+						machine_count: unique.length || 1,
+					}
+				})
+			},
+
 			async load() {
 				// generation guard (latest wins): two rapid searches used to
 				// run two concurrent pagination loops and interleave their
@@ -101,7 +160,7 @@ export async function createComponent(api) {
 					}
 					if (gen !== this.loadGen) return
 					this.truncated = truncated
-					this.rowdata = rows.map((row) => ({
+					this.rowdata = this.compactRows(rows).map((row) => ({
 						...row,
 						is_upgradable: row.is_upgradable
 							? this.$t("generic.yes")
@@ -137,9 +196,10 @@ export async function createComponent(api) {
 			uninstall(row) {
 				this.openActionModal(row, "uninstall")
 			},
-			// per-row action on one package; the target is ALWAYS the row's
-			// own machine - never the mutable assetFilter input, which may
-			// have been edited since the rows were loaded
+			// Per-row action on one package; the target is ALWAYS the row's
+			// own machine(s) - never the mutable assetFilter input, which may
+			// have been edited since the rows were loaded. A grouped row
+			// targets every machine that reported that package state.
 			openActionModal(row, type) {
 				this.jobType = type
 				this.upgradePackageId = row.package_id
@@ -151,13 +211,16 @@ export async function createComponent(api) {
 						.map((p) => p.trim())
 						.filter(Boolean)
 				}
-				// Defensive: if the row somehow lacks its asset id, fall
-			// back to the manual target picker instead of opening a
-			// modal that can only show "invalid target id"
-			this.fixedTarget =
-				row.asset === null || row.asset === undefined
-					? null
-					: { type: "machine", ids: [row.asset] }
+				// A grouped row carries every machine that reported this
+				// package, so the action targets the whole group. A row without
+				// a machine falls back to the manual target picker instead of
+				// opening a modal that can only show "invalid target id".
+				const targets = Array.isArray(row.asset_ids) && row.asset_ids.length
+					? row.asset_ids
+					: row.asset === null || row.asset === undefined
+						? []
+						: [row.asset]
+				this.fixedTarget = targets.length ? { type: "machine", ids: targets } : null
 				this.jobModalKey++
 				this.$nextTick(() => this.$refs.jobModal.open())
 			},
@@ -179,6 +242,18 @@ export async function createComponent(api) {
 						/>
 					</div>
 					<div class="col-md-3">
+						<div class="form-check">
+							<input
+								id="group-by-package"
+								v-model="groupByPackage"
+								type="checkbox"
+								class="form-check-input"
+								@change="load"
+							/>
+							<label class="form-check-label" for="group-by-package">
+								{{ $t('pkgmgr.group_identical') }}
+							</label>
+						</div>
 						<div class="form-check">
 							<input
 								id="upgradable-only"
