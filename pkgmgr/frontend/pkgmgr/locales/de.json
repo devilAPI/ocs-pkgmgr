@@ -304,6 +304,11 @@
     "scope_empty": "Keine Auswahl verfügbar.",
     "scope_truncated": "Nur die ersten {limit} Einträge werden gelistet; schränke den Filter ein, um die übrigen zu erreichen.",
     "scope_selected_count": "{count} ausgewählt",
+    "scope_select": "Umfang wählen…",
+    "scope_modal_title": "Geplanten Umfang wählen",
+    "scope_apply": "Auswahl übernehmen",
+    "scope_summary": "{type}: {count} ausgewählt",
+    "scope_summary_empty": "{type}: noch nichts ausgewählt",
     "scope_none_selected": "Noch nichts ausgewählt.",
     "scope_remove": "Aus der Auswahl entfernen"
   },

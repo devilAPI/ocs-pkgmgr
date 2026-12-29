@@ -8,6 +8,7 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import {
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -264,6 +265,124 @@ test("formatHour normalizes scheduler values and parsePositiveIdList is strict",
 		formatApiError(httpError(413, { detail: limitDetail, limit: 500, target_count: 501 })),
 		limitDetail
 	)
+})
+
+test("schedule scope is edited in a popup on a draft, not in the card", async () => {
+	const comp = await component("components/PkgSchedule.js")
+	const ctx = instantiate(comp)
+	ctx.settings.auto_upgrade_scope_type = "machine"
+	ctx.settings.auto_upgrade_scope_ids = [4, 7]
+
+	// opening starts from the applied scope and changes nothing yet
+	ctx.openScopeModal()
+	assert.equal(ctx.scopeModal, true)
+	assert.equal(ctx.scopeDraftType, "machine")
+	assert.deepEqual(ctx.scopeDraftIds, [4, 7])
+
+	// editing the draft leaves the applied scope alone
+	ctx.scopeDraftIds = [4, 7, 9]
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [4, 7])
+
+	// cancelling throws the draft away
+	ctx.cancelScope()
+	assert.equal(ctx.scopeModal, false)
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [4, 7])
+
+	// applying replaces the applied scope and closes the popup
+	ctx.openScopeModal()
+	ctx.scopeDraftIds = [4, 7, 9]
+	ctx.applyScope()
+	assert.equal(ctx.scopeModal, false)
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [4, 7, 9])
+
+	// the card only shows a summary, never the raw id list
+	ctx.$t = (key, params) =>
+		params ? `${key}|${Object.values(params).join(",")}` : key
+	assert.equal(ctx.scopeSummary, "pkgmgr.scope_summary|pkgmgr.target_machine,3")
+	ctx.settings.auto_upgrade_scope_ids = []
+	assert.equal(ctx.scopeSummary, "pkgmgr.scope_summary_empty|pkgmgr.target_machine")
+})
+
+test("schedule scope popup enforces the tag and nonempty rules", async () => {
+	const comp = await component("components/PkgSchedule.js")
+	const ctx = instantiate(comp)
+	ctx.settings.auto_upgrade_enabled = false
+
+	// a tag scope addresses exactly one group
+	ctx.scopeDraftType = "tag"
+	ctx.scopeDraftIds = [2, 3]
+	ctx.applyScope()
+	assert.equal(ctx.scopeModal, false)
+	assert.equal(ctx.scopeError, "pkgmgr.target_tag_exactly_one")
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [])
+
+	// switching to a tag keeps only one id
+	ctx.scopeDraftType = "machine"
+	ctx.scopeDraftIds = [2, 3, 4]
+	ctx.scopeDraftType = "tag"
+	ctx.onScopeDraftTypeChange()
+	assert.deepEqual(ctx.scopeDraftIds, [2])
+
+	// an enabled schedule needs a nonempty scope
+	ctx.settings.auto_upgrade_enabled = true
+	ctx.scopeDraftIds = []
+	ctx.applyScope()
+	assert.equal(ctx.scopeModal, false)
+	assert.equal(ctx.scopeError, "pkgmgr.schedule_scope_required")
+
+	// and a valid selection applies and clears the error
+	ctx.scopeDraftIds = [5]
+	ctx.applyScope()
+	assert.equal(ctx.scopeModal, false)
+	assert.equal(ctx.scopeError, null)
+	assert.equal(ctx.settings.auto_upgrade_scope_type, "tag")
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [5])
+})
+
+test("schedule card offers the popup button and renders it as a dialog", async () => {
+	const source = readFileSync(
+		join(FRONTEND, "components/PkgSchedule.js"),
+		"utf8"
+	)
+	assert.match(source, /@click="openScopeModal"/)
+	assert.match(source, /v-if="scopeModal"/)
+	assert.match(source, /role="dialog"/)
+	// the picker lives in the popup, driven by the draft
+	assert.match(source, /v-model="scopeDraftIds"/)
+	assert.match(source, /:type="scopeDraftType"/)
+	// the card itself no longer binds the picker to the saved settings
+	assert.doesNotMatch(source, /v-model="settings\.auto_upgrade_scope_ids"/)
+})
+
+test("every component template compiles", async () => {
+	// The components ship their template as a string, so a broken tag or a
+	// stray quote only fails in the browser. Compile them here with the same
+	// compiler the core frontend uses; skip when the vendor tree is absent
+	// (a bare checkout without node_modules).
+	const compilerPath = join(
+		ROOT,
+		"vendor/OCSInventory-Server-Frontend-Rework/node_modules/@vue/compiler-dom/dist/compiler-dom.cjs.js"
+	)
+	let compile
+	try {
+		;({ compile } = await import(pathToFileURL(compilerPath).href))
+	} catch {
+		process.stdout.write("  skip - @vue/compiler-dom not installed\n")
+		return
+	}
+	const dir = join(FRONTEND, "components")
+	const files = readdirSync(dir).filter((name) => name.endsWith(".js"))
+	assert.ok(files.length > 10, "the component directory was found")
+	for (const name of files) {
+		const mod = await loadFrontend(`components/${name}`)
+		if (typeof mod.createComponent !== "function") continue
+		const comp = await mod.createComponent(makeApi())
+		if (!comp.template) continue
+		assert.doesNotThrow(
+			() => compile(comp.template),
+			`${name} template compiles`
+		)
+	}
 })
 
 // ---------------------------------------------------------------------------

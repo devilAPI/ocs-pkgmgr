@@ -304,6 +304,11 @@
     "scope_empty": "Nothing to choose from.",
     "scope_truncated": "Only the first {limit} entries are listed; narrow the filter to reach the rest.",
     "scope_selected_count": "{count} selected",
+    "scope_select": "Select scope…",
+    "scope_modal_title": "Select the scheduled scope",
+    "scope_apply": "Apply selection",
+    "scope_summary": "{type}: {count} selected",
+    "scope_summary_empty": "{type}: nothing selected yet",
     "scope_none_selected": "Nothing selected yet.",
     "scope_remove": "Remove from the selection"
   },

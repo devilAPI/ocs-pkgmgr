@@ -32,8 +32,14 @@ export async function createComponent(api) {
 				// human-readable result of "Run now" (never raw JSON)
 				runMsg: null,
 				runOk: false,
-				// inline validation error for the scope-ids text field
+				// inline validation error for the scope selection
 				scopeError: null,
+				// the scope is edited in a popup: the card shows a summary,
+				// the popup edits a draft that only lands in `settings` on
+				// Apply, so closing it never changes the saved schedule
+				scopeModal: false,
+				scopeDraftType: "tag",
+				scopeDraftIds: [],
 				settings: {
 					auto_upgrade_enabled: false,
 					auto_upgrade_scope_type: "tag",
@@ -53,6 +59,32 @@ export async function createComponent(api) {
 		},
 
 		computed: {
+			// what the card shows instead of the editor: type plus the
+			// number of selected machines/groups (the popup owns the names)
+			scopeSummary() {
+				const ids = (this.settings.auto_upgrade_scope_ids || []).filter(
+					(id) => Number(id) > 0
+				)
+				const type = this.settings.auto_upgrade_scope_type
+				const typeLabel =
+					type === "machine"
+						? this.$t("pkgmgr.target_machine")
+						: type === "tag"
+							? this.$t("pkgmgr.target_tag")
+							: this.$t("pkgmgr.target_multi_tag")
+				if (!ids.length) {
+					return this.$t("pkgmgr.scope_summary_empty", { type: typeLabel })
+				}
+				return this.$t("pkgmgr.scope_summary", {
+					type: typeLabel,
+					count: ids.length,
+				})
+			},
+			// a tag scope addresses exactly one group, everything else
+			// may address up to the manual-target ceiling
+			scopeMaxSelected() {
+				return this.scopeDraftType === "tag" ? 1 : 500
+			},
 			enabledVariant() {
 				if (!this.automation.enabled) return "secondary"
 				const status = this.automation.last_job?.status
@@ -156,6 +188,44 @@ export async function createComponent(api) {
 						error: formatApiError(e),
 					})
 				}
+			},
+
+			// the popup always starts from the applied scope
+			openScopeModal() {
+				this.scopeDraftType = this.settings.auto_upgrade_scope_type || "machine"
+				this.scopeDraftIds = (this.settings.auto_upgrade_scope_ids || [])
+					.map(Number)
+					.filter((id) => Number.isFinite(id) && id > 0)
+				this.scopeError = null
+				this.scopeModal = true
+			},
+			// switching the namespace drops foreign ids: a machine id is
+			// not a group id
+			onScopeDraftTypeChange() {
+				if (this.scopeDraftType === "tag") {
+					this.scopeDraftIds = this.scopeDraftIds.slice(0, 1)
+				}
+			},
+			applyScope() {
+				const ids = (this.scopeDraftIds || [])
+					.map(Number)
+					.filter((id) => Number.isFinite(id) && id > 0)
+				if (this.scopeDraftType === "tag" && ids.length > 1) {
+					this.scopeError = this.$t("pkgmgr.target_tag_exactly_one")
+					return
+				}
+				if (this.settings.auto_upgrade_enabled && !ids.length) {
+					this.scopeError = this.$t("pkgmgr.schedule_scope_required")
+					return
+				}
+				this.settings.auto_upgrade_scope_type = this.scopeDraftType
+				this.settings.auto_upgrade_scope_ids = ids
+				this.scopeError = null
+				this.scopeModal = false
+			},
+			cancelScope() {
+				this.scopeModal = false
+				this.scopeError = null
 			},
 
 			async save() {
@@ -336,17 +406,19 @@ export async function createComponent(api) {
 									<p class="text-muted small">{{ $t('pkgmgr.settings_automation_hint') }}</p>
 									<div class="mb-2">
 										<label class="form-label">{{ $t('pkgmgr.settings_auto_scope') }}</label>
-										<select v-model="settings.auto_upgrade_scope_type" class="form-select mb-2">
-											<option value="machine">{{ $t('pkgmgr.schedule_scope_machine') }}</option>
-											<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
-											<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
-										</select>
-										<PkgScopePicker
-											v-model="settings.auto_upgrade_scope_ids"
-											:type="settings.auto_upgrade_scope_type"
-											:max-selected="settings.auto_upgrade_scope_type === 'tag' ? 1 : 500"
-											:disabled="saving"
-										/>
+										<div class="d-flex align-items-center gap-2">
+											<span class="form-control form-control-sm text-truncate" aria-live="polite">
+												{{ scopeSummary }}
+											</span>
+											<button
+												type="button"
+												class="btn btn-sm btn-outline-primary text-nowrap"
+												:disabled="saving"
+												@click="openScopeModal"
+											>
+												{{ $t('pkgmgr.scope_select') }}
+											</button>
+										</div>
 										<div v-if="scopeError" class="text-danger small mt-1">{{ scopeError }}</div>
 									</div>
 
@@ -389,6 +461,61 @@ export async function createComponent(api) {
 						</div>
 					</div>
 				</template>
+
+				<!-- scope popup: the card shows a one-line summary, the
+				     machines/tags are picked here on a draft that only
+				     replaces the applied scope when the operator applies it -->
+				<div
+					v-if="scopeModal"
+					class="modal d-block"
+					tabindex="-1"
+					role="dialog"
+					aria-modal="true"
+					style="background: rgba(0,0,0,.5)"
+				>
+					<div class="modal-dialog modal-lg">
+						<div class="modal-content">
+							<div class="modal-header">
+								<h5 class="modal-title">{{ $t('pkgmgr.scope_modal_title') }}</h5>
+								<button
+									type="button"
+									class="btn-close"
+									:aria-label="$t('generic.cancel')"
+									@click="cancelScope"
+								></button>
+							</div>
+							<div class="modal-body">
+								<label class="form-label">{{ $t('pkgmgr.target_type') }}</label>
+								<select
+									v-model="scopeDraftType"
+									class="form-select mb-2"
+									@change="onScopeDraftTypeChange"
+								>
+									<option value="machine">{{ $t('pkgmgr.target_machine') }}</option>
+									<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
+									<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
+								</select>
+								<PkgScopePicker
+									v-model="scopeDraftIds"
+									:type="scopeDraftType"
+									:max-selected="scopeMaxSelected"
+								/>
+								<div v-if="scopeDraftType === 'tag'" class="form-text">
+									{{ $t('pkgmgr.target_tag_exactly_one') }}
+								</div>
+								<div v-if="scopeError" class="text-danger small mt-2">{{ scopeError }}</div>
+							</div>
+							<div class="modal-footer">
+								<button class="btn btn-secondary" @click="cancelScope">
+									{{ $t('generic.cancel') }}
+								</button>
+								<button class="btn btn-primary" @click="applyScope">
+									{{ $t('pkgmgr.scope_apply') }}
+								</button>
+							</div>
+						</div>
+					</div>
+				</div>
 			</div>
 		`,
 	}

@@ -304,6 +304,11 @@
     "scope_empty": "Aucun élément disponible.",
     "scope_truncated": "Seules les {limit} premières entrées sont listées ; affinez le filtre pour atteindre les autres.",
     "scope_selected_count": "{count} sélectionné(s)",
+    "scope_select": "Choisir le périmètre…",
+    "scope_modal_title": "Choisir le périmètre planifié",
+    "scope_apply": "Appliquer la sélection",
+    "scope_summary": "{type} : {count} sélectionné(s)",
+    "scope_summary_empty": "{type} : rien de sélectionné",
     "scope_none_selected": "Rien n'est encore sélectionné.",
     "scope_remove": "Retirer de la sélection"
   },
