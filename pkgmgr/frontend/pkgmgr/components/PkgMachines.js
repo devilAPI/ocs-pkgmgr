@@ -2,6 +2,12 @@ export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
 	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
+	// Complete filtered CSV from the backend export endpoint (unpaginated);
+	// the table itself only ever holds the pages it loaded, so a client-side
+	// export could only ever export a partial list.
+	const { downloadCsv } = await api.importModule(
+		"/extensions/pkgmgr/lib/csvExport.js"
+	)
 
 	// hard ceiling for the pagination loop: 20 x 500 = 10000 state rows.
 	const MAX_PAGES = 20
@@ -21,6 +27,8 @@ export async function createComponent(api) {
 				truncated: false,
 				machines: [],
 				filter: "",
+				// a complete export is in flight
+				exporting: false,
 				// clickable header sorting: default is "most updates first"
 				sortKey: "pending",
 				sortDir: "desc",
@@ -73,7 +81,61 @@ export async function createComponent(api) {
 			return this.load()
 		},
 
+		beforeUnmount() {
+			// an export in flight must not download anything after unmount
+			this.cancelExport()
+		},
+
 		methods: {
+			// The endpoint filters the machine states server-side; the export
+			// carries exactly the narrowing the operator applied here.
+			exportParams() {
+				const params = {}
+				const search = (this.filter || "").trim()
+				if (search) params.search = search
+				const ordering = this.serverOrdering()
+				if (ordering) params.ordering = ordering
+				return params
+			},
+
+			cancelExport() {
+				if (this.exportAbort) {
+					this.exportAbort.abort()
+					this.exportAbort = null
+				}
+			},
+
+			// complete filtered export from the backend (unpaginated CSV),
+			// with its own abort gate: a second click cannot start a second
+			// download and unmounting cancels the one in flight
+			async exportCsv() {
+				if (this.exporting) return
+				this.exporting = true
+				this.listWarning = null
+				this.cancelExport()
+				const controller =
+					typeof AbortController !== "undefined" ? new AbortController() : null
+				this.exportAbort = controller
+				try {
+					await downloadCsv(
+						this.$api.http,
+						"/pkgmgr/machines/export/",
+						this.exportParams(),
+						"pkgmgr-machines-export.csv",
+						{ signal: controller ? controller.signal : undefined }
+					)
+				} catch (e) {
+					if (controller && controller.signal.aborted) return
+					// a failed export never hides the rows that are still shown
+					this.listWarning = this.$t("pkgmgr.error_export", {
+						error: formatApiError(e),
+					})
+				} finally {
+					if (this.exportAbort === controller) this.exportAbort = null
+					this.exporting = false
+				}
+			},
+
 			async load() {
 				const gen = ++this.loadGen
 				this.loading = true
@@ -244,9 +306,20 @@ export async function createComponent(api) {
 					<div class="card">
 						<div class="card-header d-flex justify-content-between align-items-center">
 							<span>{{ $t('pkgmgr.tab_machines') }}</span>
-							<button class="btn btn-sm btn-outline-secondary" :disabled="loading" @click="load">
-								{{ $t('pkgmgr.refresh') }}
-							</button>
+							<span class="d-flex gap-2">
+								<button
+									class="btn btn-sm btn-outline-secondary"
+									type="button"
+									:disabled="exporting"
+									:title="$t('pkgmgr.export_csv')"
+									@click="exportCsv"
+								>
+									{{ $t('pkgmgr.export_csv') }}
+								</button>
+								<button class="btn btn-sm btn-outline-secondary" :disabled="loading" @click="load">
+									{{ $t('pkgmgr.refresh') }}
+								</button>
+							</span>
 						</div>
 						<div class="card-body p-0">
 							<div class="table-responsive">

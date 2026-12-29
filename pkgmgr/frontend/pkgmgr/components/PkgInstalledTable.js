@@ -45,6 +45,12 @@ export async function createComponent(api) {
 
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
 	const PkgJobModal = await JobModalMod.createComponent(api)
+	// Complete filtered CSV from the backend export endpoint (unpaginated):
+	// the table stops loading at MAX_PAGES, so a client-side export of the
+	// loaded rows would silently drop everything past the ceiling.
+	const { downloadCsv } = await api.importModule(
+		"/extensions/pkgmgr/lib/csvExport.js"
+	)
 
 	// hard ceiling for the pagination loop below: 40 x 500 = 20000 rows.
 	// When the ceiling is hit the table shows a visible truncation warning
@@ -98,6 +104,8 @@ export async function createComponent(api) {
 				// column narrows the table to that machine (server side, so
 				// the pagination loop respects it)
 				assetFilter: null,
+				// a complete export is in flight
+				exporting: false,
 				// rendered into the template so the geometry above applies
 				columnCss: COLUMN_CSS,
 			}
@@ -159,6 +167,56 @@ export async function createComponent(api) {
 		},
 
 		methods: {
+			// The export endpoint takes exactly the filters this table sends to
+			// the list endpoint, so the CSV is the complete filtered result set
+			// (not the loaded-and-truncated rows, not just one page).
+			exportParams() {
+				const params = {}
+				if (this.upgradableOnly) params.upgradable = "true"
+				if (this.manager) params.manager = this.manager
+				if (this.searchTerm) params.search = this.searchTerm
+				if (this.assetFilter) params.asset = this.assetFilter.id
+				return params
+			},
+
+			cancelExport() {
+				if (this.exportAbort) {
+					this.exportAbort.abort()
+					this.exportAbort = null
+				}
+			},
+
+			// complete filtered export from the backend (unpaginated CSV), with
+			// its own abort gate: a second click cannot start a second download
+			// and unmounting cancels the one in flight
+			async exportCsv() {
+				if (this.exporting) return
+				this.exporting = true
+				this.listWarning = null
+				this.cancelExport()
+				const controller =
+					typeof AbortController !== "undefined" ? new AbortController() : null
+				this.exportAbort = controller
+				try {
+					await downloadCsv(
+						this.$api.http,
+						"/pkgmgr/installed/export/",
+						this.exportParams(),
+						"pkgmgr-installed-export.csv",
+						{ signal: controller ? controller.signal : undefined }
+					)
+				} catch (e) {
+					if (controller && controller.signal.aborted) return
+					// a failed export never hides the rows that are still shown
+					this.listWarning = this.$t("pkgmgr.error_export", {
+						error: formatApiError(e),
+					})
+				} finally {
+					if (this.exportAbort === controller) this.exportAbort = null
+					this.exporting = false
+				}
+			},
+
 			// Collapse rows that describe the same package state on several
 			// machines into one line, listing every machine in the machine
 			// column ("PC-1, PC-2, PC-3").  The identity keeps the versions
@@ -356,6 +414,8 @@ export async function createComponent(api) {
 
 		beforeUnmount() {
 			if (this.searchTimer) clearTimeout(this.searchTimer)
+			// an export in flight must not download anything after unmount
+			this.cancelExport()
 		},
 
 		template: `
@@ -416,6 +476,18 @@ export async function createComponent(api) {
 						<button class="btn btn-primary" @click="load">
 							{{ $t('generic.search') }}
 						</button>
+						<!-- complete CSV of the filtered result set: the core
+							Datatable export is switched off (canexport=false)
+							because it could only export the loaded pages -->
+						<button
+							class="btn btn-outline-secondary ms-1"
+							type="button"
+							:disabled="exporting"
+							:title="$t('pkgmgr.export_csv')"
+							@click="exportCsv"
+						>
+							{{ $t('pkgmgr.export_csv') }}
+						</button>
 					</div>
 				</div>
 
@@ -466,7 +538,7 @@ export async function createComponent(api) {
 					:canrefresh="true"
 					:cansearch="false"
 					:hascustomactions="true"
-					:canexport="true"
+					:canexport="false"
 					:candelete="false"
 					title="pkgmgr/installed"
 					@reload-datatable="load"

@@ -178,6 +178,7 @@ async function modalContext(generic, props = {}) {
 test("all frontend JavaScript parses and locale keys stay parallel", async () => {
 	for (const relativePath of [
 		"plugin.js",
+		"lib/csvExport.js",
 		"lib/format.js",
 		"lib/detailTab.js",
 		"components/PkgAssetSlot.js",
@@ -2697,6 +2698,184 @@ test("repository index refresh failure is reported, not swallowed", async () => 
 	assert.equal(ctx.indexOk, false)
 	assert.match(ctx.indexMsg, /repo_index_refresh_failed/)
 	assert.equal(ctx.indexBusyId, null)
+})
+
+// ---------------------------------------------------------------------------
+// Complete CSV exports (lib/csvExport.js)
+// ---------------------------------------------------------------------------
+
+function fakeDownloadDom({ failClick = false } = {}) {
+	const clicked = []
+	const revoked = []
+	return {
+		clicked,
+		revoked,
+		document: {
+			createElement: () => ({
+				href: null,
+				attrs: {},
+				setAttribute(name, value) {
+					this.attrs[name] = value
+				},
+				click() {
+					if (failClick) throw new Error("click failed")
+					clicked.push(this)
+				},
+				remove() {},
+			}),
+			body: { appendChild() {} },
+		},
+		urlApi: {
+			createObjectURL: () => "blob:export",
+			revokeObjectURL: (href) => revoked.push(href),
+		},
+	}
+}
+
+function blobHttp(response, calls = []) {
+	return {
+		async get(url, config) {
+			calls.push({ url, config })
+			return response
+		},
+	}
+}
+
+test("csv export uses the server filename and always revokes the blob URL", async () => {
+	const { downloadCsv } = await loadFrontend("lib/csvExport.js")
+	const dom = fakeDownloadDom()
+	const calls = []
+	const http = blobHttp(
+		{
+			data: new Blob(["package_id\nhtop"]),
+			headers: { get: () => 'attachment; filename="pkgmgr-installed-export.csv"' },
+		},
+		calls
+	)
+	const filename = await downloadCsv(
+		http,
+		"/pkgmgr/installed/export/",
+		{ search: "edge", upgradable: "true" },
+		"fallback.csv",
+		{ document: dom.document, urlApi: dom.urlApi }
+	)
+	assert.equal(filename, "pkgmgr-installed-export.csv")
+	assert.equal(calls.length, 1)
+	assert.equal(calls[0].url, "/pkgmgr/installed/export/")
+	assert.deepEqual(calls[0].config.params, { search: "edge", upgradable: "true" })
+	assert.equal(calls[0].config.responseType, "blob", "the CSV arrives as a blob")
+	assert.equal(dom.clicked.length, 1)
+	assert.equal(dom.clicked[0].attrs.download, "pkgmgr-installed-export.csv")
+	assert.deepEqual(dom.revoked, ["blob:export"])
+})
+
+test("csv export falls back to its filename and revokes on a failed click", async () => {
+	const { downloadCsv, filenameFromContentDisposition } = await loadFrontend(
+		"lib/csvExport.js"
+	)
+	assert.equal(filenameFromContentDisposition(null, "fb.csv"), "fb.csv")
+	assert.equal(
+		filenameFromContentDisposition(
+			"attachment; filename*=UTF-8''pkgmgr%20machines.csv",
+			"fb.csv"
+		),
+		"pkgmgr machines.csv"
+	)
+	const dom = fakeDownloadDom({ failClick: true })
+	await assert.rejects(
+		downloadCsv(blobHttp({ data: "x", headers: {} }), "/pkgmgr/machines/export/", {}, "machines.csv", {
+			document: dom.document,
+			urlApi: dom.urlApi,
+		}),
+		/click failed/
+	)
+	assert.deepEqual(dom.revoked, ["blob:export"], "the object URL is always revoked")
+})
+
+test("an aborted export never starts a download", async () => {
+	const { downloadCsv } = await loadFrontend("lib/csvExport.js")
+	const dom = fakeDownloadDom()
+	const controller = new AbortController()
+	const http = {
+		async get() {
+			// the export is cancelled while the response is in flight
+			controller.abort()
+			return { data: new Blob(["a"]), headers: {} }
+		},
+	}
+	await assert.rejects(
+		downloadCsv(http, "/pkgmgr/machines/export/", {}, "f.csv", {
+			signal: controller.signal,
+			document: dom.document,
+			urlApi: dom.urlApi,
+		}),
+		(error) => error.name === "AbortError"
+	)
+	assert.equal(dom.clicked.length, 0, "no download may start for an aborted export")
+	assert.deepEqual(dom.revoked, [], "no blob URL is created before the abort check")
+})
+
+test("the export buttons call the backend export endpoints, not a local export", async () => {
+	const machines = await component("components/PkgMachines.js")
+	const machinesCtx = instantiate(machines, {
+		mocks: {
+			$api: {
+				generic: makeGeneric({ get: () => ({ results: [], next: null }) }),
+				http: blobHttp({ data: new Blob(["a"]), headers: {} }),
+			},
+		},
+	})
+	const machineUrls = []
+	machinesCtx.$api = {
+		generic: makeGeneric({ get: () => ({ results: [], next: null }) }),
+		http: blobHttp({ data: new Blob(["a"]), headers: {} }, machineUrls),
+	}
+	globalThis.URL = {
+		createObjectURL: () => "blob:export",
+		revokeObjectURL: () => {},
+	}
+	machinesCtx.filter = "pc-1"
+	await machinesCtx.exportCsv()
+	assert.equal(machineUrls.length, 1)
+	assert.equal(machineUrls[0].url, "/pkgmgr/machines/export/")
+	assert.equal(machineUrls[0].config.params.search, "pc-1")
+	assert.equal(machinesCtx.exporting, false)
+
+	const installed = await component("components/PkgInstalledTable.js")
+	const installedCtx = instantiate(installed, {
+		mocks: {
+			$api: {
+				generic: makeGeneric({ get: () => ({ results: [], next: null }) }),
+				http: blobHttp({ data: new Blob(["a"]), headers: {} }),
+			},
+		},
+	})
+	const installedUrls = []
+	installedCtx.$api = {
+		generic: makeGeneric({ get: () => ({ results: [], next: null }) }),
+		http: blobHttp({ data: new Blob(["a"]), headers: {} }, installedUrls),
+	}
+	installedCtx.upgradableOnly = true
+	installedCtx.search = "edge"
+	installedCtx.manager = "winget"
+	installedCtx.assetFilter = { id: 7, name: "PC-7" }
+	await installedCtx.exportCsv()
+	assert.equal(installedUrls.length, 1)
+	assert.equal(installedUrls[0].url, "/pkgmgr/installed/export/")
+	assert.deepEqual(installedUrls[0].config.params, {
+		upgradable: "true",
+		manager: "winget",
+		search: "edge",
+		asset: 7,
+	})
+
+	// the core Datatable export is switched off: it could only export the
+	// loaded pages, never the complete filtered result set
+	const source = readFileSync(
+		join(FRONTEND, "components/PkgInstalledTable.js"),
+		"utf8"
+	)
+	assert.match(source, /:canexport="false"/)
 })
 
 // ---------------------------------------------------------------------------
