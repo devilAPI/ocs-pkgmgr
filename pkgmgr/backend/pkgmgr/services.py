@@ -95,8 +95,8 @@ def validate_manual_target_count(asset_ids):
 def precheck_manual_target_count(target_type, target_ids):
     """Reject oversized manual targets before resolving member lists.
 
-    ``resolve_target_assets`` materializes the full member list of a tag /
-    multi_tag target, so a group containing the whole fleet would be fully
+    ``resolve_target_assets`` materializes the full member list of an asset
+    group or tag target, so a scope containing the whole fleet would be fully
     resolved before ``validate_manual_target_count`` could reject it.  This
     cheap SQL count fails fast instead.  Deliberately not enforced inside
     ``resolve_target_assets`` itself: the automation path legitimately
@@ -104,7 +104,7 @@ def precheck_manual_target_count(target_type, target_ids):
     them.
     """
 
-    if target_type not in ("machine", "tag", "multi_tag"):
+    if target_type not in TARGET_TYPES:
         return
     if not isinstance(target_ids, (list, tuple)):
         return
@@ -115,6 +115,16 @@ def precheck_manual_target_count(target_type, target_ids):
             if isinstance(value, int) and not isinstance(value, bool)
         }
         count = len(ids)
+    elif target_type in TAG_TARGET_TYPES:
+        # a tag is a name: the cheap count is the number of machines carrying
+        # it, which is what the limit is about
+        from .tags import assets_for_tags
+
+        try:
+            count = len(assets_for_tags(target_ids)[0])
+        except (TypeError, ValueError, AttributeError):
+            # Malformed values are rejected by resolve_target_assets anyway.
+            return
     else:
         try:
             count = AssetGroup.objects.filter(id__in=list(target_ids)).aggregate(
@@ -219,13 +229,40 @@ def validate_command_token(value, what):
     return value
 
 
+# target types that address objects by id (machines, asset groups) and types
+# that address them by name (administrative-data tag values)
+ID_TARGET_TYPES = ("machine", "asset_group", "multi_group")
+TAG_TARGET_TYPES = ("tag", "multi_tag")
+TARGET_TYPES = ID_TARGET_TYPES + TAG_TARGET_TYPES
+
+
 def _normalise_target_ids(target_ids):
+    """Normalise *machine/asset-group* ids (ints only, unchanged)."""
+
     if not isinstance(target_ids, (list, tuple)) or not target_ids:
         raise TargetResolutionError("target_ids must be a non-empty list of integers")
     if any(not isinstance(value, int) or isinstance(value, bool) for value in target_ids):
         raise TargetResolutionError("target_ids must be a list of integers")
     # Preserve order for stable snapshots while removing duplicates.
     return list(dict.fromkeys(target_ids))
+
+
+def normalise_tag_targets(target_ids):
+    """Normalise administrative-data tag values (strings, not ids).
+
+    A tag is a name, not an id. The rule lives in tags.normalise_tag_values so
+    the API, the automation and the deployment builder agree on what a valid
+    tag is.
+    """
+
+    from .tags import normalise_tag_values
+
+    if not isinstance(target_ids, (list, tuple)) or not target_ids:
+        raise TargetResolutionError("tag targets require at least one tag value")
+    try:
+        return normalise_tag_values(target_ids)
+    except ValueError as exc:
+        raise TargetResolutionError(str(exc)) from exc
 
 
 def _visible_ids(request):
@@ -248,22 +285,38 @@ def resolve_target_assets(job, request=None, strict=True):
     whether an empty resolved set is an error.
     """
 
-    target_ids = _normalise_target_ids(job.target_ids)
     target_type = job.target_type
-    if target_type not in ("machine", "tag", "multi_tag"):
+    if target_type not in TARGET_TYPES:
         raise TargetResolutionError("invalid target_type")
-    if target_type == "tag" and len(target_ids) != 1:
-        raise TargetResolutionError("tag targets require exactly one group id")
+    # single-select types address exactly one object, whether that object is an
+    # asset group or an administrative-data tag value
+    if target_type in TAG_TARGET_TYPES:
+        target_ids = normalise_tag_targets(job.target_ids)
+    else:
+        target_ids = _normalise_target_ids(job.target_ids)
+    if target_type in ("asset_group", "tag") and len(target_ids) != 1:
+        raise TargetResolutionError(
+            "single targets require exactly one asset group id or one tag value"
+        )
 
     ids = []
     unknown_ids = set()
+    unknown_tags = set()
     if target_type == "machine":
         ids = target_ids
         existing = set(
             InventoryBase.objects.filter(id__in=ids).values_list("id", flat=True)
         )
         unknown_ids = set(ids) - existing
+    elif target_type in TAG_TARGET_TYPES:
+        # an administrative-data tag means "every machine whose TAG field
+        # carries this value" - resolved through pkgmgr.tags, never through
+        # AssetGroup (that was the bug this split fixes)
+        from .tags import assets_for_tags
+
+        ids, unknown_tags = assets_for_tags(target_ids)
     else:
+        # an asset group: the union of its members, static or dynamic
         groups = list(AssetGroup.objects.filter(id__in=target_ids).prefetch_related("assets"))
         found_group_ids = {group.id for group in groups}
         unknown_ids = set(target_ids) - found_group_ids
@@ -278,6 +331,12 @@ def resolve_target_assets(job, request=None, strict=True):
                     seen.add(asset.id)
                     ids.append(asset.id)
 
+    if unknown_tags:
+        # an unknown tag is never silently dropped: it usually means the value
+        # was typed wrong, or those machines lost their administrative data
+        raise TargetResolutionError(
+            "unknown tag values: " + ", ".join(sorted(unknown_tags))
+        )
     if unknown_ids:
         # Unknown IDs are never silently discarded, including for legacy
         # callers which pass strict=False.
@@ -957,12 +1016,18 @@ def create_job(
         target_ids=target_ids,
     )
     asset_ids = resolve_target_assets(candidate, request=request, strict=True)
+    # a tag target stores tag VALUES, an id target stores ids
+    stored_targets = (
+        normalise_tag_targets(target_ids)
+        if target_type in TAG_TARGET_TYPES
+        else _normalise_target_ids(target_ids)
+    )
     return PkgJob.objects.create(
         type=type_,
         package_id=package_id,
         manager=manager or "",
         target_type=target_type,
-        target_ids=_normalise_target_ids(target_ids),
+        target_ids=stored_targets,
         asset_ids=asset_ids,
         created_by=user,
         automated=automated,

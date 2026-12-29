@@ -150,10 +150,17 @@ class PkgJob(models.Model):
         ("uninstall", "Uninstall a package"),
         ("reinstall", "Reinstall a package"),
     )
+    # A tag and an asset group are different objects in OCS: a tag is the value
+    # of the administrative-data field TAG on a machine, an asset group is a
+    # named (static or dynamic) collection of machines. They used to share the
+    # "tag" types here, which silently sent every "tag" selection to
+    # AssetGroup. Both are first-class target types now.
     TARGET_CHOICES = (
         ("machine", "Single machine"),
-        ("tag", "One asset group (tag)"),
-        ("multi_tag", "Union of several tags"),
+        ("asset_group", "One asset group"),
+        ("multi_group", "Union of several asset groups"),
+        ("tag", "One administrative-data tag"),
+        ("multi_tag", "Union of several administrative-data tags"),
     )
     STATUS_CHOICES = (
         ("pending", "Pending"),
@@ -169,7 +176,7 @@ class PkgJob(models.Model):
     # provider the package belongs to (guides the Linux runner's
     # -Manager resolution; empty = auto-detect)
     manager = models.CharField(max_length=16, blank=True, default="")
-    target_type = models.CharField(max_length=16, choices=TARGET_CHOICES)
+    target_type = models.CharField(max_length=32, choices=TARGET_CHOICES)
     target_ids = models.JSONField(default=list, blank=True)
     asset_ids = models.JSONField(default=list, blank=True)
     created_by = models.ForeignKey(
@@ -246,8 +253,11 @@ class PkgSettings(models.Model):
     """Singleton extension settings."""
 
     auto_upgrade_enabled = models.BooleanField(default=False)
+    # default is an asset group, not a tag: before the tag/group split the
+    # "tag" scope meant "one asset group", so an existing row keeps its meaning
+    # after the data migration renames the value
     auto_upgrade_scope_type = models.CharField(
-        max_length=16, choices=PkgJob.TARGET_CHOICES, default="tag"
+        max_length=32, choices=PkgJob.TARGET_CHOICES, default="asset_group"
     )
     auto_upgrade_scope_ids = models.JSONField(default=list, blank=True)
     auto_upgrade_hour = models.TimeField(default="02:00")

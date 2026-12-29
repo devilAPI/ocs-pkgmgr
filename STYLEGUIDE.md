@@ -402,3 +402,7 @@ the number the suite actually reports.
 | Script renames | deprecated shim for one release | queued deployment packages reference the old name |
 | Table column geometry | positional CSS + fixed column set | the core Datatable exposes no per-column width |
 | Asset-detail tab | axios interceptors, cloned response | monkey-patching `http.get` mutates shared responses |
+| Tags vs asset groups | separate target types: `asset_group` / `multi_group` (ids, `asset.AssetGroup`) and `tag` / `multi_tag` (values, administrative-data `TAG`) | a tag is the value of the core `TAG` administrative-data field, an asset group is `asset.AssetGroup`; one target type for both deployed to the wrong machines |
+| Tag target payload | strings, never ids | a tag is a name; ids and values are different namespaces and a numeric tag is rejected |
+| Tag lists | `GET <ext>/tags/` with `{tags:[{value, machines}], configured}` | the picker must show the values that exist on the fleet, and "no TAG field" is a normal state, not an error |
+| Legacy target rows | data migration renames `tag`→`asset_group`, `multi_tag`→`multi_group` | existing rows always meant asset groups; the migration preserves meaning and leaves value-based rows alone |

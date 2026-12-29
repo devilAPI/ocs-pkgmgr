@@ -82,11 +82,30 @@ export async function createComponent(api) {
 				if (!Array.isArray(this.repositoryManagers)) return REPO_MANAGERS
 				return this.repositoryManagers.filter((m) => REPO_MANAGERS.includes(m))
 			},
-			// tag is a single-group target; machine and multi_tag accept any
-			// number of ids (up to the manual ceiling). The picker emits
-			// positive numbers only, so normalization is just a safety net.
+			// one asset group or one tag is a single-select target; machine and
+			// the multi types accept any number (up to the manual ceiling).
+			isSingleRolloutType() {
+				return ["asset_group", "tag"].includes(this.targetType)
+			},
+			isTagRolloutType() {
+				return ["tag", "multi_tag"].includes(this.targetType)
+			},
+			// The picker emits ids (numbers) for machines/groups and tag values
+			// (strings) for tags, so normalization depends on the type: running
+			// a tag value through the positive-integer parser would drop it.
 			rolloutEffectiveTargetIds() {
-				return normalizePositiveIds(this.targetIds).ids
+				const values = Array.isArray(this.targetIds) ? this.targetIds : []
+				if (this.isTagRolloutType) {
+					const tags = []
+					for (const value of values) {
+						if (typeof value === "string" && value.trim()) {
+							const clean = value.trim()
+							if (!tags.includes(clean)) tags.push(clean)
+						}
+					}
+					return tags
+				}
+				return normalizePositiveIds(values).ids
 			},
 			rolloutTargetLimitExceeded() {
 				return !this.rolloutAll && this.rolloutEffectiveTargetIds.length > MAX_TARGETS
@@ -100,7 +119,8 @@ export async function createComponent(api) {
 			// Clear IDs for programmatic type changes too. The select's
 			// change handler owns lazy loading and truncation state.
 			targetType(newType, oldType) {
-				// machine and tag ids belong to different namespaces
+				// ids (machines, asset groups) and tag values are different
+				// namespaces; a stale selection must never survive the switch
 				if (newType === oldType) return
 				this.targetIds = []
 			},
@@ -285,8 +305,8 @@ export async function createComponent(api) {
 						})
 						return
 					}
-					if (this.targetType === "tag" && targetIds.length !== 1) {
-						this.rolloutMsg = this.$t("pkgmgr.target_tag_exactly_one")
+					if (this.isSingleRolloutType && targetIds.length !== 1) {
+						this.rolloutMsg = this.$t("pkgmgr.target_single_exactly_one")
 						return
 					}
 				}
@@ -565,17 +585,19 @@ export async function createComponent(api) {
 									<label class="form-label">{{ $t('pkgmgr.target_type') }}</label>
 									<select v-model="targetType" class="form-select mb-2" @change="onRolloutTargetTypeChange">
 										<option value="machine">{{ $t('pkgmgr.target_machine') }}</option>
+										<option value="asset_group">{{ $t('pkgmgr.target_asset_group') }}</option>
+										<option value="multi_group">{{ $t('pkgmgr.target_multi_group') }}</option>
 										<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
 										<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
 									</select>
 									<PkgScopePicker
 										v-model="targetIds"
 										:type="targetType"
-										:max-selected="targetType === 'tag' ? 1 : maxTargets"
+										:max-selected="isSingleRolloutType ? 1 : maxTargets"
 										:disabled="rolloutBusy"
 									/>
-									<div v-if="targetType === 'tag'" class="form-text">
-										{{ $t('pkgmgr.target_tag_exactly_one') }}
+									<div v-if="isSingleRolloutType" class="form-text">
+										{{ $t('pkgmgr.target_single_exactly_one') }}
 									</div>
 								</template>
 								<p v-else class="text-muted">{{ $t('pkgmgr.repo_reregister_all_hint') }}</p>

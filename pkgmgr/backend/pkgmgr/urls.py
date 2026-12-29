@@ -23,6 +23,7 @@ from .views import (
     PkgmgrScanRunView,
     PkgmgrScanView,
     PkgmgrSearchView,
+    PkgmgrTagsView,
 )
 
 router = DefaultRouter()
@@ -61,6 +62,8 @@ urlpatterns = [
     path("dashboard/machines/", PkgmgrDashboardMachinesView.as_view(), name="pkgmgr-dashboard-machines"),
     path("dashboard/", PkgmgrDashboardView.as_view(), name="pkgmgr-dashboard"),
     path("providers/", PkgmgrProvidersView.as_view(), name="pkgmgr-providers"),
+    # administrative-data tag values (not asset groups), for the target picker
+    path("tags/", PkgmgrTagsView.as_view(), name="pkgmgr-tags"),
     path("refresh_index/", PkgmgrRefreshIndexView.as_view(), name="pkgmgr-refresh-index"),
     path("search/", PkgmgrSearchView.as_view(), name="pkgmgr-search"),
     path("scan/run/", PkgmgrScanRunView.as_view(), name="pkgmgr-scan-run"),

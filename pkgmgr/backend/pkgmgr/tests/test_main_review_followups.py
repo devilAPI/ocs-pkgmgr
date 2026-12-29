@@ -575,12 +575,18 @@ def test_quick_scan_age_rejects_garbage_and_stores_floats():
     "payload,valid",
     [
         ({"auto_upgrade_enabled": True, "auto_upgrade_scope_ids": []}, False),
-        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "tag", "auto_upgrade_scope_ids": [1, 2]}, False),
-        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "tag", "auto_upgrade_scope_ids": [1]}, True),
+        # an asset group is single-select
+        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "asset_group", "auto_upgrade_scope_ids": [1, 2]}, False),
+        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "asset_group", "auto_upgrade_scope_ids": [1]}, True),
         ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "machine", "auto_upgrade_scope_ids": [1, 2]}, True),
-        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "multi_tag", "auto_upgrade_scope_ids": [1, 2]}, True),
-        ({"auto_upgrade_enabled": False, "auto_upgrade_scope_type": "tag", "auto_upgrade_scope_ids": []}, True),
-        ({"auto_upgrade_enabled": False, "auto_upgrade_scope_type": "tag", "auto_upgrade_scope_ids": [1, 2]}, False),
+        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "multi_group", "auto_upgrade_scope_ids": [1, 2]}, True),
+        # a tag scope holds TAG VALUES (strings), never ids
+        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "tag", "auto_upgrade_scope_ids": ["prod"]}, True),
+        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "tag", "auto_upgrade_scope_ids": ["prod", "lab"]}, False),
+        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "tag", "auto_upgrade_scope_ids": [1]}, False),
+        ({"auto_upgrade_enabled": True, "auto_upgrade_scope_type": "multi_tag", "auto_upgrade_scope_ids": ["prod", "lab"]}, True),
+        ({"auto_upgrade_enabled": False, "auto_upgrade_scope_type": "asset_group", "auto_upgrade_scope_ids": []}, True),
+        ({"auto_upgrade_enabled": False, "auto_upgrade_scope_type": "asset_group", "auto_upgrade_scope_ids": [1, 2]}, False),
     ],
 )
 def test_settings_validates_automation_scope_on_save(payload, valid):
@@ -591,7 +597,7 @@ def test_settings_validates_automation_scope_on_save(payload, valid):
 def test_settings_partial_update_revalidates_existing_enabled_scope(db):
     settings = PkgSettings.load()
     settings.auto_upgrade_enabled = True
-    settings.auto_upgrade_scope_type = "tag"
+    settings.auto_upgrade_scope_type = "asset_group"
     settings.auto_upgrade_scope_ids = [1]
     settings.save()
     serializer = PkgSettingsSerializer(

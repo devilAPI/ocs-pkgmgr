@@ -330,25 +330,34 @@ test("schedule scope is edited in a popup on a draft, not in the card", async ()
 	assert.equal(ctx.scopeSummary, "pkgmgr.scope_summary_empty|pkgmgr.target_machine")
 })
 
-test("schedule scope popup enforces the tag and nonempty rules", async () => {
+test("schedule scope popup enforces the single and nonempty rules", async () => {
 	const comp = await component("components/PkgSchedule.js")
 	const ctx = instantiate(comp)
 	ctx.settings.auto_upgrade_enabled = false
 
-	// a tag scope addresses exactly one group
-	ctx.scopeDraftType = "tag"
+	// one asset group is a single-select scope
+	ctx.scopeDraftType = "asset_group"
 	ctx.scopeDraftIds = [2, 3]
 	ctx.applyScope()
 	assert.equal(ctx.scopeModal, false)
-	assert.equal(ctx.scopeError, "pkgmgr.target_tag_exactly_one")
+	assert.equal(ctx.scopeError, "pkgmgr.target_single_exactly_one")
 	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [])
 
-	// switching to a tag keeps only one id
+	// several asset groups are, but only with the multi type
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [])
+	ctx.scopeDraftType = "multi_group"
+	ctx.scopeDraftIds = [2, 3]
+	ctx.applyScope()
+	assert.equal(ctx.scopeError, null)
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [2, 3])
+	assert.equal(ctx.settings.auto_upgrade_scope_type, "multi_group")
+
+	// switching namespace drops the selection: ids are not tag values
 	ctx.scopeDraftType = "machine"
 	ctx.scopeDraftIds = [2, 3, 4]
 	ctx.scopeDraftType = "tag"
 	ctx.onScopeDraftTypeChange()
-	assert.deepEqual(ctx.scopeDraftIds, [2])
+	assert.deepEqual(ctx.scopeDraftIds, [])
 
 	// an enabled schedule needs a nonempty scope
 	ctx.settings.auto_upgrade_enabled = true
@@ -357,12 +366,29 @@ test("schedule scope popup enforces the tag and nonempty rules", async () => {
 	assert.equal(ctx.scopeModal, false)
 	assert.equal(ctx.scopeError, "pkgmgr.schedule_scope_required")
 
-	// and a valid selection applies and clears the error
-	ctx.scopeDraftIds = [5]
+	// a tag scope holds tag VALUES (strings), one for "tag"
+	ctx.scopeDraftType = "tag"
+	ctx.scopeDraftIds = ["prod"]
 	ctx.applyScope()
 	assert.equal(ctx.scopeModal, false)
 	assert.equal(ctx.scopeError, null)
 	assert.equal(ctx.settings.auto_upgrade_scope_type, "tag")
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, ["prod"])
+
+	// and two tags need the multi type
+	ctx.scopeDraftIds = ["prod", "lab"]
+	ctx.applyScope()
+	assert.equal(ctx.scopeError, "pkgmgr.target_single_exactly_one")
+	ctx.scopeDraftType = "multi_tag"
+	ctx.applyScope()
+	assert.equal(ctx.scopeError, null)
+	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, ["prod", "lab"])
+
+	// a single asset group still applies through the same path
+	ctx.scopeDraftType = "asset_group"
+	ctx.scopeDraftIds = [5]
+	ctx.applyScope()
+	assert.equal(ctx.scopeError, null)
 	assert.deepEqual(ctx.settings.auto_upgrade_scope_ids, [5])
 })
 
@@ -954,28 +980,41 @@ test("fixed target IDs are normalized and validated, including safe integers", a
 	}
 })
 
-test("tag targets are single-select and reject multiple IDs at review", async () => {
+test("one asset group and one tag are single-select, several are not", async () => {
 	const generic = makeGeneric({ post: async () => ({}) })
 	const ctx = await modalContext(generic)
-	ctx.targetType = "tag"
+
+	// an asset group is addressed by id: a single-select type keeps one
+	ctx.targetType = "asset_group"
 	ctx.targetIds = [7, 8]
 	ctx.targetSelection = 7
 	assert.deepEqual(ctx.targetIds, [7])
-	ctx.targetType = "multi_tag"
+	ctx.targetType = "multi_group"
 	ctx.targetSelection = [7, 8]
 	assert.deepEqual(ctx.targetIds, [7, 8])
 
+	// a tag is addressed by value: two values are rejected at review for the
+	// single-select type, and a numeric id is never a tag
 	ctx.targetType = "tag"
-	ctx.targetIds = [7, 8]
+	ctx.targetIds = ["prod", "lab"]
 	await ctx.review()
-	assert.match(ctx.errormsg, /target_tag_exactly_one/)
+	assert.match(ctx.errormsg, /target_single_exactly_one/)
 	assert.equal(generic.calls.length, 0)
 
-	ctx.targetIds = []
-	ctx.freeTextIds = "7, 8"
+	ctx.targetIds = ["prod"]
+	ctx.targetSelection = "prod"
+	assert.deepEqual(ctx.targetIds, ["prod"])
+	ctx.targetIds = [7]
+	ctx.freeTextIds = ""
 	await ctx.review()
-	assert.match(ctx.errormsg, /target_tag_exactly_one/)
+	assert.match(ctx.errormsg, /target_ids_invalid/)
 	assert.equal(generic.calls.length, 0)
+
+	// the free-text id field can never contribute to a tag target
+	ctx.targetType = "multi_tag"
+	ctx.targetIds = ["prod"]
+	ctx.freeTextIds = "7, 8"
+	assert.deepEqual(ctx.effectiveTargetIds, ["prod"])
 })
 
 test("changing job target type clears selected IDs", async () => {
@@ -991,22 +1030,39 @@ test("changing job target type clears selected IDs", async () => {
 
 test("job modal loads only the active target type lazily", async () => {
 	const generic = makeGeneric({
-		get: async (url) => ({
-			results: [{ id: url === "/asset/bases/" ? 3 : 7, name: "target" }],
-			next: null,
-		})
+		get: async (url) => {
+			if (url === "/pkgmgr/tags/") {
+				return { tags: [{ value: "prod", machines: 4 }], configured: true }
+			}
+			return {
+				results: [{ id: url === "/asset/bases/" ? 3 : 7, name: "target" }],
+				next: null,
+			}
+		},
 	})
 	const ctx = await modalContext(generic)
 	await ctx.loadTargets()
 	assert.equal(ctx.assets.length, 1)
 	assert.equal(ctx.groups, null)
 	assert.deepEqual(generic.calls.map((c) => c.url), ["/asset/bases/"])
-	ctx.targetType = "tag"
+	// an asset group list comes from the core asset-groups endpoint
+	ctx.targetType = "asset_group"
 	await ctx.loadTargets()
 	assert.equal(ctx.groups.length, 1)
 	assert.deepEqual(generic.calls.map((c) => c.url), [
 		"/asset/bases/",
 		"/asset/groups/",
+	])
+
+	// a tag list comes from the administrative-data tag endpoint, as values
+	ctx.targetType = "tag"
+	await ctx.loadTargets()
+	assert.equal(ctx.tags.length, 1)
+	assert.equal(typeof ctx.tags[0].id, "string")
+	assert.deepEqual(generic.calls.map((c) => c.url), [
+		"/asset/bases/",
+		"/asset/groups/",
+		"/pkgmgr/tags/",
 	])
 })
 
@@ -1211,7 +1267,7 @@ test("job target selector enforces the 500 manual-target ceiling", async () => {
 // Schedule, settings, and repositories
 // ---------------------------------------------------------------------------
 
-test("schedule requires a nonempty scope and one tag for a tag scope", async () => {
+test("schedule requires a nonempty scope and one asset group or tag", async () => {
 	const generic = makeGeneric({
 		patch: async () => ({}),
 		get: async () => ({}),
@@ -1227,19 +1283,36 @@ test("schedule requires a nonempty scope and one tag for a tag scope", async () 
 	assert.match(ctx.scopeError, /schedule_scope_required/)
 	assert.equal(generic.calls.filter((c) => c.method === "patch").length, 0)
 
-	// the scope is chosen in the picker, so only the shape is validated
+	// the scope is chosen in the picker, so only the shape is validated: one
+	// asset group is single-select
+	ctx.settings.auto_upgrade_scope_type = "asset_group"
+	ctx.settings.auto_upgrade_scope_ids = [7, 8]
+	await ctx.save()
+	assert.match(ctx.scopeError, /target_single_exactly_one/)
+	assert.equal(generic.calls.filter((c) => c.method === "patch").length, 0)
+
+	// a tag scope holds tag values, not ids: numeric entries are dropped, so
+	// the scope is empty and an enabled schedule refuses it
 	ctx.settings.auto_upgrade_scope_type = "tag"
 	ctx.settings.auto_upgrade_scope_ids = [7, 8]
 	await ctx.save()
-	assert.match(ctx.scopeError, /target_tag_exactly_one/)
+	assert.match(ctx.scopeError, /schedule_scope_required/)
 	assert.equal(generic.calls.filter((c) => c.method === "patch").length, 0)
+
+	// several tags are a valid multi_tag scope
+	ctx.settings.auto_upgrade_scope_type = "multi_tag"
+	ctx.settings.auto_upgrade_scope_ids = ["prod", "lab"]
+	await ctx.save()
+	assert.equal(ctx.saved, true)
+	const tagPatch = generic.calls.filter((c) => c.method === "patch").at(-1)
+	assert.deepEqual(tagPatch.arg.auto_upgrade_scope_ids, ["prod", "lab"])
 
 	// machine scope accepts several machines
 	ctx.settings.auto_upgrade_scope_type = "machine"
 	ctx.settings.auto_upgrade_scope_ids = [7, 8]
 	await ctx.save()
 	assert.equal(ctx.saved, true)
-	const patch = generic.calls.find((c) => c.method === "patch")
+	const patch = generic.calls.filter((c) => c.method === "patch").at(-1)
 	assert.deepEqual(patch.arg.auto_upgrade_scope_ids, [7, 8])
 })
 
@@ -1253,6 +1326,8 @@ test("schedule uses automation endpoint, handles PATCH response, and separates r
 			if (url === "/asset/groups/") return { results: [], next: null }
 			throw new Error(`unexpected ${url}`)
 		},
+		// the PATCH answer carries the stored scope back: ids for a machine
+		// scope stay numbers, they are never coerced into strings
 		patch: async () => ({ auto_upgrade_hour: "03:00", auto_upgrade_scope_ids: [1, 2] }),
 	})
 	const comp = await component("components/PkgSchedule.js")
@@ -1418,6 +1493,15 @@ test("scope picker selects machines by name, filters, and keeps tag ids single",
 					next: null,
 				}
 			}
+			if (url === "/pkgmgr/tags/") {
+				return {
+					tags: [
+						{ value: "prod", machines: 12 },
+						{ value: "lab", machines: 3 },
+					],
+					configured: true,
+				}
+			}
 			if (url === "/asset/groups/") {
 				return {
 					results: [
@@ -1463,18 +1547,38 @@ test("scope picker selects machines by name, filters, and keeps tag ids single",
 	ctx.clear()
 	assert.deepEqual(emitted.at(-1), ["update:modelValue", []])
 
-	// a tag scope is single-select, and it loads groups instead of machines
-	ctx.type = "tag"
+	// an asset group scope is single-select and loads asset groups
+	ctx.type = "asset_group"
+	ctx.modelValue = []
 	await ctx.load()
 	assert.deepEqual(generic.calls.at(-1).url, "/asset/groups/")
-	ctx.maxSelected = 1
 	ctx.toggle(7)
 	ctx.toggle(8)
 	assert.deepEqual(emitted.at(-1), ["update:modelValue", [8]])
-	assert.equal(ctx.selectedIds.length, 1)
+	assert.equal(emitted.at(-1)[1].length, 1)
+
+	// a tag scope loads ADMINISTRATIVE-DATA TAG VALUES, not groups, and emits
+	// strings: a tag is a value, never an id
+	ctx.type = "tag"
+	ctx.modelValue = []
+	await ctx.load()
+	assert.deepEqual(generic.calls.at(-1).url, "/pkgmgr/tags/")
+	assert.deepEqual(ctx.options.map((o) => o.key), ["prod", "lab"])
+	assert.equal(typeof ctx.options[0].key, "string")
+	ctx.toggle("prod")
+	assert.deepEqual(emitted.at(-1), ["update:modelValue", ["prod"]])
+	// single-select: a second tag replaces the first
+	ctx.modelValue = ["prod"]
+	ctx.toggle("lab")
+	assert.deepEqual(emitted.at(-1), ["update:modelValue", ["lab"]])
+	// a tag scope stays single-select: even a stray numeric value replaces
+	// the previous selection instead of stacking up
+	ctx.modelValue = ["lab"]
+	ctx.toggle(7)
+	assert.deepEqual(emitted.at(-1), ["update:modelValue", ["7"]])
 })
 
-test("repository tag rollout enforces one ID and save/reload errors stay separate", async () => {
+test("repository rollout enforces one asset group or tag and keeps errors separate", async () => {
 	const generic = makeGeneric({
 		get: async () => ({ results: [], next: null }),
 		post: async () => ({ packages: [], targets: 1 }),
@@ -1482,16 +1586,29 @@ test("repository tag rollout enforces one ID and save/reload errors stay separat
 	const comp = await component("components/PkgRepositories.js")
 	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
 	ctx.rolloutRepo = { id: 4, name: "repo" }
-	ctx.targetType = "tag"
+	ctx.targetType = "asset_group"
 	ctx.targetIds = [7, 8]
 	await ctx.doRollout()
-	assert.match(ctx.rolloutMsg, /target_tag_exactly_one/)
+	assert.match(ctx.rolloutMsg, /target_single_exactly_one/)
 	assert.equal(generic.calls.filter((c) => c.method === "post").length, 0)
 
 	ctx.targetIds = [7]
 	await ctx.doRollout()
-	const rollout = generic.calls.find((c) => c.url === "/pkgmgr/repositories/rollout/")
+	let rollout = generic.calls.filter((c) => c.url === "/pkgmgr/repositories/rollout/").at(-1)
 	assert.deepEqual(rollout.arg.target_ids, [7])
+
+	// a tag rollout sends tag values, not ids
+	ctx.targetType = "tag"
+	ctx.targetIds = ["prod"]
+	await ctx.doRollout()
+	rollout = generic.calls.filter((c) => c.url === "/pkgmgr/repositories/rollout/").at(-1)
+	assert.deepEqual(rollout.arg.target_ids, ["prod"])
+	assert.equal(rollout.arg.target_type, "tag")
+
+	// and two tag values are still rejected for the single-select type
+	ctx.targetIds = ["prod", "lab"]
+	await ctx.doRollout()
+	assert.match(ctx.rolloutMsg, /target_single_exactly_one/)
 
 	const failing = makeGeneric({
 		post: async () => ({ id: 1 }),

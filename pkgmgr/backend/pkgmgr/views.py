@@ -47,6 +47,7 @@ from .serializers import (
     PkgRepositorySerializer,
     PkgSettingsSerializer,
 )
+from . import services
 from .services import (
     MAX_MANUAL_TARGETS,
     PACMAN_FULL_SYNC_NOTICE,
@@ -657,13 +658,20 @@ def _candidate_from_payload(data, request):
     if type_ not in ("upgrade_all", "install", "upgrade", "uninstall", "reinstall"):
         raise ValueError("type must be upgrade_all, install, upgrade, uninstall or reinstall")
     target_type = data.get("target_type")
-    if target_type not in ("machine", "tag", "multi_tag"):
-        raise ValueError("target_type must be machine, tag or multi_tag")
+    if target_type not in services.TARGET_TYPES:
+        raise ValueError(
+            "target_type must be machine, asset_group, multi_group, tag or multi_tag"
+        )
     target_ids = data.get("target_ids")
-    if not isinstance(target_ids, list) or not target_ids or any(
+    if not isinstance(target_ids, list) or not target_ids:
+        raise ValueError("target_ids must be a non-empty list")
+    if target_type in services.TAG_TARGET_TYPES:
+        # a tag is a name from administrative data, not an id
+        target_ids = services.normalise_tag_targets(target_ids)
+    elif any(
         not isinstance(value, int) or isinstance(value, bool) for value in target_ids
     ):
-        raise ValueError("target_ids must be a non-empty list of integers")
+        raise ValueError("target_ids must be a list of integers for this target type")
     package_id = data.get("package_id", "")
     if not isinstance(package_id, str):
         raise ValueError("package_id must be a string")
@@ -1147,8 +1155,16 @@ class PkgmgrRepoRolloutView(APIView):
         ):
             return Response({"repo_ids": ["must be a list of integers"]}, status=400)
         target_type = request.data.get("target_type") or "machine"
-        if target_type not in ("machine", "tag", "multi_tag", "all"):
-            return Response({"target_type": ["invalid target type"]}, status=400)
+        if target_type not in services.TARGET_TYPES + ("all",):
+            return Response(
+                {
+                    "target_type": [
+                        "invalid target type: machine, asset_group, multi_group, "
+                        "tag, multi_tag or all"
+                    ]
+                },
+                status=400,
+            )
         override_raw = request.data.get("override", False)
         if isinstance(override_raw, bool):
             override = override_raw
@@ -1644,6 +1660,39 @@ class PkgmgrProvidersView(APIView):
                 ],
             }
         )
+
+
+class PkgmgrTagsView(APIView):
+    """The administrative-data tag values an operator can target.
+
+    A tag is *not* an asset group: it is the value of the administrative-data
+    field TAG on a machine. The picker lists values (strings), not ids, and the
+    count tells the operator how many machines carry each one.
+    """
+
+    permission_classes = [DefaultModelPermissions]
+    queryset = PkgInstalled.objects.all()
+
+    def get(self, request):
+        from .tags import asset_tags, tag_config_ids
+
+        if not tag_config_ids():
+            # no TAG field configured: an empty list, not an error - the UI
+            # explains that the installation has no tags yet
+            return Response({"tags": [], "configured": False})
+        counts = {}
+        display = {}
+        for tags in asset_tags().values():
+            for tag in tags:
+                key = tag.casefold()
+                counts[key] = counts.get(key, 0) + 1
+                display.setdefault(key, tag)
+        values = [
+            {"value": display[key], "machines": counts[key]}
+            for key in sorted(display)
+        ]
+        values.sort(key=lambda entry: entry["value"].casefold())
+        return Response({"tags": values, "configured": True})
 
 
 class PkgmgrAutomationView(APIView):

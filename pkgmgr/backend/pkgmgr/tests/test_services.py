@@ -57,6 +57,30 @@ def groups(assets, user):
     return [g1, g2]
 
 
+def tag_config_content_type():
+    """Content type the core accountinfo rows use for assets."""
+
+    from django.contrib.contenttypes.models import ContentType
+
+    from asset.inventory_base.models import InventoryBase
+
+    return ContentType.objects.get_for_model(InventoryBase)
+
+
+@pytest.fixture
+def tag_config(db, django_db_setup):
+    """The administrative-data field the v2 server called TAG."""
+
+    from accountinfo.models import AccountinfoConfig
+
+    return AccountinfoConfig.objects.create(
+        name="TAG",
+        description="Machine tag",
+        datatype="TEXTAREA",
+        datatarget="ASSET",
+    )
+
+
 # row list format produced by the collector / template section
 ROWS = [
     {
@@ -162,19 +186,81 @@ class TestTargetResolution:
         job = create_job("upgrade_all", "", "machine", [assets[0].id, assets[0].id])
         assert job.asset_ids == [assets[0].id]
 
-    def test_tag(self, assets, groups):
-        job = create_job("upgrade_all", "", "tag", [groups[0].id])
+    def test_asset_group(self, assets, groups):
+        job = create_job("upgrade_all", "", "asset_group", [groups[0].id])
         assert sorted(job.asset_ids) == sorted([assets[0].id, assets[1].id])
 
-    def test_multi_tag_union_dedup(self, assets, groups):
+    def test_multi_group_union_dedup(self, assets, groups):
         job = create_job(
-            "upgrade_all", "", "multi_tag", [groups[0].id, groups[1].id]
+            "upgrade_all", "", "multi_group", [groups[0].id, groups[1].id]
         )
         assert sorted(job.asset_ids) == sorted(
             [a.id for a in assets]
         )
         # deduplicated: PC-002 is in both groups
         assert len(job.asset_ids) == 3
+
+    def test_tag_resolves_administrative_data_not_asset_groups(
+        self, assets, groups, tag_config
+    ):
+        """A tag is the administrative-data TAG value, not an asset group.
+
+        ``groups`` exists on purpose: before this split a "tag" target resolved
+        through AssetGroup and silently deployed to group members.
+        """
+        from accountinfo.models import AccountinfoData
+
+        AccountinfoData.objects.create(
+            object_slug="inventory_base.inventorybase",
+            object_id=assets[2].id,
+            content_type=tag_config_content_type(),
+            accountdata={str(tag_config.id): "prod"},
+        )
+        job = create_job("upgrade_all", "", "tag", ["prod"])
+        # only the machine carrying the tag value - never the group members
+        assert job.asset_ids == [assets[2].id]
+
+    def test_multi_tag_union_dedup(self, assets, groups, tag_config):
+        from accountinfo.models import AccountinfoData
+
+        content_type = tag_config_content_type()
+        AccountinfoData.objects.create(
+            object_slug="inventory_base.inventorybase",
+            object_id=assets[0].id,
+            content_type=content_type,
+            accountdata={str(tag_config.id): "prod"},
+        )
+        AccountinfoData.objects.create(
+            object_slug="inventory_base.inventorybase",
+            object_id=assets[1].id,
+            content_type=content_type,
+            # a checkbox field joins several tags with &&&
+            accountdata={str(tag_config.id): "prod&&&lab"},
+        )
+        job = create_job("upgrade_all", "", "multi_tag", ["Lab", "prod"])
+        # both tags, case-insensitively, deduplicated across the two values
+        assert sorted(job.asset_ids) == sorted([assets[0].id, assets[1].id])
+
+    def test_unknown_tag_is_an_error_not_a_silent_skip(self, assets, tag_config):
+        from accountinfo.models import AccountinfoData
+
+        AccountinfoData.objects.create(
+            object_slug="inventory_base.inventorybase",
+            object_id=assets[0].id,
+            content_type=tag_config_content_type(),
+            accountdata={str(tag_config.id): "prod"},
+        )
+        from extensions.pkgmgr.services import TargetResolutionError
+
+        with pytest.raises(TargetResolutionError):
+            create_job("upgrade_all", "", "tag", ["nope"])
+
+    def test_tag_targets_are_values_not_ids(self, assets, groups):
+        """A numeric tag target is rejected: ids are a different namespace."""
+        from extensions.pkgmgr.services import TargetResolutionError
+
+        with pytest.raises(TargetResolutionError):
+            create_job("upgrade_all", "", "tag", [groups[0].id])
 
 
 class TestRunnerCommand:
@@ -927,7 +1013,15 @@ class TestReviewedFixes:
         ser = PkgSettingsSerializer(data={"auto_upgrade_scope_ids": [1, True]})
         assert not ser.is_valid()
 
-        for scope_type, valid in (("tag", []), ("tag", [1]), ("multi_tag", [1, 2, 3])):
+        for scope_type, valid in (
+            # a single-select scope takes exactly one id / one tag value
+            ("asset_group", []),
+            ("asset_group", [1]),
+            ("multi_group", [1, 2, 3]),
+            ("tag", []),
+            ("tag", ["prod"]),
+            ("multi_tag", ["prod", "lab"]),
+        ):
             ser = PkgSettingsSerializer(
                 data={
                     "auto_upgrade_scope_type": scope_type,

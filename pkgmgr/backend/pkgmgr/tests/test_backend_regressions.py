@@ -314,6 +314,157 @@ def test_out_of_scope_target_and_installed_read_are_denied(assets, user, api_rf,
     assert set(view.get_queryset().values_list("asset_id", flat=True)) == {assets[0].id}
 
 
+def _asset_content_type():
+    from django.contrib.contenttypes.models import ContentType
+
+    return ContentType.objects.get_for_model(InventoryBase)
+
+
+def test_tags_endpoint_reports_an_installation_without_tags(db, user, api_rf):
+    """No TAG field is a normal state: an empty list plus configured=False."""
+
+    view = views.PkgmgrTagsView()
+    response = view.get(_get_request(view, api_rf, "/pkgmgr/tags/", user))
+    assert response.status_code == 200
+    assert response.data == {"tags": [], "configured": False}
+
+
+def test_tags_endpoint_lists_administrative_data_values_with_counts(
+    assets, user, api_rf
+):
+    """A tag is the TAG value, and the count is machines, not rows."""
+
+    from accountinfo.models import AccountinfoConfig, AccountinfoData
+
+    config = AccountinfoConfig.objects.create(
+        name="TAG",
+        description="Machine tag",
+        datatype="TEXTAREA",
+        datatarget="ASSET",
+    )
+    content_type = _asset_content_type()
+    AccountinfoData.objects.create(
+        object_slug="inventory_base.inventorybase",
+        object_id=assets[0].id,
+        content_type=content_type,
+        accountdata={str(config.id): "prod"},
+    )
+    AccountinfoData.objects.create(
+        object_slug="inventory_base.inventorybase",
+        object_id=assets[1].id,
+        content_type=content_type,
+        accountdata={str(config.id): "Prod&&&lab"},
+    )
+
+    view = views.PkgmgrTagsView()
+    response = view.get(_get_request(view, api_rf, "/pkgmgr/tags/", user))
+    assert response.data["configured"] is True
+    # one entry per value, case-insensitively, with machine counts
+    assert response.data["tags"] == [
+        {"value": "lab", "machines": 1},
+        {"value": "prod", "machines": 2},
+    ]
+
+
+def test_tag_and_asset_group_are_separate_target_namespaces(
+    assets, user, api_rf
+):
+    """The deploy preview resolves a tag through accountinfo, a group through
+    AssetGroup - never one through the other."""
+
+    from accountinfo.models import AccountinfoConfig, AccountinfoData
+
+    group = AssetGroup.objects.create(name="tagged-group", user=user)
+    group.assets.set([assets[0], assets[1]])
+    config = AccountinfoConfig.objects.create(
+        name="TAG",
+        description="Machine tag",
+        datatype="TEXTAREA",
+        datatarget="ASSET",
+    )
+    AccountinfoData.objects.create(
+        object_slug="inventory_base.inventorybase",
+        object_id=assets[2].id,
+        content_type=_asset_content_type(),
+        accountdata={str(config.id): "lab-only"},
+    )
+
+    view = views.PkgJobViewSet()
+    view.action_map = {}
+    group_preview = view.preview(
+        _request(
+            api_rf,
+            {
+                "type": "upgrade_all",
+                "package_id": "",
+                "manager": "apt",
+                "target_type": "asset_group",
+                "target_ids": [group.id],
+            },
+            user,
+        )
+    )
+    assert group_preview.status_code == 200
+    assert sorted(group_preview.data["asset_ids"]) == sorted(
+        [assets[0].id, assets[1].id]
+    )
+
+    tag_preview = view.preview(
+        _request(
+            api_rf,
+            {
+                "type": "upgrade_all",
+                "package_id": "",
+                "manager": "apt",
+                "target_type": "tag",
+                "target_ids": ["lab-only"],
+            },
+            user,
+        )
+    )
+    assert tag_preview.status_code == 200
+    # the tag selects the machine carrying the value, not the group members
+    assert tag_preview.data["asset_ids"] == [assets[2].id]
+
+
+def test_migration_renames_legacy_tag_targets_to_asset_groups(assets, user):
+    """0012 keeps the *meaning* of existing rows: they always meant groups."""
+
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    migration = importlib.import_module(
+        "extensions.pkgmgr.migrations.0012_split_tag_and_asset_group_targets"
+    )
+    legacy_group_job = PkgJob.objects.create(
+        type="upgrade_all", package_id="vim", target_type="tag", target_ids=[1]
+    )
+    legacy_multi_job = PkgJob.objects.create(
+        type="upgrade_all", package_id="vim", target_type="multi_tag", target_ids=[1, 2]
+    )
+    tag_value_job = PkgJob.objects.create(
+        type="upgrade_all", package_id="vim", target_type="tag", target_ids=["prod"]
+    )
+    settings = PkgSettings.load()
+    settings.auto_upgrade_scope_type = "tag"
+    settings.auto_upgrade_scope_ids = [3]
+    settings.save()
+
+    migration.tags_to_groups(django_apps, None)
+
+    legacy_group_job.refresh_from_db()
+    legacy_multi_job.refresh_from_db()
+    tag_value_job.refresh_from_db()
+    settings.refresh_from_db()
+    assert legacy_group_job.target_type == "asset_group"
+    assert legacy_multi_job.target_type == "multi_group"
+    # a row that already addresses a tag value keeps the new meaning
+    assert tag_value_job.target_type == "tag"
+    assert settings.auto_upgrade_scope_type == "asset_group"
+    assert settings.auto_upgrade_scope_ids == [3]
+
+
 def test_installed_search_matches_package_version_provider_and_machine(
     assets, user, api_rf, monkeypatch
 ):
@@ -463,14 +614,14 @@ def test_cleanup_dry_run_counts_eligible_job_and_does_not_delete(assets, db):
     assert PkgJob.objects.filter(pk=job.pk).exists()
 
 
-def test_preview_rejects_tag_membership_change_before_creating_anything(assets, user, api_rf):
-    group = AssetGroup.objects.create(name="preview-tag", user=user)
+def test_preview_rejects_group_membership_change_before_creating_anything(assets, user, api_rf):
+    group = AssetGroup.objects.create(name="preview-group", user=user)
     group.assets.set([assets[0]])
     payload = {
         "type": "upgrade_all",
         "package_id": "",
         "manager": "apt",
-        "target_type": "tag",
+        "target_type": "asset_group",
         "target_ids": [group.id],
     }
     view = views.PkgJobViewSet()

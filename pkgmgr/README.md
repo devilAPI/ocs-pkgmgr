@@ -44,15 +44,20 @@ rollout and Settings.
   apk, pacman, flatpak, snap, nix, dnf, pkg and brew on the machine),
   `PkgMgr MAC` (macOS / brew).
   The Dart agent runs them at every inventory — no agent fork needed.
-- **Deployment** — install any package id to a machine, a tag (asset
-  group), or a union of multiple tags, through the v3 **deployment
-  engine**. Mixed-OS targets automatically get one generated package per
+- **Deployment** — install any package id to machines, to an **asset
+  group** or a union of groups, or to an administrative-data **tag** (or a
+  union of tags), through the v3 **deployment
+  engine**. Tags and asset groups are separate target types, not two
+  names for the same thing (see *Tags vs asset groups*). Mixed-OS targets
+  automatically get one generated package per
   target OS (each with its own runner: PowerShell on Windows, bash on
   Linux/macOS), machine set snapshotted at trigger time.
-- **Update management** — one-click "Upgrade all" per machine, per tag,
-  per multi-tag selection; per-row upgrades for single packages.
+- **Update management** — one-click "Upgrade all" per machine, per asset
+  group, per tag (and per multi-group / multi-tag selection); per-row
+  upgrades for single packages.
 - **Automation** — its own **Schedule** tab: hourly/daily/weekly/monthly
-  recurrence, day of week/month, scope (tag / multi-tag), "Run now",
+  recurrence, day of week/month, scope (machines, asset group(s) or
+  administrative-data tag(s), chosen in a picker), "Run now",
   last-run status and optional email-on-failure notifications. Runs
   through the v3 automation scheduler; this is the v3 replacement of the
   v2 scheduledTasks PHP plugin.
@@ -166,13 +171,43 @@ the Settings tab.
 **Scope of these permissions — read before granting them to non-admins.**
 Authorization is permission-class wide, not record-scoped (consistent with
 the core deployment engine): any user holding `add_pkgjob` can create
-install/upgrade/uninstall jobs against **every** machine and tag in the
-inventory, and the repository rollout supports an explicit "all clients"
-target. Package installation on a client runs with the agent's privileges
+install/upgrade/uninstall jobs against **every** machine, asset group and tag in the
+inventory (by machine, asset group or tag), and the repository rollout
+supports an explicit "all clients" target. Package installation on a client runs with the agent's privileges
 (root / SYSTEM), so `add_pkgjob` is effectively fleet-wide software
 installation rights. Grant pkgmgr job/repository permissions only to
 users who may manage the entire fleet; there is currently no per-asset or
 per-tag restriction layer.
+
+## Tags vs asset groups
+
+OCS has two different objects and PkgMgr targets them separately. Earlier
+versions used "tag" for both, which deployed to the wrong machines whenever
+someone meant a tag.
+
+| target type | what it addresses | resolved through | ids |
+|---|---|---|---|
+| `machine` | one or more inventory assets | `asset.inventory_base.InventoryBase` | asset ids |
+| `asset_group` | the members of **one** asset group | `asset.AssetGroup` | group id |
+| `multi_group` | the union of several asset groups | `asset.AssetGroup` | group ids |
+| `tag` | every machine carrying **one** administrative-data `TAG` value | `accountinfo.AccountinfoData` | tag value (string) |
+| `multi_tag` | every machine carrying any of several `TAG` values | `accountinfo.AccountinfoData` | tag values (strings) |
+
+- A **tag** is the value of the administrative-data field named `TAG`
+  (`accountinfo.AccountinfoConfig`, `object_slug`
+  `inventory_base.inventorybase`). The picker lists the values that actually
+  exist on the fleet, with a machine count each, from `GET tags/`; the response
+  carries `configured: false` when the installation has no `TAG` field at all.
+  Several tags in one stored value (`&&&`- or comma/semicolon-separated) are
+  split, and matching is case-insensitive.
+- An **asset group** is a different core object (`asset.AssetGroup`), static or
+  dynamic, with its own member list.
+- Tag values are strings, never ids: a numeric target is rejected for a tag
+  scope, and an unknown tag value fails with an error rather than silently
+  matching nothing.
+- Migration `0012` renames existing `tag` / `multi_tag` rows to `asset_group` /
+  `multi_group` — those rows always meant asset groups, so their meaning is
+  preserved.
 
 ## Per-provider notes
 

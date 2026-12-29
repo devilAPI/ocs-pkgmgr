@@ -7,7 +7,7 @@
 winget and Chocolatey on Windows, apt / apk / pacman / yay / flatpak / snap / nix / dnf on Linux, FreeBSD `pkg`, Homebrew on macOS/Linux and through WSL2 on Windows — one extension, every package manager.
 
 [![OCS Inventory 3.x](https://img.shields.io/badge/OCS%20Inventory-3.x-blueviolet)](https://www.ocsinventory-ng.org/)
-[![Version](https://img.shields.io/badge/version-1.6.0-blue)](#releases)
+[![Version](https://img.shields.io/badge/version-1.7.0-blue)](#releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Backend](https://img.shields.io/badge/backend-Django%20%2B%20DRF-092e20)](https://www.django.com/)
 [![Frontend](https://img.shields.io/badge/frontend-Vue%203-42b883)](https://vuejs.org/)
@@ -73,12 +73,12 @@ repositories in the same change set.
 | Capability | Details |
 |---|---|
 | 📦 **Inventory** | Installed packages and pending upgrades per machine, reported through the v3 Template system — no agent fork required; one free-text search over package id and name, installed/available version, provider, source and machine name (all words must match) |
-| 🚀 **Deploy** | Install, upgrade, reinstall and uninstall any package on a machine, a tag or a union of tags — all through the native v3 deployment engine |
-| ⬆️ **Update management** | One-click *upgrade all* per machine / tag / multi-tag, idempotent by design |
-| ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope (machine / tag / multi-tag, chosen from a picker, not typed ids), recurrence and e-mail notification |
+| 🚀 **Deploy** | Install, upgrade, reinstall and uninstall any package on machines, an asset group or a union of groups, or an administrative-data tag or a union of tags — all through the native v3 deployment engine; tags and asset groups are separate target types, never two names for the same thing |
+| ⬆️ **Update management** | One-click *upgrade all* per machine / asset group / multi-group / tag / multi-tag, idempotent by design |
+| ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope (machines, asset group(s) or administrative-data tag(s), chosen from a picker, not typed ids), recurrence and e-mail notification |
 | 📊 **Analytics** | Dashboard with headline numbers (machines reporting, machines with/without a package manager, provider coverage %, pending upgrades), semantic update-status buckets (no updates → 50+), per-provider split and top pending packages; the per-machine list is the Machines tab — sortable, filterable, and a click on a machine name opens its inventory page with the Package managers tab |
 | 🔎 **Search & deploy** | Real upstream search: packages.debian.org (binary packages), AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports and a cached Homebrew index — deploy straight from the results |
-| 🗂 **Repositories** | Roll out custom package repositories (apt / pacman / dnf / flatpak / winget) to a chosen scope — individual machines, one tag, several tags, or the whole fleet — with a name-based picker and a searchable list; existing client configurations are never touched unless you explicitly override |
+| 🗂 **Repositories** | Roll out custom package repositories (apt / pacman / dnf / flatpak / winget) to a chosen scope — individual machines, one asset group, several groups, one tag, several tags, or the whole fleet — with a name-based picker and a searchable list; existing client configurations are never touched unless you explicitly override |
 | 🧹 **Retention** | Automatic cleanup of jobs, generated deployment packages and stale inventory rows |
 | 🌐 **i18n** | English, French and German |
 
@@ -311,6 +311,28 @@ can exceed the machine count on purpose.
 - Authorization follows the extension's Django model permissions. Read the
   scope note in the README before granting them to non-admins.
 
+### Tags vs asset groups
+
+OCS keeps two different objects, and PkgMgr targets them separately — in the
+deploy dialog, the schedule scope and the repository rollout alike:
+
+| target type | what it addresses | ids |
+|---|---|---|
+| `machine` | one or more inventory assets | asset ids |
+| `asset_group` | the members of one asset group (`asset.AssetGroup`) | group id |
+| `multi_group` | the union of several asset groups | group ids |
+| `tag` | every machine carrying one administrative-data `TAG` value | tag value (string) |
+| `multi_tag` | every machine carrying any of several `TAG` values | tag values (strings) |
+
+A tag is the value of the core administrative-data field `TAG`, read through
+`GET tags/` (value + machine count, `configured: false` when the installation
+has no `TAG` field). An asset group is a separate core object with its own
+member list. Earlier releases used "tag" for both, which resolved tag
+selections through `AssetGroup` and could deploy to the wrong machines;
+migration `0012` renames those legacy rows to the asset-group target types, so
+an existing job or schedule keeps pointing at exactly the machines it did
+before.
+
 ## Configuration
 
 ### Package data freshness (quick scan)
@@ -373,12 +395,13 @@ protected by the extension's Django model permissions.
 | GET | `dashboard/machines/` | the drill-down list behind a bucket |
 | GET | `providers/` | enabled providers and their availability, lightweight |
 | GET | `machines/` | one row per machine: providers, pending upgrades, last scan |
+| GET | `tags/` | administrative-data tag values with a machine count each (`configured` is false when the installation has no `TAG` field) |
 | GET | `installed/` | installed packages; `?search=` `?asset=` `?manager=` `?upgradable=` |
 | GET/POST | `packages/` | package catalog |
 | GET/POST | `jobs/` | deployment jobs; `POST jobs/<id>/refresh/` polls status |
 | POST | `jobs/preview/` | resolve targets and show the exact command before creating |
 | GET/POST/DELETE | `repositories/` | custom package repositories |
-| POST | `repositories/rollout/` | roll a repository out to machines/tags |
+| POST | `repositories/rollout/` | roll a repository out to machines, asset groups, tags or all |
 | POST | `repositories/refresh/` | rebuild the searchable repository indexes |
 | GET/PATCH | `settings/` | extension settings (PATCH only, `change_*` permission) |
 | GET | `automation/` | automation status, `POST automation/run/` runs it now |

@@ -1,3 +1,11 @@
+// A tag and an asset group are different OCS objects, so the dialog offers both
+// separately: "tag" is the value of the administrative-data field TAG on a
+// machine, "asset group" is a named collection of machines.
+const TAG_TYPES = ["tag", "multi_tag"]
+const GROUP_TYPES = ["asset_group", "multi_group"]
+// types that address exactly one object
+const SINGLE_TARGET_TYPES = ["asset_group", "tag"]
+
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
@@ -55,8 +63,12 @@ export async function createComponent(api) {
 				// null = not loaded yet (lazy per target type)
 				assets: null,
 				groups: null,
+				tags: null,
 				assetsTruncated: false,
 				groupsTruncated: false,
+				tagsTruncated: false,
+				// false when the installation has no TAG administrative field
+				tagsConfigured: true,
 				targetsTruncated: false,
 				// request-generation guard for the target pagination loop
 				targetsGen: 0,
@@ -86,22 +98,36 @@ export async function createComponent(api) {
 				if (this.type === "reinstall") return this.$t("pkgmgr.reinstall_package")
 				return this.$t("pkgmgr.upgrade_package")
 			},
-			currentTargetOptions() {
-				const list = this.targetType === "machine" ? this.assets : this.groups
-				return list || []
+			isTagTarget() {
+				return TAG_TYPES.includes(this.targetType)
 			},
-			// A tag targets exactly one group. Keep the public targetIds
-			// array shape for the request snapshot, but expose a scalar to
-			// the single-select UI for tag and an array for machine/multi_tag.
+			isGroupTarget() {
+				return GROUP_TYPES.includes(this.targetType)
+			},
+			// exactly one object: one asset group or one tag value
+			isSingleTargetType() {
+				return SINGLE_TARGET_TYPES.includes(this.targetType)
+			},
+			currentTargetOptions() {
+				if (this.isTagTarget) return this.tags || []
+				if (this.isGroupTarget) return this.groups || []
+				return this.assets || []
+			},
+			// true when the list is empty because the installation has no tags
+			targetsEmptyBecauseNoTags() {
+				return this.isTagTarget && !this.tagsConfigured
+			},
+			// A single-select type (one asset group, one tag) exposes a scalar to
+			// the UI while targetIds keeps its array shape for the request.
 			targetSelection: {
 				get() {
-					if (this.targetType === "tag") {
+					if (this.isSingleTargetType) {
 						return this.targetIds.length ? this.targetIds[0] : ""
 					}
 					return this.targetIds
 				},
 				set(value) {
-					if (this.targetType === "tag") {
+					if (this.isSingleTargetType) {
 						this.targetIds = value === "" || value === null || value === undefined ? [] : [value]
 					} else {
 						this.targetIds = Array.isArray(value)
@@ -116,12 +142,30 @@ export async function createComponent(api) {
 				return parsePositiveIdList(this.freeTextIds)
 			},
 			selectedTargetParsed() {
+				if (this.isTagTarget) {
+					// tag values are strings, not ids: never run them through the
+					// positive-integer parser, which would report "prod" as invalid
+					const values = []
+					const invalid = []
+					for (const value of this.targetIds || []) {
+						if (typeof value === "string" && value.trim()) {
+							const clean = value.trim()
+							if (!values.includes(clean)) values.push(clean)
+						} else {
+							invalid.push(value)
+						}
+					}
+					return { ids: values, invalid }
+				}
 				return normalizePositiveIds(this.targetIds)
 			},
 			// selected options + manually entered IDs (normalized and
 			// deduplicated); confirm never recomputes this after preview
 			effectiveTargetIds() {
 				const ids = [...this.selectedTargetParsed.ids]
+				// the free-text field holds numeric ids, so it can never
+				// contribute to a tag target
+				if (this.isTagTarget) return ids
 				for (const id of this.freeTextParsed.ids) {
 					if (!ids.includes(id)) ids.push(id)
 				}
@@ -241,16 +285,17 @@ export async function createComponent(api) {
 				}
 			},
 
-			// Validate cardinality separately from ID syntax. In particular,
-			// the backend accepts exactly one group ID for target_type=tag;
-			// machine and multi_tag may contain several IDs.
+			// Validate cardinality separately from the value syntax: the backend
+			// accepts exactly one asset group id or one tag value for the
+			// single-select types; machine, multi_group and multi_tag may hold
+			// several.
 			targetCountError(ids) {
 				if (!ids.length) return this.$t("pkgmgr.error_no_targets")
 				if (ids.length > MAX_TARGETS) {
 					return this.$t("pkgmgr.targets_limit_exceeded", { limit: MAX_TARGETS })
 				}
-				if (this.targetType === "tag" && ids.length !== 1) {
-					return this.$t("pkgmgr.target_tag_exactly_one")
+				if (this.isSingleTargetType && ids.length !== 1) {
+					return this.$t("pkgmgr.target_single_exactly_one")
 				}
 				return null
 			},
@@ -311,20 +356,58 @@ export async function createComponent(api) {
 			async loadTargets() {
 				if (this.fixedTarget || this.isRetry) return
 				const type = this.targetType
-				const key = type === "machine" ? "assets" : "groups"
+				const key = this.isTagTarget ? "tags" : this.isGroupTarget ? "groups" : "assets"
 				// Increment even for a cached list: this invalidates any
 				// older type's in-flight pagination loop.
 				const gen = ++this.targetsGen
 				if (this[key] !== null) {
 					this.targetsTruncated =
-						key === "assets" ? this.assetsTruncated : this.groupsTruncated
+						key === "assets"
+							? this.assetsTruncated
+							: key === "groups"
+								? this.groupsTruncated
+								: this.tagsTruncated
 					if (this.busyAction === "targets") {
 						this.busyAction = ""
 						this.loading = false
 					}
 					return
 				}
-				const route = type === "machine" ? "/asset/bases/" : "/asset/groups/"
+				if (this.isTagTarget) {
+					// a tag is an administrative-data value, not an id: it comes
+					// from its own endpoint and is selected by name
+					this.busyAction = "targets"
+					this.loading = true
+					try {
+						const res = await this.$api.generic.get("/pkgmgr/tags/")
+						if (gen !== this.targetsGen || type !== this.targetType) return
+						this.tagsConfigured = res?.configured !== false
+						this.tags = (res?.tags ?? [])
+							.map((row) => {
+								const value = typeof row === "string" ? row : row?.value
+								if (!value) return null
+								return {
+									id: String(value),
+									label: String(value),
+									machines: typeof row?.machines === "number" ? row.machines : null,
+								}
+							})
+							.filter(Boolean)
+						this.tagsTruncated = false
+						this.targetsTruncated = false
+					} catch (e) {
+						if (gen !== this.targetsGen || type !== this.targetType) return
+						this.errormsg = this.formatError(e)
+						this.errored = true
+					} finally {
+						if (gen === this.targetsGen) {
+							this.busyAction = ""
+							this.loading = false
+						}
+					}
+					return
+				}
+				const route = this.isGroupTarget ? "/asset/groups/" : "/asset/bases/"
 				this.busyAction = "targets"
 				this.loading = true
 				try {
@@ -606,35 +689,41 @@ export async function createComponent(api) {
 										<label class="form-label">{{ $t('pkgmgr.target_type') }}</label>
 										<select v-model="targetType" class="form-select" @change="onTargetTypeChange">
 											<option value="machine">{{ $t('pkgmgr.target_machine') }}</option>
+											<option value="asset_group">{{ $t('pkgmgr.target_asset_group') }}</option>
+											<option value="multi_group">{{ $t('pkgmgr.target_multi_group') }}</option>
 											<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
 											<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
 										</select>
+										<div class="form-text">{{ $t('pkgmgr.target_type_hint') }}</div>
 									</div>
 									<div class="mb-3">
 										<label class="form-label">{{ $t('pkgmgr.targets') }}</label>
 										<select
 											v-model="targetSelection"
 											class="form-select"
-											:multiple="targetType !== 'tag'"
-											size="8"
+											:multiple="!isSingleTargetType"
+											:size="isSingleTargetType ? 8 : 8"
 										>
 											<option
 												v-for="t in currentTargetOptions"
 												:key="t.id"
 												:value="t.id"
 											>
-												{{ t.label }}
+												{{ t.label }}<span v-if="t.machines !== null && t.machines !== undefined" class="text-muted"> · {{ $t('pkgmgr.scope_tag_machines', { count: t.machines }) }}</span>
 											</option>
 										</select>
-										<div class="form-text">{{ $t('pkgmgr.targets_hint') }}</div>
-										<div v-if="targetType === 'tag'" class="form-text">
-											{{ $t('pkgmgr.target_tag_exactly_one') }}
+										<div class="form-text">{{ isTagTarget ? $t('pkgmgr.targets_hint_tag') : $t('pkgmgr.targets_hint') }}</div>
+										<div v-if="targetsEmptyBecauseNoTags" class="form-text text-warning">
+											{{ $t('pkgmgr.scope_no_tags_configured') }}
+										</div>
+										<div v-else-if="isSingleTargetType" class="form-text">
+											{{ $t('pkgmgr.target_single_exactly_one') }}
 										</div>
 									</div>
 									<div v-if="targetsTruncated" class="alert alert-warning py-2">
 										{{ $t('pkgmgr.targets_truncated', { count: currentTargetOptions.length, limit: maxTargets }) }}
 									</div>
-									<div class="mb-2">
+									<div v-if="!isTagTarget" class="mb-2">
 										<label class="form-label">{{ $t('pkgmgr.target_ids_free') }}</label>
 										<input
 											v-model="freeTextIds"

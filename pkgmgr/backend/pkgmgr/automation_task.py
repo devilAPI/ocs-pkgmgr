@@ -133,16 +133,22 @@ def run_inventory_ingest():
 def _scope_asset_ids(settings):
     """Resolve every supported automation scope, failing closed on bad input."""
 
-    from .services import resolve_target_assets
+    from .services import TARGET_TYPES, TAG_TARGET_TYPES, resolve_target_assets
 
     scope_type = settings.auto_upgrade_scope_type
     scope_ids = settings.auto_upgrade_scope_ids
-    if scope_type not in ("machine", "tag", "multi_tag"):
+    if scope_type not in TARGET_TYPES:
         raise ValueError("invalid auto-upgrade scope type")
-    if not isinstance(scope_ids, list) or not scope_ids or any(
+    if not isinstance(scope_ids, list) or not scope_ids:
+        raise ValueError("auto-upgrade scope requires a non-empty list")
+    if scope_type in TAG_TARGET_TYPES:
+        # tag scopes hold tag values (strings), the rest hold ids
+        if any(not isinstance(value, str) for value in scope_ids):
+            raise ValueError("a tag scope requires a non-empty list of tag values")
+    elif any(
         not isinstance(value, int) or isinstance(value, bool) for value in scope_ids
     ):
-        raise ValueError("auto-upgrade scope requires a non-empty list of integer ids")
+        raise ValueError("this scope requires a non-empty list of integer ids")
     candidate = PkgJob(target_type=scope_type, target_ids=scope_ids)
     return resolve_target_assets(candidate, strict=True)
 

@@ -16,6 +16,7 @@ from .models import (
     PkgSettings,
 )
 from .repoindex import repository_index_status
+from .tags import normalise_tag_values
 from .validation import (
     SAFE_TOKEN_RE,
     is_safe_process_name,
@@ -263,13 +264,28 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
         return value
 
     def validate_auto_upgrade_scope_ids(self, value):
+        # The shape depends on the scope type: machines and asset groups are
+        # addressed by id, administrative-data tags by their value (a string).
+        # The cross-field check happens in validate().
         if value is None:
             return []
-        if not isinstance(value, list) or not all(
-            isinstance(i, int) and not isinstance(i, bool) for i in value
-        ):
+        if not isinstance(value, list):
             raise serializers.ValidationError(
-                "auto_upgrade_scope_ids must be a list of integers (empty allowed)"
+                "auto_upgrade_scope_ids must be a list (empty allowed)"
+            )
+        scope_type = (
+            self.initial_data.get("auto_upgrade_scope_type")
+            if hasattr(self, "initial_data")
+            else None
+        ) or getattr(self.instance, "auto_upgrade_scope_type", "asset_group")
+        if scope_type in ("tag", "multi_tag"):
+            try:
+                return normalise_tag_values(value)
+            except ValueError as exc:
+                raise serializers.ValidationError(str(exc))
+        if not all(isinstance(i, int) and not isinstance(i, bool) for i in value):
+            raise serializers.ValidationError(
+                "auto_upgrade_scope_ids must be a list of integers for this scope type"
             )
         return list(dict.fromkeys(value))
 
@@ -301,13 +317,13 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
         )
         scope_type = attrs.get(
             "auto_upgrade_scope_type",
-            getattr(instance, "auto_upgrade_scope_type", "tag"),
+            getattr(instance, "auto_upgrade_scope_type", "asset_group"),
         )
         scope_ids = attrs.get(
             "auto_upgrade_scope_ids",
             getattr(instance, "auto_upgrade_scope_ids", []),
         )
-        if scope_type not in ("machine", "tag", "multi_tag"):
+        if scope_type not in ("machine", "asset_group", "multi_group", "tag", "multi_tag"):
             raise serializers.ValidationError(
                 {"auto_upgrade_scope_type": "invalid automation scope type"}
             )
@@ -315,13 +331,22 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"auto_upgrade_scope_ids": "enabled automation requires a non-empty scope"}
             )
-        # A disabled default may have an empty tag scope.  Once IDs are
-        # supplied, or automation is enabled, tag scope must name exactly one
-        # group; machine and multi_tag scopes may contain several machines/
-        # groups respectively.
-        if scope_type == "tag" and (enabled or scope_ids) and len(scope_ids) != 1:
+        # A disabled default may have an empty scope. Once values are supplied,
+        # or automation is enabled, a single-select scope (one asset group, one
+        # tag) must name exactly one object; machine, multi_group and multi_tag
+        # scopes may contain several.
+        if (
+            scope_type in ("asset_group", "tag")
+            and (enabled or scope_ids)
+            and len(scope_ids) != 1
+        ):
             raise serializers.ValidationError(
-                {"auto_upgrade_scope_ids": "tag automation scope requires exactly one group id"}
+                {
+                    "auto_upgrade_scope_ids": (
+                        "a single asset-group or tag scope requires exactly one "
+                        "asset group id or one tag value"
+                    )
+                }
             )
         return attrs
 

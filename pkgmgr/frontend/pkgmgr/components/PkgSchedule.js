@@ -38,7 +38,7 @@ export async function createComponent(api) {
 				// the popup edits a draft that only lands in `settings` on
 				// Apply, so closing it never changes the saved schedule
 				scopeModal: false,
-				scopeDraftType: "tag",
+				scopeDraftType: "asset_group",
 				scopeDraftIds: [],
 				settings: {
 					auto_upgrade_enabled: false,
@@ -66,12 +66,7 @@ export async function createComponent(api) {
 					(id) => Number(id) > 0
 				)
 				const type = this.settings.auto_upgrade_scope_type
-				const typeLabel =
-					type === "machine"
-						? this.$t("pkgmgr.target_machine")
-						: type === "tag"
-							? this.$t("pkgmgr.target_tag")
-							: this.$t("pkgmgr.target_multi_tag")
+				const typeLabel = this.scopeTypeLabel(type)
 				if (!ids.length) {
 					return this.$t("pkgmgr.scope_summary_empty", { type: typeLabel })
 				}
@@ -80,10 +75,15 @@ export async function createComponent(api) {
 					count: ids.length,
 				})
 			},
-			// a tag scope addresses exactly one group, everything else
-			// may address up to the manual-target ceiling
+			// one asset group or one tag: single-select; the rest may address
+			// up to the manual-target ceiling
 			scopeMaxSelected() {
-				return this.scopeDraftType === "tag" ? 1 : 500
+				return this.isSingleType(this.scopeDraftType) ? 1 : 500
+			},
+			// the popup's hint follows the draft type; save() asks about the
+			// type that is actually stored
+			isSingleScopeType() {
+				return this.isSingleType(this.scopeDraftType)
 			},
 			enabledVariant() {
 				if (!this.automation.enabled) return "secondary"
@@ -190,28 +190,57 @@ export async function createComponent(api) {
 				}
 			},
 
+			// one place names the scope types, so the summary and the modal agree
+			// on what "tag" and "asset group" mean
+			scopeTypeLabel(type) {
+				const keys = {
+					machine: "pkgmgr.target_machine",
+					asset_group: "pkgmgr.target_asset_group",
+					multi_group: "pkgmgr.target_multi_group",
+					tag: "pkgmgr.target_tag",
+					multi_tag: "pkgmgr.target_multi_tag",
+				}
+				return this.$t(keys[type] || "pkgmgr.target_machine")
+			},
+			// tag scopes hold tag values (strings), the rest hold ids
+			// a single-select scope type holds exactly one asset group or one
+			// TAG VALUE; everything else takes a list
+			isSingleType(type) {
+				return ["asset_group", "tag"].includes(type)
+			},
+
+			cleanScopeValues(type, values) {
+				const list = Array.isArray(values) ? values : []
+				if (["tag", "multi_tag"].includes(type)) {
+					return list
+						.filter((value) => typeof value === "string" && value.trim())
+						.map((value) => value.trim())
+				}
+				return list
+					.map(Number)
+					.filter((id) => Number.isFinite(id) && id > 0)
+			},
+
 			// the popup always starts from the applied scope
 			openScopeModal() {
 				this.scopeDraftType = this.settings.auto_upgrade_scope_type || "machine"
-				this.scopeDraftIds = (this.settings.auto_upgrade_scope_ids || [])
-					.map(Number)
-					.filter((id) => Number.isFinite(id) && id > 0)
+				this.scopeDraftIds = this.cleanScopeValues(
+					this.scopeDraftType,
+					this.settings.auto_upgrade_scope_ids
+				)
 				this.scopeError = null
 				this.scopeModal = true
 			},
 			// switching the namespace drops foreign ids: a machine id is
 			// not a group id
 			onScopeDraftTypeChange() {
-				if (this.scopeDraftType === "tag") {
-					this.scopeDraftIds = this.scopeDraftIds.slice(0, 1)
-				}
+				// a different namespace: machine ids cannot become tag values
+				this.scopeDraftIds = []
 			},
 			applyScope() {
-				const ids = (this.scopeDraftIds || [])
-					.map(Number)
-					.filter((id) => Number.isFinite(id) && id > 0)
-				if (this.scopeDraftType === "tag" && ids.length > 1) {
-					this.scopeError = this.$t("pkgmgr.target_tag_exactly_one")
+				const ids = this.cleanScopeValues(this.scopeDraftType, this.scopeDraftIds)
+				if (this.isSingleType(this.scopeDraftType) && ids.length > 1) {
+					this.scopeError = this.$t("pkgmgr.target_single_exactly_one")
 					return
 				}
 				if (this.settings.auto_upgrade_enabled && !ids.length) {
@@ -235,14 +264,15 @@ export async function createComponent(api) {
 				// validated here is the shape the API requires: an enabled
 				// schedule needs a nonempty scope, and a tag scope addresses
 				// exactly one group
-				const scopeIds = (this.settings.auto_upgrade_scope_ids || [])
-					.map(Number)
-					.filter((id) => Number.isFinite(id) && id > 0)
+				const scopeIds = this.cleanScopeValues(
+					this.settings.auto_upgrade_scope_type,
+					this.settings.auto_upgrade_scope_ids
+				)
 				if (
-					this.settings.auto_upgrade_scope_type === "tag" &&
+					this.isSingleType(this.settings.auto_upgrade_scope_type) &&
 					scopeIds.length > 1
 				) {
-					this.scopeError = this.$t("pkgmgr.target_tag_exactly_one")
+					this.scopeError = this.$t("pkgmgr.target_single_exactly_one")
 					return
 				}
 				if (this.settings.auto_upgrade_enabled && !scopeIds.length) {
@@ -278,8 +308,11 @@ export async function createComponent(api) {
 					if (res && typeof res === "object" && !Array.isArray(res)) {
 						this.settings = { ...this.settings, ...res }
 						if (Array.isArray(res.auto_upgrade_scope_ids)) {
-							this.settings.auto_upgrade_scope_ids =
-								res.auto_upgrade_scope_ids.map(Number)
+							// ids or tag values: never coerce a tag value to a number
+							this.settings.auto_upgrade_scope_ids = this.cleanScopeValues(
+								this.settings.auto_upgrade_scope_type,
+								res.auto_upgrade_scope_ids
+							)
 						}
 					}
 					this.saved = true
@@ -492,6 +525,8 @@ export async function createComponent(api) {
 									@change="onScopeDraftTypeChange"
 								>
 									<option value="machine">{{ $t('pkgmgr.target_machine') }}</option>
+									<option value="asset_group">{{ $t('pkgmgr.target_asset_group') }}</option>
+									<option value="multi_group">{{ $t('pkgmgr.target_multi_group') }}</option>
 									<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
 									<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
 								</select>
@@ -500,8 +535,8 @@ export async function createComponent(api) {
 									:type="scopeDraftType"
 									:max-selected="scopeMaxSelected"
 								/>
-								<div v-if="scopeDraftType === 'tag'" class="form-text">
-									{{ $t('pkgmgr.target_tag_exactly_one') }}
+								<div v-if="isSingleScopeType" class="form-text">
+									{{ $t('pkgmgr.target_single_exactly_one') }}
 								</div>
 								<div v-if="scopeError" class="text-danger small mt-2">{{ scopeError }}</div>
 							</div>
