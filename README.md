@@ -110,6 +110,10 @@ The split is measured before the enabled/disabled provider filter: switching a
 provider off in Settings hides its tab and its pie slice but does not turn a
 machine that *has* it into a machine without a package manager.
 
+The **Package managers detected** pie counts machine/provider pairs, not
+machines: a machine with winget *and* apt appears in both slices, so its total
+can exceed the machine count on purpose.
+
 ### Package data freshness (quick scan)
 
 Package rows arrive with an agent inventory, so their age is the age of the last

@@ -148,7 +148,7 @@
     "pm_available": "Gestionnaire de paquets",
     "pm_version": "Version",
     "manager": "Gestionnaire",
-    "dashboard_by_manager": "Machines par gestionnaire de paquets",
+    "dashboard_by_manager": "Gestionnaires de paquets détectés",
     "manager_winget": "winget",
     "manager_apt": "apt",
     "manager_pacman": "pacman / yay",
@@ -267,7 +267,8 @@
     "stat_machines_without_manager": "Sans gestionnaire de paquets",
     "stat_manager_coverage": "Couverture des gestionnaires",
     "dashboard_overview_hint": "Les machines remontantes incluent celles sans aucun gestionnaire de paquets pris en charge ; le pourcentage est la part des machines remontantes qui en ont au moins un (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Les mises à jour en attente sont comptées sur toutes les machines remontantes.",
-    "machines_open": "Ouvre la liste des paquets de cette machine"
+    "machines_open": "Ouvre la liste des paquets de cette machine",
+    "dashboard_by_manager_hint": "Une entrée par machine et par gestionnaire : une machine avec deux gestionnaires compte donc deux fois."
   },
   "category.Package managers": "Gestionnaires de paquets"
 }

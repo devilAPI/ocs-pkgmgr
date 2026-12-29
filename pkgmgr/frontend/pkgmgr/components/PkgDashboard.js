@@ -12,8 +12,9 @@ export async function createComponent(api) {
 
 	// machines-by-update-status buckets; index = pie slice index. The
 	// backend counts the same buckets (no_updates, lt_5, ... gte_50).
-	// pie height: 75% of the 340px the charts used before
-	const PIE_HEIGHT = 255
+	// pie height: the pies are supporting detail next to the headline
+	// numbers (340px -> 255px -> 190px as the cards were still too tall)
+	const PIE_HEIGHT = 190
 
 	const BUCKETS = [
 		{ key: "no_updates", min: 0, max: 0 },
@@ -455,6 +456,7 @@ export async function createComponent(api) {
 										:options="managerPieOptions"
 										:series="managerSeries"
 									/>
+									<p class="text-muted small">{{ $t('pkgmgr.dashboard_by_manager_hint') }}</p>
 								</div>
 							</div>
 						</div>

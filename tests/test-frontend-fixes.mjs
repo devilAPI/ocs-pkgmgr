@@ -1123,10 +1123,14 @@ test("dashboard overview card reports machine coverage, including machines witho
 		"stat_manager_coverage",
 		"pending_upgrades",
 		"dashboard_overview_hint",
+		"dashboard_by_manager_hint",
 	]) {
 		assert.ok(template.includes(`pkgmgr.${key}`), `card uses ${key}`)
 	}
 	assert.match(template, /coverage\.machines_reporting/)
+	// The provider pie counts machine+provider pairs, and its label says so.
+	assert.match(template, /pkgmgr\.dashboard_by_manager\)?/)
+	assert.equal(ctx.pieOptions.chart.height, 190)
 	assert.match(template, /coveragePercentText/)
 })
 
@@ -1182,11 +1186,9 @@ test("global Top 10 uses one capped list for short, long, and empty responses", 
 	// even card spacing: one gutter class, one chart height, no floating menu
 	assert.ok(comp.template.includes('class="row g-3"'))
 	assert.ok(comp.template.includes('class="card h-100"'))
-	// the bar chart keeps the card height, the pies were shrunk to 75% of
-	// the 340px they used before
+	// the bar chart keeps the card height, the pies are deliberately small
 	assert.equal(ctx.topBarOptions.chart.height, 340)
-	assert.equal(ctx.pieOptions.chart.height, 255)
-	assert.equal(ctx.pieOptions.chart.height, Math.round(340 * 0.75))
+	assert.equal(ctx.pieOptions.chart.height, 190)
 	assert.equal(ctx.topBarOptions.chart.toolbar.show, false)
 
 	ctx.stats = { top_packages: [{ package_identifier: "only", count: 2 }] }

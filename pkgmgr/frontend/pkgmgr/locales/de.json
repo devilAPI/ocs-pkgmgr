@@ -148,7 +148,7 @@
     "pm_available": "Paketmanager",
     "pm_version": "Version",
     "manager": "Manager",
-    "dashboard_by_manager": "Maschinen nach Paketmanager",
+    "dashboard_by_manager": "Erkannte Paketmanager",
     "manager_winget": "winget",
     "manager_apt": "apt",
     "manager_pacman": "pacman / yay",
@@ -267,7 +267,8 @@
     "stat_machines_without_manager": "Ohne Paketmanager",
     "stat_manager_coverage": "Abdeckung der Paketmanager",
     "dashboard_overview_hint": "Zu den meldenden Rechnern zählen auch solche ohne unterstützten Paketmanager; der Prozentwert ist der Anteil der meldenden Rechner mit mindestens einem (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Ausstehende Aktualisierungen werden über alle meldenden Rechner gezählt.",
-    "machines_open": "Öffnet die Paketliste dieses Rechners"
+    "machines_open": "Öffnet die Paketliste dieses Rechners",
+    "dashboard_by_manager_hint": "Ein Eintrag pro Rechner und Paketmanager; ein Rechner mit zwei Paketmanagern zählt daher zweimal."
   },
   "category.Package managers": "Paket-Manager"
 }
