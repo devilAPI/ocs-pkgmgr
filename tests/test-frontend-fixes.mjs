@@ -1,20 +1,19 @@
 // Regression tests for the pkgmgr frontend fixes.
 // Run with: node tests/test-frontend-fixes.mjs
 //
-// The frontend files are native ES modules without static imports. They are
-// copied to temporary .mjs files so Node can execute them directly; the
-// small Vue/api harness below supplies only the surfaces used by methods.
+// The frontend files are native ES modules. lib/assetTab.js statically imports
+// lib/detailTab.js, exactly as the console loads them, so the whole extension
+// directory is mirrored into a temp tree (with its package.json marking the
+// files as ES modules) instead of copying single files flat; Node then
+// resolves the same relative specifiers the browser does. The small Vue/api
+// harness below supplies only the surfaces used by methods.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import {
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs"
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+
+import { LatestRequestGate } from "../pkgmgr/frontend/pkgmgr/lib/request.js"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
 const FRONTEND = join(ROOT, "pkgmgr", "frontend", "pkgmgr")
@@ -41,17 +40,16 @@ globalThis.localStorage = {
 	clear: () => storage.clear(),
 }
 
+// Mirror the extension directory once so the modules resolve their relative
+// imports (lib/assetTab.js -> lib/detailTab.js) exactly as the console does.
+// The copied package.json marks the .js files as ES modules.
+const TREE = join(TMP, "tree")
+cpSync(FRONTEND, TREE, { recursive: true })
+
 const moduleCache = new Map()
-let moduleCounter = 0
 async function loadFrontend(relativePath) {
 	if (moduleCache.has(relativePath)) return moduleCache.get(relativePath)
-	const source = readFileSync(join(FRONTEND, relativePath), "utf8")
-	const target = join(
-		TMP,
-		`${moduleCounter++}_${relativePath.replaceAll("/", "_")}.mjs`
-	)
-	writeFileSync(target, source)
-	const promise = import(pathToFileURL(target).href)
+	const promise = import(pathToFileURL(join(TREE, relativePath)).href)
 	moduleCache.set(relativePath, promise)
 	return promise
 }
@@ -107,6 +105,30 @@ function instantiate(component, { data = {}, props = {}, mocks = {} } = {}) {
 		}
 	}
 	Object.assign(ctx, mocks)
+	// The abort/generation gates live in non-reactive instance fields that
+	// created() builds; created() itself is not run here because several
+	// components load data from it. Create the gates the same way Vue would
+	// so the load methods can be exercised directly.
+	ctx.gate = new LatestRequestGate()
+	ctx.automationGate = new LatestRequestGate()
+	// Components now GET through $api.http, the shared axios client, so that
+	// the abort signal reaches the request. The core builds $api.generic on
+	// top of exactly that client (generic.get(r, q) ===
+	// http.get(r, {params: q}).then(r => r.data)), so model the relationship
+	// in reverse: stubs keep speaking the generic service and record
+	// generic.calls, and the components see the axios response envelope.
+	if (ctx.$api?.generic && !ctx.$api.http) {
+		const generic = ctx.$api.generic
+		ctx.$api = {
+			...ctx.$api,
+			http: {
+				get: (url, config = {}) =>
+					Promise.resolve(generic.get(url, config.params ?? {})).then(
+						(data) => ({ data, status: 200, headers: {} })
+					),
+			},
+		}
+	}
 	return ctx
 }
 
@@ -180,7 +202,11 @@ test("all frontend JavaScript parses and locale keys stay parallel", async () =>
 		"plugin.js",
 		"lib/csvExport.js",
 		"lib/format.js",
+		"lib/assetTab.js",
 		"lib/detailTab.js",
+		"lib/request.js",
+		"lib/updateCheck.js",
+		"lib/version.js",
 		"components/PkgAssetSlot.js",
 		"components/PkgDashboard.js",
 		"components/PkgInstalledTable.js",
@@ -749,6 +775,50 @@ test("search ignores a late response from an older query", async () => {
 	first.resolve({ results: [{ PackageIdentifier: "old" }], index_available: false })
 	await oldSearch
 	assert.equal(ctx.results[0].PackageIdentifier, "new")
+})
+
+test("the search, table, and dashboard loads abort and retry through lib/request.js", async () => {
+	// the abort signal reaches the shared axios client, so an overlapping
+	// search cancels the previous request instead of only ignoring it
+	const http = {
+		signals: [],
+		get(url, config = {}) {
+			this.signals.push(config.signal)
+			return Promise.resolve({ data: { results: [], index_available: false } })
+		},
+	}
+	const comp = await component("components/PkgSearch.js")
+	const ctx = instantiate(comp, { mocks: { $api: { http } } })
+	const firstSearch = ctx.search()
+	const secondSearch = ctx.search()
+	assert.equal(http.signals.length, 2)
+	assert.equal(http.signals[0].aborted, true, "previous request is aborted")
+	assert.equal(http.signals[1].aborted, false)
+	await Promise.all([firstSearch, secondSearch])
+
+	// a transient 5xx is retried instead of surfacing as a failed action
+	const flaky = {
+		calls: 0,
+		get() {
+			this.calls += 1
+			if (this.calls === 1) {
+				const error = httpError(503)
+				error.response.headers = {}
+				return Promise.reject(error)
+			}
+			// `automation` embedded: only the aggregate is requested, so the
+			// call count below is exactly the dashboard request plus its retry
+			return Promise.resolve({
+				data: { by_manager: {}, machines: {}, automation: {} },
+			})
+		},
+	}
+	const dashComp = await component("components/PkgDashboard.js")
+	const dash = instantiate(dashComp, { mocks: { $api: { http: flaky } } })
+	await dash.load()
+	assert.equal(flaky.calls, 2, "one retry after the 503")
+	assert.equal(dash.errored, false)
+	assert.equal(dash.loading, false)
 })
 
 // ---------------------------------------------------------------------------
@@ -2014,57 +2084,90 @@ test("asset slot permission gate denies data loads without required permissions"
 	assert.equal(generic.calls.length, 0)
 })
 
-test("detail tab injects fresh objects and isolates wrapper failures", async () => {
+test("detail tab injects a CLONED category through axios interceptors", async () => {
 	window.location.pathname = "/inventory/machine/3"
 	storage.set(
 		"permissions",
 		["pkgmgr_view_pkgmachinestate", "pkgmgr_view_pkginstalled"].join(",")
 	)
-	const { installDetailTab } = await loadFrontend("lib/detailTab.js")
-	const http = {
-		get: async () => ({ data: [{ id: 1, name: "core" }] }),
+	const { installDetailTab, PKGMGR_DETAIL_CATEGORY_ID } = await loadFrontend(
+		"lib/detailTab.js"
+	)
+
+	// axios-like client: request/response interceptors compose, the transport
+	// returns the core payload
+	function makeClient(payload) {
+		const request = []
+		const response = []
+		return {
+			interceptors: {
+				request: { use: (fn) => request.push(fn) },
+				response: { use: (fn) => response.push(fn) },
+			},
+			async get(url, config = {}) {
+				let cfg = { params: {}, ...config, url }
+				for (const hook of request) cfg = await hook(cfg)
+				let result = {
+					config: cfg,
+					data: typeof payload === "function" ? payload(cfg) : payload,
+					status: 200,
+					headers: {},
+				}
+				for (const hook of response) result = await hook(result)
+				return result
+			},
+		}
 	}
-	installDetailTab({ http })
-	const config = { params: { expand: "inventory_sections" } }
-	const first = await http.get("/api/categories/", config)
+
+	const allowed = { hasPermissions: () => true }
+	const core = [{ id: 1, name: "core" }]
+	const client = makeClient(core)
+	assert.equal(installDetailTab({ http: client, ...allowed }), true)
+	assert.equal(installDetailTab({ http: client, ...allowed }), false, "installed once")
+	// the Detail page fetches the asset base first; the injection is gated on it
+	await client.get("asset/bases/3/")
+	const first = await client.get("categories/", {
+		params: { expand: "inventory_sections" },
+	})
+	assert.equal(core.length, 1, "the host payload is never mutated")
+	assert.equal(first.data.length, 2)
 	const injected = first.data[1]
+	assert.equal(injected.id, PKGMGR_DETAIL_CATEGORY_ID)
+	assert.equal(injected.id, 9000, "the category id stays 9000")
+	assert.equal(injected.name, "Package managers")
+	// every injection hands out a fresh object and a fresh sections array
 	injected.name = "mutated"
 	injected.inventory_sections.push("mutated")
-	const second = await http.get("/api/categories/", config)
+	const second = await client.get("categories/", {
+		params: { expand: "inventory_sections" },
+	})
 	assert.equal(second.data[1].name, "Package managers")
 	assert.deepEqual(second.data[1].inventory_sections, [])
 	assert.notEqual(second.data[1], injected)
 
-	const frozen = Object.freeze([{ id: 1, name: "core" }])
-	const frozenHttp = { get: async () => ({ data: frozen }) }
-	installDetailTab({ http: frozenHttp })
-	const oldWarn = console.warn
-	console.warn = () => {}
-	let frozenResult
-	try {
-		frozenResult = await frozenHttp.get("/api/categories/", config)
-	} finally {
-		console.warn = oldWarn
-	}
-	assert.equal(frozenResult.data, frozen)
+	// a host without an axios interceptor chain is left completely alone
+	assert.equal(installDetailTab({ http: { get: () => {} }, ...allowed }), false)
 
-	const hostError = new Error("host failure")
-	const rejectingHttp = { get: () => Promise.reject(hostError) }
-	installDetailTab({ http: rejectingHttp })
-	await assert.rejects(rejectingHttp.get("/api/categories/", config), (error) => error === hostError)
+	// outside the detail route nothing is injected
+	window.location.pathname = "/pkgmgr"
+	const elsewhere = await client.get("categories/", {
+		params: { expand: "inventory_sections" },
+	})
+	assert.equal(elsewhere.data.length, 1)
 
+	// denied permissions fail closed: no synthetic tab at all
+	window.location.pathname = "/inventory/machine/3"
 	storage.clear()
-	const deniedHttp = {
-		get: async (url) =>
-			url === "myaccount/"
-				? { data: { full_permissions: [] } }
-				: { data: [{ id: 1, name: "core" }] },
-	}
-	installDetailTab({ http: deniedHttp })
-	const denied = await deniedHttp.get("/api/categories/", config)
+	const deniedClient = makeClient([{ id: 1, name: "core" }])
+	assert.equal(installDetailTab({ http: deniedClient }), true)
+	await deniedClient.get("asset/bases/3/")
+	const denied = await deniedClient.get("categories/", {
+		params: { expand: "inventory_sections" },
+	})
 	assert.equal(denied.data.length, 1)
 	window.location.pathname = "/"
 })
+
 
 test("page uses providers endpoint, filters tabs, and chains providers after permissions", async () => {
 	storage.clear()

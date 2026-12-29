@@ -42,6 +42,11 @@ export async function createComponent(api) {
 	const Loader = api.getComponent("Loader")
 	const Datatable = api.getComponent("Datatable")
 	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
+	// shared request layer: latest-request gate (abort + generation) and
+	// bounded retry for the idempotent GETs of this table
+	const { LatestRequestGate, requestWithRetry } = await api.importModule(
+		"/extensions/pkgmgr/lib/request.js"
+	)
 
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
 	const PkgJobModal = await JobModalMod.createComponent(api)
@@ -70,9 +75,6 @@ export async function createComponent(api) {
 		data() {
 			return {
 				loading: false,
-				// request-generation guard: the newest load wins, stale
-				// pagination loops drop their results
-				loadGen: 0,
 				// blocking error: the initial load failed and there is
 				// nothing to render
 				errored: false,
@@ -279,10 +281,12 @@ export async function createComponent(api) {
 			},
 
 			async load() {
-				// generation guard (latest wins): two rapid searches used to
-				// run two concurrent pagination loops and interleave their
-				// rows; now a stale loop drops its results after each page
-				const gen = ++this.loadGen
+				// Latest-wins: two rapid searches used to run two concurrent
+				// pagination loops and interleave their rows. The gate aborts
+				// the previous run's request (the abort signal reaches axios)
+				// and invalidates its token, so a stale loop stops after the
+				// page it is on instead of racing the newer one.
+				const token = this.gate.begin()
 				this.loading = true
 				this.errored = false
 				this.listWarning = null
@@ -303,22 +307,23 @@ export async function createComponent(api) {
 					let rows = []
 					let truncated = false
 					for (let page = 0; page < MAX_PAGES; page++) {
-						const res = await this.$api.generic.get("/pkgmgr/installed/", {
-							...query,
-							offset,
-						})
-						if (gen !== this.loadGen) return
-						const results = res?.results ?? res ?? []
+						const res = await requestWithRetry(
+							this.$api.http,
+							"/pkgmgr/installed/",
+							{ params: { ...query, offset }, signal: token.signal }
+						)
+						if (!this.gate.isCurrent(token)) return
+						const results = res?.data?.results ?? res?.data ?? []
 						rows = rows.concat(results)
-						if (!res?.next || !results.length) break
+						if (!res?.data?.next || !results.length) break
 						if (page === MAX_PAGES - 1) truncated = true
 						offset += results.length
 					}
-					if (gen !== this.loadGen) return
+					if (!this.gate.isCurrent(token)) return
 					this.truncated = truncated
 					this.rawRows = rows
 				} catch (e) {
-					if (gen !== this.loadGen) return
+					if (!this.gate.isCurrent(token)) return
 					if (this.rawRows.length) {
 						// reload failure with existing rows: dismissible
 						// warning above the still-rendered table
@@ -330,7 +335,7 @@ export async function createComponent(api) {
 						this.errored = true
 					}
 				} finally {
-					if (gen === this.loadGen) this.loading = false
+					if (this.gate.finish(token)) this.loading = false
 				}
 			},
 
@@ -408,6 +413,11 @@ export async function createComponent(api) {
 			},
 		},
 
+		created() {
+			// non-reactive: abort/generation protection for overlapping loads
+			this.gate = new LatestRequestGate()
+		},
+
 		mounted() {
 			this.load()
 		},
@@ -416,6 +426,9 @@ export async function createComponent(api) {
 			if (this.searchTimer) clearTimeout(this.searchTimer)
 			// an export in flight must not download anything after unmount
 			this.cancelExport()
+			// abort the in-flight page and invalidate its token: a late
+			// response must not touch a destroyed component
+			this.gate.cancel()
 		},
 
 		template: `

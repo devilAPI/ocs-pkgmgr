@@ -9,6 +9,11 @@ export async function createComponent(api) {
 	const updateCheckMod = await api.importModule(
 		"/extensions/pkgmgr/lib/updateCheck.js"
 	)
+	// shared request layer: latest-request gate (abort + generation) and
+	// bounded retry for the aggregates
+	const { LatestRequestGate, requestWithRetry } = await api.importModule(
+		"/extensions/pkgmgr/lib/request.js"
+	)
 
 	// machines-by-update-status buckets; index = pie slice index. The
 	// backend counts the same buckets (no_updates, lt_5, ... gte_50).
@@ -119,7 +124,6 @@ export async function createComponent(api) {
 		data() {
 			return {
 				loading: false,
-				loadGen: 0,
 				errored: false,
 				errormsg: null,
 				stats: null,
@@ -369,15 +373,30 @@ export async function createComponent(api) {
 			},
 		},
 
+		created() {
+			// non-reactive: abort/generation protection for overlapping loads
+			this.gate = new LatestRequestGate()
+			// separate gate for a standalone automation refresh
+			this.automationGate = new LatestRequestGate()
+		},
+
 		methods: {
 			async load() {
-				const gen = ++this.loadGen
+				// Latest-wins: a reload aborts the previous run's requests
+				// (the abort signal reaches axios) and invalidates its token,
+				// so a slow previous aggregate cannot overwrite newer stats.
+				const token = this.gate.begin()
 				this.loading = true
 				this.errored = false
 				this.automationWarning = null
 				try {
-					const stats = await this.$api.generic.get("/pkgmgr/dashboard/")
-					if (gen !== this.loadGen) return
+					const res = await requestWithRetry(
+						this.$api.http,
+						"/pkgmgr/dashboard/",
+						{ signal: token.signal }
+					)
+					if (!this.gate.isCurrent(token)) return
+					const stats = res?.data ?? null
 					this.stats = stats
 					this.installedVersion = String(stats?.installed_version || "")
 					// best-effort update check; never blocks or breaks the page
@@ -397,14 +416,14 @@ export async function createComponent(api) {
 					} else {
 						// A status failure is handled inside loadAutomation and
 						// cannot blank the charts.
-						await this.loadAutomation(gen)
+						await this.loadAutomation(token)
 					}
 				} catch (e) {
-					if (gen !== this.loadGen) return
+					if (!this.gate.isCurrent(token)) return
 					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
-					if (gen === this.loadGen) this.loading = false
+					if (this.gate.finish(token)) this.loading = false
 				}
 			},
 
@@ -428,14 +447,28 @@ export async function createComponent(api) {
 				}
 			},
 
-			async loadAutomation(gen = this.loadGen) {
+			async loadAutomation(token = null) {
+				// Standalone calls (a retry button) get their own token so
+				// they never invalidate a running dashboard load; inside
+				// load() the dashboard token is shared, so a superseded
+				// aggregate also drops its automation result.
+				const standalone = !token
+				const own = token || this.automationGate.begin()
+				const current = () =>
+					standalone
+						? this.automationGate.isCurrent(own)
+						: this.gate.isCurrent(own)
 				try {
-					const automation = await this.$api.generic.get("/pkgmgr/automation/")
-					if (gen !== this.loadGen) return
-					this.automationStatus = automation || {}
+					const res = await requestWithRetry(
+						this.$api.http,
+						"/pkgmgr/automation/",
+						{ signal: own.signal }
+					)
+					if (!current()) return
+					this.automationStatus = (res?.data ?? null) || {}
 					this.automationWarning = null
 				} catch (e) {
-					if (gen !== this.loadGen) return
+					if (!current()) return
 					// Older backends embedded automation in dashboard/; keep
 					// that fallback and only warn when no status is available.
 					this.automationStatus = this.stats?.automation || {}
@@ -444,6 +477,8 @@ export async function createComponent(api) {
 							error: formatApiError(e),
 						})
 					}
+				} finally {
+					if (standalone) this.automationGate.finish(own)
 				}
 			},
 
@@ -451,6 +486,13 @@ export async function createComponent(api) {
 
 		mounted() {
 			this.load()
+		},
+
+		beforeUnmount() {
+			// abort in-flight aggregates; a late response must not touch a
+			// destroyed component
+			this.gate.cancel()
+			this.automationGate.cancel()
 		},
 
 		template: `

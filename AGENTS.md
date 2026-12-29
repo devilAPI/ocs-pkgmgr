@@ -35,6 +35,8 @@ pwsh -NoProfile -File tests/test-pkgmgr-win-choco.ps1   # fake choco.exe (130)
 pwsh -NoProfile -File tests/test-pkgmgr-win-brew.ps1    # fake-WSL brew (227)
 python3 tests/test-pkgmgr-rollout.py  # rollout bundle (167)
 node tests/test-frontend-fixes.mjs    # frontend regressions (83)
+# frontend unit tests, node --test (50): request layer, detail tab, version
+(cd pkgmgr/frontend/pkgmgr && node --test tests/)
 # backend, on the rig:
 ssh root@<ocs-server> "source /root/env.sh && cd /opt/ocs-backend && /opt/venv/bin/python -m pytest extensions/pkgmgr -q"
 ```

@@ -410,7 +410,11 @@ not reuse the v2 plugin's agent scripts.
   ingestion, target resolution, runner commands per OS, multi-OS package
   building, status aggregation, settings, cleanup, search cache/throttle,
   bootstrap reconciliation.
-- Frontend regressions: `node tests/test-frontend-fixes.mjs` (**79**).
+- Frontend regressions: `node tests/test-frontend-fixes.mjs` (**80**).
+- Frontend unit tests: `cd pkgmgr/frontend/pkgmgr && node --test tests/`
+  (**50**: request layer retry/backoff/abort, request gate, interceptor-based
+  detail tab cloning, fail-closed tab identification, console/backend version
+  parity).
 - Providers: `tests/test-pkgmgr-linux.sh` (**607**),
   `tests/test-pkgmgr-macos.sh` (**331**), `tests/test-pkgmgr-win.ps1`
   (**394**, winget), `tests/test-pkgmgr-win-brew.ps1` (**227**, fake-WSL
@@ -423,7 +427,7 @@ not reuse the v2 plugin's agent scripts.
   rollout bundle: `python3 tests/test-pkgmgr-rollout.py` (**167**);
   installer: `tests/test-pkgmgr-install.sh` (**110**).
 
-**Integrated total: 2,314 passing checks**, plus `verify_locales.mjs`
+**Integrated total: 2,365 passing checks**, plus `verify_locales.mjs`
 (307 identical keys in each of en/fr/de). Live rig smoke also covered
 Windows agent ingestion (28 unique winget rows, 3 pending upgrades), a
 job preview, the pending-Result retry guard and a real APT binary search.

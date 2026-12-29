@@ -2,6 +2,11 @@ export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
 	const { formatApiError } = await api.importModule("/extensions/pkgmgr/lib/format.js")
+	// shared request layer: latest-request gate (abort + generation) and
+	// bounded retry for the search request
+	const { LatestRequestGate, requestWithRetry } = await api.importModule(
+		"/extensions/pkgmgr/lib/request.js"
+	)
 
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
 	const PkgJobModal = await JobModalMod.createComponent(api)
@@ -20,7 +25,6 @@ export async function createComponent(api) {
 		data() {
 			return {
 				loading: false,
-				searchGen: 0,
 				errored: false,
 				errormsg: null,
 				query: "",
@@ -81,28 +85,44 @@ export async function createComponent(api) {
 			},
 		},
 
+		created() {
+			// non-reactive: abort/generation protection for overlapping searches
+			this.gate = new LatestRequestGate()
+		},
+
+		beforeUnmount() {
+			this.gate.cancel()
+		},
+
 		methods: {
 			async search() {
 				// latest search wins; a slow previous response must not
-				// overwrite a newer query's results
-				const gen = ++this.searchGen
+				// overwrite a newer query's results. The gate aborts the
+				// previous request (the abort signal reaches axios) and
+				// invalidates its token.
+				const token = this.gate.begin()
 				this.loading = true
 				this.errored = false
 				try {
-					const res = await this.$api.generic.get("/pkgmgr/search/", {
-						q: this.query,
-						manager: this.manager,
-					})
-					if (gen !== this.searchGen) return
-					this.results = res?.results ?? []
-					this.indexAvailable = res?.index_available ?? false
-					this.repositories = res?.repositories ?? []
+					const res = await requestWithRetry(
+						this.$api.http,
+						"/pkgmgr/search/",
+						{
+							params: { q: this.query, manager: this.manager },
+							signal: token.signal,
+						}
+					)
+					if (!this.gate.isCurrent(token)) return
+					const data = res?.data ?? null
+					this.results = data?.results ?? []
+					this.indexAvailable = data?.index_available ?? false
+					this.repositories = data?.repositories ?? []
 				} catch (e) {
-					if (gen !== this.searchGen) return
+					if (!this.gate.isCurrent(token)) return
 					this.errormsg = formatApiError(e)
 					this.errored = true
 				} finally {
-					if (gen === this.searchGen) this.loading = false
+					if (this.gate.finish(token)) this.loading = false
 				}
 			},
 
