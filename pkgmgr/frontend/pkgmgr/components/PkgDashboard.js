@@ -105,7 +105,7 @@ export async function createComponent(api) {
 				upgradeAllAssetId: null,
 				// pie chart options (apexcharts is registered globally by core)
 				pieOptions: {
-					chart: { type: "pie" },
+					chart: { type: "pie", height: 340 },
 					labels: [],
 					legend: { position: "bottom" },
 				},
@@ -259,10 +259,17 @@ export async function createComponent(api) {
 				return {
 					chart: {
 						type: "bar",
-						height: 380,
+						height: 340,
+						// the export menu floats over the plot area and made
+						// the card look unevenly padded
+						toolbar: { show: false },
 					},
 					plotOptions: {
-						bar: { horizontal: true, borderRadius: 2 },
+						bar: {
+							horizontal: true,
+							borderRadius: 2,
+							barHeight: "62%",
+						},
 					},
 					dataLabels: {
 						enabled: true,
@@ -472,9 +479,9 @@ export async function createComponent(api) {
 						:message="automationStatusMessage"
 						class="mb-3"
 					/>
-					<div class="row">
+					<div class="row g-3">
 						<div class="col-md-6">
-							<div class="card">
+							<div class="card h-100">
 								<div class="card-header">{{ $t('pkgmgr.dashboard_machines') }}</div>
 								<div class="card-body">
 									<apexchart
@@ -488,7 +495,7 @@ export async function createComponent(api) {
 							</div>
 						</div>
 						<div class="col-md-6">
-							<div class="card">
+							<div class="card h-100">
 								<div class="card-header">{{ $t('pkgmgr.dashboard_by_manager') }}</div>
 								<div class="card-body">
 									<apexchart
@@ -500,8 +507,8 @@ export async function createComponent(api) {
 								</div>
 							</div>
 						</div>
-						<div class="col-md-6">
-							<div class="card">
+						<div class="col-12">
+							<div class="card h-100">
 								<div class="card-header">{{ $t('pkgmgr.dashboard_top_packages') }}</div>
 								<div class="card-body">
 									<apexchart

@@ -1212,6 +1212,11 @@ test("global Top 10 uses one capped list for short, long, and empty responses", 
 	}
 	assert.deepEqual(ctx.topCategories, ["biggest", "middle", "small"])
 	assert.deepEqual(ctx.topSeries[0].data, [9, 4, 1])
+	// even card spacing: one gutter class, one chart height, no floating menu
+	assert.ok(comp.template.includes('class="row g-3"'))
+	assert.ok(comp.template.includes('class="card h-100"'))
+	assert.equal(ctx.topBarOptions.chart.height, ctx.pieOptions.chart.height)
+	assert.equal(ctx.topBarOptions.chart.toolbar.show, false)
 
 	ctx.stats = { top_packages: [{ package_identifier: "only", count: 2 }] }
 	assert.deepEqual(ctx.topCategories, ["only"])
