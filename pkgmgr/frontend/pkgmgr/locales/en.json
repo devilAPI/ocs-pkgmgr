@@ -323,6 +323,9 @@
     "scope_summary_empty": "{type}: nothing selected yet",
     "scope_none_selected": "Nothing selected yet.",
     "scope_remove": "Remove from the selection",
-    "install_already_present": "Install leaves {count} of {targets} target(s) untouched: they already have this package. Use Upgrade to move them to the newest version."
+    "install_already_present": "Install leaves {count} of {targets} target(s) untouched: they already have this package. Use Upgrade to move them to the newest version.",
+    "result_deployed": "Deployed",
+    "result_finished": "Finished (observed)",
+    "result_finished_hint": "When this extension last saw the result change to Success or Error. Core records only the deploy time, so this is the observation time (job refresh or the hourly sweep), not the agent clock."
   }
 }

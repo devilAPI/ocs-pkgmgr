@@ -53,7 +53,13 @@ export async function createComponent(api) {
 				resultsLoading: false,
 				resultsGen: 0,
 				resultsTruncated: false,
-				resultsHeader: ["asset_name", "status", "comment", "date_created"],
+				resultsHeader: [
+					"asset_name",
+					"status",
+					"comment",
+					"date_created",
+					"status_changed_at",
+				],
 				resultsRows: [],
 				statusVariants: {
 					pending: "secondary",
@@ -219,6 +225,11 @@ export async function createComponent(api) {
 						asset_name: r.asset_name || `#${r.asset}`,
 						status: this.$t(`pkgmgr.result_status_${r.status}`),
 						date_created: new Date(r.date_created).toLocaleString(this.$i18n.locale),
+						// core stamps every target with the deploy time; the finish
+						// time is what this extension observed
+						status_changed_at: r.status_changed_at
+							? new Date(r.status_changed_at).toLocaleString(this.$i18n.locale)
+							: "—",
 					}))
 				} catch (e) {
 					if (gen !== this.resultsGen) return
@@ -313,7 +324,10 @@ export async function createComponent(api) {
 									<th>{{ $t('pkgmgr.asset_name') }}</th>
 									<th>{{ $t('pkgmgr.status') }}</th>
 									<th>{{ $t('pkgmgr.comment') }}</th>
-									<th>{{ $t('pkgmgr.date') }}</th>
+									<th>{{ $t('pkgmgr.result_deployed') }}</th>
+								<th :title="$t('pkgmgr.result_finished_hint')">
+									{{ $t('pkgmgr.result_finished') }}
+								</th>
 								</tr>
 							</thead>
 							<tbody>
@@ -322,6 +336,9 @@ export async function createComponent(api) {
 									<td>{{ r.status }}</td>
 									<td>{{ r.comment }}</td>
 									<td>{{ r.date_created }}</td>
+									<td :title="$t('pkgmgr.result_finished_hint')">
+										{{ r.status_changed_at }}
+									</td>
 								</tr>
 							</tbody>
 						</table>

@@ -359,3 +359,45 @@ class PkgSearchThrottleEntry(models.Model):
 
     def __str__(self):
         return f"pkgmgr search {self.user_id} at {self.window_start.isoformat()}"
+
+
+class PkgResultObservation(models.Model):
+    """When this extension last saw a machine's deployment result *change*.
+
+    Core's ``deployment.Result`` only carries ``date_created`` (``auto_now_add``),
+    i.e. the moment the deployment package was built: every target of a job
+    shares that timestamp, forever. The agent later updates ``status`` and
+    ``comment`` without touching it, and core has no "finished at" column, so
+    the console cannot say when a machine actually finished.
+
+    This table records what the extension observed: the core status last seen
+    per (job, asset) and when it changed. Resolution is the observation
+    interval (job status refresh / hourly ingestion), not the agent's clock -
+    the UI says "observed" for exactly that reason.
+    """
+
+    job = models.ForeignKey(
+        "pkgmgr.PkgJob", on_delete=models.CASCADE, related_name="result_observations"
+    )
+    asset = models.ForeignKey(
+        "inventory_base.InventoryBase",
+        on_delete=models.CASCADE,
+        related_name="pkgmgr_result_observations",
+    )
+    # core Result.status as last observed (0 success, 1 waiting, 2 notified, 3 error)
+    status = models.IntegerField(default=1)
+    # when that status was first seen in its current value
+    observed_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["job_id", "asset_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["job", "asset"], name="unique_pkgmgr_result_observation"
+            )
+        ]
+
+    def __str__(self):
+        return f"pkgmgr job {self.job_id} asset {self.asset_id} status {self.status}"

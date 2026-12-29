@@ -379,6 +379,14 @@ class DeploymentResultSerializer(serializers.ModelSerializer):
     asset_name = serializers.CharField(source="asset.name", read_only=True)
     reboot_required = serializers.SerializerMethodField()
     outcome = serializers.SerializerMethodField()
+    # core's date_created is the deploy time for every target of a job; this is
+    # when the extension observed the result change to a terminal status
+    status_changed_at = serializers.SerializerMethodField()
+
+    def get_status_changed_at(self, obj):
+        finished = self.context.get("status_changed_at") or {}
+        value = finished.get(obj.asset_id)
+        return value.isoformat() if value else None
 
     def get_reboot_required(self, obj):
         from .services import is_reboot_required_result
@@ -399,6 +407,7 @@ class DeploymentResultSerializer(serializers.ModelSerializer):
             "status",
             "comment",
             "date_created",
+            "status_changed_at",
             "reboot_required",
             "outcome",
         ]

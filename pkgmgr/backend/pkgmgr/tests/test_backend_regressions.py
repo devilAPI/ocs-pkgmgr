@@ -465,6 +465,136 @@ def test_migration_renames_legacy_tag_targets_to_asset_groups(assets, user):
     assert settings.auto_upgrade_scope_ids == [3]
 
 
+def test_every_target_shares_the_deploy_time_so_the_extension_records_the_rest(
+    assets, user, api_rf, monkeypatch
+):
+    """Core's Result.date_created is auto_now_add: identical for every target.
+
+    That is why the results table used to show one date for the whole fleet.
+    The extension records the status transitions it observes instead, and the
+    endpoint exposes that as status_changed_at.
+    """
+
+    from extensions.pkgmgr.models import PkgResultObservation
+    from extensions.pkgmgr.services import (
+        observe_result_statuses,
+        result_finished_at,
+        refresh_job_status,
+    )
+
+    job = PkgJob.objects.create(
+        type="install",
+        package_id="firefox",
+        manager="apt",
+        target_type="machine",
+        target_ids=[asset.id for asset in assets],
+        asset_ids=[asset.id for asset in assets],
+        status="assigned",
+    )
+    package = Package.objects.create(name=f"Job {job.id}", description="", target_os="LIN")
+    job.deployment_packages.add(package)
+    results = {
+        asset.id: Result.objects.create(
+            package=package, asset=asset, name="r", status=1, comment=""
+        )
+        for asset in assets
+    }
+
+    # the core timestamp is the deploy time for the whole job: identical to the
+    # second, which is exactly what the console renders
+    stamps = [result.date_created for result in results.values()]
+    assert len({stamp.replace(microsecond=0) for stamp in stamps}) == 1
+    deploy_time = stamps[0]
+
+    # first observation: everyone is pending, nothing has a finish time
+    refresh_job_status(job)
+    observations = {
+        row.asset_id: row for row in PkgResultObservation.objects.filter(job=job)
+    }
+    assert set(observations) == {asset.id for asset in assets}
+    assert {row.status for row in observations.values()} == {1}
+    assert result_finished_at(job) == {}
+
+    # an unchanged status never moves the timestamp
+    before = observations[assets[0].id].observed_at
+    refresh_job_status(job)
+    observations[assets[0].id].refresh_from_db()
+    assert observations[assets[0].id].observed_at == before
+
+    # a transition does, and only terminal statuses get a finish time
+    results[assets[0].id].status = 0
+    results[assets[0].id].comment = "Success"
+    results[assets[0].id].save(update_fields=["status", "comment"])
+    results[assets[1].id].status = 3
+    results[assets[1].id].comment = "FAILURE exit=1"
+    results[assets[1].id].save(update_fields=["status", "comment"])
+    refresh_job_status(job)
+
+    finished = result_finished_at(job)
+    assert set(finished) == {assets[0].id, assets[1].id}
+    observations[assets[0].id].refresh_from_db()
+    assert observations[assets[0].id].status == 0
+    assert observations[assets[0].id].observed_at > before
+    # the still pending machine keeps no finish time
+    assert assets[2].id not in finished
+
+    # the deploy time never moves, no matter what the agents report
+    results[assets[0].id].refresh_from_db()
+    assert results[assets[0].id].date_created == deploy_time
+
+    # the results endpoint reports both, and never invents a finish time.
+    # result.view_result is required, so ask as an administrator.
+    admin = User.objects.create_superuser("results-admin", "r@example.com", "pw")
+    view = views.PkgJobViewSet()
+    monkeypatch.setattr(view, "get_object", lambda: job)
+    request = _get_request(view, api_rf, f"/pkgmgr/jobs/{job.id}/results/", admin)
+    view.request = request
+    response = view.results(request, pk=job.id)
+    assert response.status_code == 200, response.data
+    payload = response.data["results"] if isinstance(response.data, dict) else response.data
+    rows = {row["asset"]: row for row in payload}
+    assert rows[assets[0].id]["status_changed_at"] is not None
+    assert rows[assets[1].id]["status_changed_at"] is not None
+    assert rows[assets[2].id]["status_changed_at"] is None
+    assert len({row["date_created"][:19] for row in payload}) == 1
+
+
+def test_result_observation_is_scoped_to_its_own_job(assets):
+    """One job's observation never leaks into another job's finish times."""
+
+    from extensions.pkgmgr.models import PkgResultObservation
+    from extensions.pkgmgr.services import observe_result_statuses, result_finished_at
+
+    first = PkgJob.objects.create(
+        type="install",
+        package_id="firefox",
+        manager="apt",
+        target_type="machine",
+        target_ids=[assets[0].id],
+        asset_ids=[assets[0].id],
+    )
+    second = PkgJob.objects.create(
+        type="install",
+        package_id="firefox",
+        manager="apt",
+        target_type="machine",
+        target_ids=[assets[0].id],
+        asset_ids=[assets[0].id],
+    )
+    package = Package.objects.create(name="shared", description="", target_os="LIN")
+    first.deployment_packages.add(package)
+    second.deployment_packages.add(package)
+    Result.objects.create(
+        package=package, asset=assets[0], name="r", status=0, comment="Success"
+    )
+
+    observe_result_statuses(first)
+    observe_result_statuses(second)
+    assert PkgResultObservation.objects.filter(job=first).count() == 1
+    assert set(result_finished_at(first)) == {assets[0].id}
+    assert set(result_finished_at(second)) == {assets[0].id}
+
+
 def test_preview_reports_targets_that_already_have_the_package(assets, user, api_rf):
     """An install that is a no-op on most targets must be visible up front.
 

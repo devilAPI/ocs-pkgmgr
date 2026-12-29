@@ -2142,6 +2142,56 @@ test("job results accept paginated responses and follow every page", async () =>
 	assert.equal(ctx.resultsLoading, false)
 })
 
+test("results table separates the deploy time from the observed finish", async () => {
+	// Core stamps every target of a job with the same date_created, so a single
+	// "Date" column read as if the fleet finished at once. The extension now
+	// shows the deploy time and the moment it observed a terminal status.
+	const generic = makeGeneric({
+		get: async () => ({
+			results: [
+				{
+					asset: 1,
+					status: 0,
+					comment: "Success",
+					date_created: "2026-12-29T15:32:25Z",
+					status_changed_at: "2026-12-29T15:41:07Z",
+				},
+				{
+					asset: 2,
+					status: 1,
+					comment: "",
+					date_created: "2026-12-29T15:32:25Z",
+					status_changed_at: null,
+				},
+			],
+			next: null,
+		}),
+	})
+	const comp = await component("components/PkgJobs.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.showJobResults({ id: 1 })
+
+	assert.deepEqual(ctx.resultsHeader, [
+		"asset_name",
+		"status",
+		"comment",
+		"date_created",
+		"status_changed_at",
+	])
+	const [finished, pending] = ctx.resultsRows
+	// both rows keep core's (identical) deploy time...
+	assert.equal(finished.date_created, pending.date_created)
+	// ...but only the finished one has an observed completion
+	assert.notEqual(finished.status_changed_at, "—")
+	assert.equal(pending.status_changed_at, "—")
+
+	// the column labels say which is which, and the hint explains the source
+	const source = readFileSync(join(FRONTEND, "components/PkgJobs.js"), "utf8")
+	assert.match(source, /pkgmgr\.result_deployed/)
+	assert.match(source, /pkgmgr\.result_finished/)
+	assert.match(source, /pkgmgr\.result_finished_hint/)
+})
+
 test("asset slot renders per-manager states and accepts legacy/empty responses", async () => {
 	let machineResponse = [
 		{ id: 1, manager: "apt", pm_available: true, pending_upgrade_count: 1 },

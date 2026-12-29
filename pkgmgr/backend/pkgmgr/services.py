@@ -1099,6 +1099,86 @@ def result_outcome(result):
     return "pending"
 
 
+# Core's Result.date_created is the deploy time, identical for every target of
+# a job (auto_now_add). The extension records what it can observe instead: when
+# each machine's result status last changed. Observation granularity is the
+# refresh interval, so the UI labels it as observed, not measured.
+RESULT_TERMINAL_STATUSES = (0, 3)
+
+
+def observe_result_statuses(job, results=None):
+    """Record the moment each machine's core result status last changed.
+
+    ``results`` may be a queryset or an iterable of ``Result`` rows; when it is
+    omitted the job's own deployment packages are scanned. Only status changes
+    (and first sightings) write rows, so a refresh on an idle job is cheap and
+    never moves a timestamp.
+    """
+
+    from .models import PkgResultObservation
+
+    if results is None:
+        package_ids = list(
+            job.deployment_packages.values_list("id", flat=True)
+        )
+        if not package_ids:
+            return {}
+        results = Result.objects.filter(package_id__in=package_ids)
+    rows = [row for row in results if row.asset_id is not None]
+    if not rows:
+        return {}
+    known = {
+        observation.asset_id: observation
+        for observation in PkgResultObservation.objects.filter(job=job)
+    }
+    now = timezone.now()
+    to_create = []
+    to_update = []
+    for row in rows:
+        observation = known.get(row.asset_id)
+        if observation is None:
+            to_create.append(
+                PkgResultObservation(
+                    job=job,
+                    asset_id=row.asset_id,
+                    status=row.status,
+                    observed_at=now,
+                )
+            )
+        elif observation.status != row.status:
+            observation.status = row.status
+            observation.observed_at = now
+            to_update.append(observation)
+    if to_create:
+        PkgResultObservation.objects.bulk_create(
+            to_create, ignore_conflicts=True, batch_size=RESULT_BATCH_SIZE
+        )
+    if to_update:
+        PkgResultObservation.objects.bulk_update(
+            to_update, ["status", "observed_at", "updated_at"], batch_size=RESULT_BATCH_SIZE
+        )
+    return None
+
+
+def result_finished_at(job, results=None):
+    """``{asset_id: datetime}`` for targets whose result reached a terminal status.
+
+    Pending machines have no finish time: core cannot tell us one and we only
+    know that nothing changed yet.
+    """
+
+    from .models import PkgResultObservation
+
+    finished = {}
+    observations = PkgResultObservation.objects.filter(job=job).values_list(
+        "asset_id", "status", "observed_at"
+    )
+    for asset_id, status, observed_at in observations:
+        if status in RESULT_TERMINAL_STATUSES:
+            finished[asset_id] = observed_at
+    return finished
+
+
 def refresh_job_status(job):
     """Aggregate Results; pending wins and reboot is not an ordinary error.
 
@@ -1120,6 +1200,8 @@ def refresh_job_status(job):
         total = len(results)
         if not total:
             return job.status
+        # record status transitions while the results are already in memory
+        observe_result_statuses(locked, results)
         outcomes = [result_outcome(result) for result in results]
         success = outcomes.count("success")
         reboots = outcomes.count("reboot_required")

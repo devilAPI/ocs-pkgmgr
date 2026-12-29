@@ -6,4 +6,4 @@
 // makes a half-finished deployment visible: files copied but the application
 // server not restarted leaves the backend on the previous code, and until now
 // the console could only say "unknown".
-export const CONSOLE_VERSION = "1.7.2"
+export const CONSOLE_VERSION = "1.8.0"

@@ -196,6 +196,22 @@ yet, **Success** (status 0, comment taken from the agent) once it has, and
 | UpgradeAll | nothing to upgrade | prints `SUCCESS: no applicable upgrade`, exits 0 |
 | UpgradeAll | package no longer installed | prints `SUCCESS: <id> is not installed`, exits 0 |
 
+Two timestamps are shown, and they mean different things:
+
+| column | source | meaning |
+|---|---|---|
+| **Deployed** | core `Result.date_created` (`auto_now_add`) | when the deployment package was generated — identical for every target of the job, by design and unchanged by the agent |
+| **Finished (observed)** | this extension (`PkgResultObservation`, migration `0013`) | when the extension last saw the result change to **Success** or **Error** |
+
+Core has no "finished at" column and never rewrites the timestamp when the
+agent reports back, which is why a whole fleet used to show one identical date.
+The extension therefore records the transitions it observes — on every job
+status refresh (`POST jobs/<id>/refresh/`), when the results are opened, and on
+the hourly ingestion sweep — and only for terminal statuses; a machine still on
+*Waiting notification* keeps a dash. The value is an **observation** time, so its
+resolution is the refresh interval, not the agent's clock: open the Jobs tab and
+refresh to get a fresh value.
+
 So an *Install* over a fleet that already has the package legitimately reports
 `Success` immediately on every machine — nothing was installed because nothing
 had to be. Use **Upgrade** (or *Upgrade all*) to move already-installed

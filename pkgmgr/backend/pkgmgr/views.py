@@ -891,11 +891,17 @@ class PkgJobViewSet(viewsets.ReadOnlyModelViewSet):
         if visible is not None:
             results = results.filter(asset_id__in=visible)
         results = results.order_by("id")
-        page = self.paginate_queryset(results)
+        # Opening the results is an observation point too: record status
+        # transitions so "finished" reflects the newest state, not the last
+        # scheduled sweep.
+        rows = list(results)
+        services.observe_result_statuses(job, rows)
+        finished = services.result_finished_at(job)
+        page = self.paginate_queryset(rows)
         serializer = DeploymentResultSerializer(
-            page if page is not None else results,
+            page if page is not None else rows,
             many=True,
-            context={"request": request},
+            context={"request": request, "status_changed_at": finished},
         )
         if page is not None:
             return self.get_paginated_response(serializer.data)
