@@ -886,6 +886,26 @@ test("successful automation run stays successful when status refresh fails", asy
 	assert.match(ctx.refreshWarning, /error_refresh_list/)
 })
 
+test("the quick scan age accepts fractional hours", async () => {
+	const comp = await component("components/PkgSettingsPanel.js")
+	const source = readFileSync(join(FRONTEND, "components/PkgSettingsPanel.js"), "utf8")
+	// 0.5 = older than 30 minutes; the browser must not round it away
+	assert.match(source, /v-model\.number="settings\.quick_scan_max_age_hours"/)
+	const input = source.slice(
+		source.indexOf('v-model.number="settings.quick_scan_max_age_hours"')
+	)
+	const block = input.slice(0, 400)
+	assert.match(block, /step="any"/)
+	assert.match(block, /min="0\.1"/)
+	assert.match(block, /max="168"/)
+	assert.ok(!/min="1"/.test(block), "integer-only lower bound is gone")
+	// the label says decimals are allowed
+	const en = JSON.parse(readFileSync(join(FRONTEND, "locales/en.json"), "utf8"))
+	const zh = en.pkgmgr || en
+	assert.match(zh.settings_quick_scan_age, /decimal/i)
+	assert.ok(typeof comp.methods.runScanNow === "function")
+})
+
 test("settings always lists ALL_MANAGERS and adopts PATCH response values", async () => {
 	const generic = makeGeneric({ patch: async () => ({ close_grace_period: 99 }) })
 	const comp = await component("components/PkgSettingsPanel.js")

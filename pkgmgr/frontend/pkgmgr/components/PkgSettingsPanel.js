@@ -496,7 +496,8 @@ export async function createComponent(api) {
 											v-model.number="settings.quick_scan_max_age_hours"
 											type="number"
 											class="form-control"
-											min="1"
+											step="any"
+											min="0.1"
 											max="168"
 										/>
 										<div class="text-muted small">{{ $t('pkgmgr.settings_quick_scan_hint') }}</div>

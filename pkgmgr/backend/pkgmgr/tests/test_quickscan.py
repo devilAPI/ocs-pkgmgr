@@ -195,6 +195,31 @@ def test_token_is_generated_once(db):
     assert ensure_token(PkgSettings.load()) == first
 
 
+def test_stale_assets_honour_a_fractional_age(scan_settings, assets):
+    """0.5 hours means "older than 30 minutes", not "older than one hour".
+
+    The age is a comparison threshold, so the hourly schedule granularity
+    must not round it up.
+    """
+
+    scan_settings.quick_scan_max_age_hours = 0.5
+    scan_settings.save(update_fields=["quick_scan_max_age_hours"])
+    state = PkgMachineState.objects.create(
+        asset=assets["linux"],
+        manager="apt",
+        pm_available=True,
+        last_scan=timezone.now() - timezone.timedelta(minutes=10),
+    )
+    # 10 minutes old: fresh for a 30 minute threshold
+    assert state.asset_id not in stale_asset_ids(scan_settings)
+
+    state.last_scan = timezone.now() - timezone.timedelta(minutes=45)
+    state.save(update_fields=["last_scan"])
+    # 45 minutes old: stale for the same threshold (the old int() cast made
+    # this a 1 hour cutoff, so this machine was skipped)
+    assert state.asset_id in stale_asset_ids(scan_settings)
+
+
 def test_stale_assets_ignore_placeholders_and_fresh_scans(scan_settings, assets):
     assert set(stale_asset_ids(scan_settings)) == {
         assets["windows"].pk,

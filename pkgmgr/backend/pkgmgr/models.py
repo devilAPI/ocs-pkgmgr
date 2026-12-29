@@ -277,7 +277,10 @@ class PkgSettings(models.Model):
     # file itself (it travels in the package's action command line)
     quick_scan_token = models.CharField(max_length=64, blank=True, default="")
     # assign a scan to machines whose newest last_scan is older than this
-    quick_scan_max_age_hours = models.IntegerField(default=6)
+    # Fractional hours are allowed (0.5 = "older than 30 minutes"): the
+    # schedule that uses it is hourly, but "stale" is a comparison, not a
+    # timer, so a sub-hour value simply means "every machine older than that".
+    quick_scan_max_age_hours = models.FloatField(default=6)
 
     def save(self, *args, **kwargs):
         self.pk = 1

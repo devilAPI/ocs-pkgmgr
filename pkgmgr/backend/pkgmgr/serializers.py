@@ -221,11 +221,23 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
         return value
 
     def validate_quick_scan_max_age_hours(self, value):
-        if value is None or not 1 <= value <= 168:
+        # Fractional hours are allowed (0.5 = 30 minutes); the stored value is
+        # a comparison threshold, not a timer, so decimals are meaningful.
+        if value is None:
             raise serializers.ValidationError(
-                "quick scan age must be between 1 and 168 hours"
+                "quick scan age must be between 0.1 and 168 hours"
             )
-        return value
+        try:
+            hours = float(value)
+        except (TypeError, ValueError):
+            raise serializers.ValidationError(
+                "quick scan age must be a number of hours"
+            )
+        if hours != hours or hours < 0.1 or hours > 168:
+            raise serializers.ValidationError(
+                "quick scan age must be between 0.1 and 168 hours"
+            )
+        return hours
 
     def validate_package_retention_days(self, value):
         if value is None or value < 1:

@@ -540,11 +540,35 @@ def test_search_state_cleanup_is_bounded_and_preserves_live_rows(user):
         ("log_retention_days", 1, True),
         ("log_retention_days", 3650, True),
         ("log_retention_days", 3651, False),
+        # the quick scan age accepts fractional hours (0.5 = 30 minutes)
+        ("quick_scan_max_age_hours", 0.05, False),
+        ("quick_scan_max_age_hours", 0.1, True),
+        ("quick_scan_max_age_hours", 0.5, True),
+        ("quick_scan_max_age_hours", 1.25, True),
+        ("quick_scan_max_age_hours", 6, True),
+        ("quick_scan_max_age_hours", 168, True),
+        ("quick_scan_max_age_hours", 168.5, False),
+        ("quick_scan_max_age_hours", -0.5, False),
     ],
 )
 def test_settings_bounds_match_runner_limits(field, value, valid):
     serializer = PkgSettingsSerializer(data={field: value})
     assert serializer.is_valid() is valid, serializer.errors
+
+
+def test_quick_scan_age_rejects_garbage_and_stores_floats():
+    """A sub-hour age is meaningful: it is a comparison, not a timer."""
+
+    serializer = PkgSettingsSerializer(data={"quick_scan_max_age_hours": "0.5"})
+    assert serializer.is_valid(), serializer.errors
+    # a JSON string would otherwise be stored as text
+    assert serializer.validated_data["quick_scan_max_age_hours"] == 0.5
+
+    # (True is coerced to 1.0 by DRF's FloatField, like every other numeric
+    # field of this serializer, so it is not asserted here.)
+    for bad in ("soon", None, float("nan")):
+        serializer = PkgSettingsSerializer(data={"quick_scan_max_age_hours": bad})
+        assert not serializer.is_valid(), bad
 
 
 @pytest.mark.parametrize(

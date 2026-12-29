@@ -271,9 +271,15 @@ def stale_asset_ids(settings=None, seen_within_days=14):
     """
 
     settings = settings or PkgSettings.load()
-    cutoff = timezone.now() - timedelta(
-        hours=max(1, int(settings.quick_scan_max_age_hours or 1))
-    )
+    # Fractional hours are honoured (0.5 = 30 minutes); only a missing or
+    # nonsensical value falls back to an hour.
+    try:
+        age_hours = float(settings.quick_scan_max_age_hours)
+    except (TypeError, ValueError):
+        age_hours = 0.0
+    if age_hours <= 0:
+        age_hours = 1.0
+    cutoff = timezone.now() - timedelta(hours=age_hours)
     seen_cutoff = timezone.now() - timedelta(days=max(1, int(seen_within_days)))
 
     from asset.inventory_base.models import InventoryBase

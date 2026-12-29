@@ -128,8 +128,10 @@ Settings → **Package scan freshness** adds the cheaper path:
 
 - the native core schedule row `pkgmgrQuickScan` (hourly) assigns a small
   deployment package (`PkgMgr quick scan [WIN]` / `[LIN]`) to every machine
-  whose newest `last_scan` is older than the configured age (1–168 h, default
-  6);
+  whose newest `last_scan` is older than the configured age (0.1–168 h,
+  **decimals allowed**: `0.5` means "older than 30 minutes"; the schedule
+  itself runs hourly, so a sub-hour value simply selects every machine that is
+  older than that on each run; default 6);
 - on that machine the package runs **only the collectors** — no hardware
   inventory — and posts the rows to `POST /pkgmgr/scan/`;
 - the endpoint ingests them through the normal ingestion path, so installed
