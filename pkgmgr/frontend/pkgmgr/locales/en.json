@@ -1,6 +1,7 @@
 {
   "pkgmgr": {
     "menu_title": "PkgMgr",
+    "page_title": "Package manager",
     "tab_dashboard": "Dashboard",
     "tab_deploy": "Search & deploy",
     "tab_jobs": "Jobs",
@@ -34,7 +35,6 @@
     "installed_version": "Installed version",
     "available_version": "Available version",
     "scope": "Scope",
-    "asset": "Machine",
     "status": "Status",
     "comment": "Comment",
     "date": "Date",

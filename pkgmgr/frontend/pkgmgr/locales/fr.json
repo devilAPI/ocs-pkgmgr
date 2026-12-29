@@ -1,6 +1,7 @@
 {
   "pkgmgr": {
     "menu_title": "PkgMgr",
+    "page_title": "Gestionnaire de paquets",
     "tab_dashboard": "Tableau de bord",
     "tab_deploy": "Rechercher et déployer",
     "tab_jobs": "Tâches",
@@ -34,7 +35,6 @@
     "installed_version": "Version installée",
     "available_version": "Version disponible",
     "scope": "Portée",
-    "asset": "Machine",
     "status": "Statut",
     "comment": "Commentaire",
     "date": "Date",

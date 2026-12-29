@@ -214,8 +214,8 @@ export async function createComponent(api) {
 
 		template: `
 			<div id="pkgmgr-page" class="container-xl">
-				<PageHeader :page-title="$t('pkgmgr.menu_title')" />
-				<div class="page-body">
+				<PageHeader :page-title="$t('pkgmgr.page_title')" />
+				<div class="page-body pkgmgr-page">
 					<Alert v-if="errored" variant="danger" :message="errormsg" />
 					<Loader v-else-if="checking" />
 					<template v-else>

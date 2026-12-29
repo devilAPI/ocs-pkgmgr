@@ -310,7 +310,7 @@ export async function createComponent(api) {
 						<table v-if="!resultsLoading" class="table table-striped">
 							<thead>
 								<tr>
-									<th>{{ $t('pkgmgr.asset') }}</th>
+									<th>{{ $t('pkgmgr.asset_name') }}</th>
 									<th>{{ $t('pkgmgr.status') }}</th>
 									<th>{{ $t('pkgmgr.comment') }}</th>
 									<th>{{ $t('pkgmgr.date') }}</th>

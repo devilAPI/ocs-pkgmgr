@@ -2332,8 +2332,8 @@ test("dashboard exposes the installed version for the update notice", async () =
 	const state = comp.data()
 	assert.equal(state.installedVersion, "")
 	assert.equal(state.updateAvailable, null)
-	// the notice is not dismissible: it clears only when the release is installed
-	assert.equal(Object.prototype.hasOwnProperty.call(state, "updateDismissed"), false)
+	// the notice is dismissible, and the dismissal is per release version
+	assert.equal(state.updateDismissed, false)
 	const source = readFileSync(join(FRONTEND, "components/PkgDashboard.js"), "utf8")
 	assert.match(source, /checkForUpdate/)
 	assert.match(source, /stats\?\.installed_version/)
@@ -2379,18 +2379,27 @@ test("fetchLatestRelease force=true ignores a warm cache", async () => {
 	assert.equal(calls, 2, "force must bypass the cache")
 })
 
-test("the dashboard notice is not dismissible", async () => {
+test("the dashboard notice is dismissible and remembers the dismissed release", async () => {
+	// Unified with ocs-winupdate-v3 and ocs-runschedules: both offer a close
+	// button. pkgmgr persists the dismissal per release version (runschedules'
+	// behaviour) so the notice returns for the NEXT release, not every visit.
 	const comp = await component("components/PkgDashboard.js")
-	const state = comp.data()
-	assert.equal(
-		Object.prototype.hasOwnProperty.call(state, "updateDismissed"),
-		false,
-		"no dismissed flag: the notice clears only when the release is installed"
-	)
+	const ctx = instantiate(comp, {
+		data: { updateAvailable: { version: "9.9.9", url: "https://example.test" } },
+	})
+	assert.equal(ctx.updateDismissed, false)
+	ctx.dismissUpdateNotice()
+	assert.equal(ctx.updateDismissed, true)
+	assert.equal(storage.get("pkgmgr_update_dismissed_9.9.9"), "1")
+	// a later visit restores the dismissal for that same version...
+	assert.equal(ctx.wasNoticeDismissed("9.9.9"), true)
+	// ...but a newer release shows the notice again
+	assert.equal(ctx.wasNoticeDismissed("10.0.0"), false)
+
 	const source = readFileSync(join(FRONTEND, "components/PkgDashboard.js"), "utf8")
-	const notice = source.slice(source.indexOf("updateAvailable"), source.indexOf("updateAvailable") + 1200)
-	assert.doesNotMatch(notice, /btn-close/)
-	assert.doesNotMatch(source, /updateDismissed/)
+	assert.match(source, /alert-dismissible/)
+	assert.match(source, /btn-close/)
+	assert.match(source, /updateAvailable && !updateDismissed/)
 })
 
 test("settings shows the installed version and can check on demand", async () => {

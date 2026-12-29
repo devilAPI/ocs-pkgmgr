@@ -63,6 +63,10 @@ export async function createComponent(api) {
 	// numbers (340px -> 255px -> 190px as the cards were still too tall)
 	const PIE_HEIGHT = 190
 
+	// localStorage key of the dismissed update notice; the release version is
+	// part of the key so a new release shows the notice again
+	const DISMISS_KEY_PREFIX = "pkgmgr_update_dismissed_"
+
 	const BUCKETS = [
 		{ key: "no_updates", min: 0, max: 0 },
 		{ key: "lt_5", min: 1, max: 4 },
@@ -124,6 +128,11 @@ export async function createComponent(api) {
 				// release is actually installed.
 				installedVersion: "",
 				updateAvailable: null,
+				// the notice is dismissible and the dismissal is remembered
+				// per release version (localStorage), so an operator is not
+				// nagged about the same release on every visit - and sees it
+				// again when a newer one is published
+				updateDismissed: false,
 				// automation is a separate lightweight endpoint on the new
 				// backend; null falls back to legacy stats.automation
 				automationStatus: null,
@@ -375,7 +384,9 @@ export async function createComponent(api) {
 					updateCheckMod
 						.checkForUpdate(this.installedVersion)
 						.then((info) => {
-							if (info) this.updateAvailable = info
+							if (!info) return
+							this.updateAvailable = info
+							this.updateDismissed = this.wasNoticeDismissed(info.version)
 						})
 						.catch(() => {})
 					// Older aggregates embedded automation; newer ones omit
@@ -394,6 +405,26 @@ export async function createComponent(api) {
 					this.errored = true
 				} finally {
 					if (gen === this.loadGen) this.loading = false
+				}
+			},
+
+			// Best effort: a storage failure (private mode, quota) must never
+			// break the dashboard, the notice simply comes back next visit.
+			wasNoticeDismissed(version) {
+				try {
+					return localStorage.getItem(DISMISS_KEY_PREFIX + version) === "1"
+				} catch (e) {
+					return false
+				}
+			},
+			dismissUpdateNotice() {
+				this.updateDismissed = true
+				const version = this.updateAvailable && this.updateAvailable.version
+				if (!version) return
+				try {
+					localStorage.setItem(DISMISS_KEY_PREFIX + version, "1")
+				} catch (e) {
+					// remembered for this page view only
 				}
 			},
 
@@ -428,8 +459,8 @@ export async function createComponent(api) {
 				<Loader v-else-if="loading" />
 				<template v-else>
 					<div
-						v-if="updateAvailable"
-						class="alert alert-info d-flex align-items-center gap-2"
+						v-if="updateAvailable && !updateDismissed"
+						class="alert alert-info alert-dismissible fade show d-flex align-items-center gap-2"
 						role="alert"
 					>
 						<span>
@@ -441,6 +472,12 @@ export async function createComponent(api) {
 							rel="noopener"
 							class="alert-link"
 						>{{ $t('pkgmgr.view_on_github') }}</a>
+						<button
+							type="button"
+							class="btn-close ms-auto"
+							:aria-label="$t('pkgmgr.dismiss')"
+							@click="dismissUpdateNotice"
+						></button>
 					</div>
 					<div v-if="automationWarning" class="alert alert-warning alert-dismissible fade show" role="alert">
 						{{ automationWarning }}

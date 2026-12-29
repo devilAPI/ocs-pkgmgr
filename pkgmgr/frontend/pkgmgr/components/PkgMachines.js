@@ -259,7 +259,7 @@ export async function createComponent(api) {
 													class="btn btn-link p-0 text-decoration-none text-reset"
 													@click="setSort('name')"
 												>
-													{{ $t('pkgmgr.asset') }}
+													{{ $t('pkgmgr.asset_name') }}
 													<span class="text-muted small">{{ sortIcon('name') }}</span>
 												</button>
 											</th>

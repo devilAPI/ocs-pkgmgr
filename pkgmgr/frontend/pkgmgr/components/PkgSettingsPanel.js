@@ -103,6 +103,17 @@ export async function createComponent(api) {
 					this.backendVersion && this.backendVersion !== String(this.consoleVersion || "")
 				)
 			},
+			// one place decides whether a newer release exists (winupdate has the
+			// same computed; the check used to be inlined twice)
+			updateAvailable() {
+				if (!this.latestRelease || !this.backendVersion) return null
+				return updateCheckMod.isNewerVersion(
+					this.latestRelease.version,
+					this.backendVersion
+				)
+					? this.latestRelease
+					: null
+			},
 			updateInfoMessage() {
 				if (this.backendVersionMissing) {
 					return this.$t("pkgmgr.version_backend_missing", {
@@ -117,22 +128,20 @@ export async function createComponent(api) {
 				}
 				if (!this.updateChecked || this.checkingUpdate) return ""
 				if (!this.latestRelease) return this.$t("pkgmgr.version_check_failed")
-				const installed = this.backendVersion
-				if (!installed) return this.$t("pkgmgr.version_unknown")
-				return updateCheckMod.isNewerVersion(this.latestRelease.version, installed)
+				return this.updateAvailable
 					? this.$t("pkgmgr.update_available", {
 							version: this.latestRelease.version,
-							installed,
+							installed: this.backendVersion,
 					  })
 					: this.$t("pkgmgr.version_up_to_date")
 			},
 			updateInfoClass() {
 				if (this.backendVersionMissing || this.versionMismatch) return "text-warning"
+				// nothing checked yet (or a check is running): neither an error
+				// nor a success colour
+				if (!this.updateChecked || this.checkingUpdate) return "text-muted"
 				if (!this.latestRelease) return "text-warning"
-				const installed = this.backendVersion
-				return updateCheckMod.isNewerVersion(this.latestRelease.version, installed)
-					? "text-warning"
-					: "text-success"
+				return this.updateAvailable ? "text-warning" : "text-success"
 			},
 		},
 
@@ -192,7 +201,8 @@ export async function createComponent(api) {
 					const latest = await updateCheckMod.fetchLatestRelease({ force })
 					this.latestRelease = latest || null
 				} catch (e) {
-					this.latestRelease = null
+					// offline or rate limited: keep what was shown before
+					// instead of claiming "check failed" over a good value
 				} finally {
 					this.updateChecked = true
 					this.checkingUpdate = false
