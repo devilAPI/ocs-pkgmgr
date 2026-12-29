@@ -742,6 +742,41 @@ class TestSecurityHardening:
         )
         assert not ser.is_valid()
 
+    def test_repo_serializer_required_messages_name_the_field(self, db):
+        """A validation message is the whole UI text - it has to say what.
+
+        The frontend renders the first error string verbatim, so
+        "required for apt" reached the operator without ever naming the
+        missing field.
+        """
+
+        from extensions.pkgmgr.serializers import PkgRepositorySerializer
+
+        missing_suite = PkgRepositorySerializer(
+            data={
+                "name": "debian",
+                "manager": "apt",
+                "url": "https://x.example/deb",
+                "suite": "",
+            }
+        )
+        assert not missing_suite.is_valid()
+        message = str(missing_suite.errors["suite"][0])
+        assert message.startswith("a suite is required for apt repositories")
+        assert "bookworm" in message
+
+        missing_url = PkgRepositorySerializer(
+            data={"name": "debian", "manager": "apt", "url": "", "suite": "stable"}
+        )
+        assert not missing_url.is_valid()
+        assert str(missing_url.errors["url"][0]).startswith("a repository URL is required")
+
+        # other managers do not need a suite
+        no_suite = PkgRepositorySerializer(
+            data={"name": "fedora", "manager": "dnf", "url": "https://x.example/rpm"}
+        )
+        assert no_suite.is_valid(), no_suite.errors
+
     def test_repo_serializer_rejects_control_chars_in_fields(self, db):
         from extensions.pkgmgr.serializers import PkgRepositorySerializer
 

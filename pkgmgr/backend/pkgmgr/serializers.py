@@ -460,9 +460,20 @@ class PkgRepositorySerializer(serializers.ModelSerializer):
         manager = attrs.get("manager", getattr(self.instance, "manager", None))
         url = attrs.get("url") or getattr(self.instance, "url", "")
         if not url:
-            raise serializers.ValidationError({"url": ["required"]})
+            # the frontend shows the first message verbatim, so it has to name
+            # the field itself ("required" alone told nobody anything)
+            raise serializers.ValidationError(
+                {"url": ["a repository URL is required"]}
+            )
         if manager == "apt":
             suite = attrs.get("suite", getattr(self.instance, "suite", ""))
             if not suite:
-                raise serializers.ValidationError({"suite": ["required for apt"]})
+                raise serializers.ValidationError(
+                    {
+                        "suite": [
+                            "a suite is required for apt repositories "
+                            "(for example bookworm)"
+                        ]
+                    }
+                )
         return attrs
