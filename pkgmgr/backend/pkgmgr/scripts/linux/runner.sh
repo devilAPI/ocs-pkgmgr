@@ -6,7 +6,7 @@
 #
 #   runner.sh -Mode Install|Upgrade|UpgradeAll|Uninstall|Reinstall
 #             [-PackageId <id>]
-#             [-Manager <apt|pacman|flatpak|snap|dnf|pkg|brew>]
+#             [-Manager <apt|apk|pacman|flatpak|snap|nix|dnf|pkg|brew>]
 #             [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]
 #             [-LogRetentionDays 30] [-UpgradePolicyFile <path>]
 #
@@ -37,19 +37,30 @@
 # Linux; direct callers also receive it on stdout.
 #
 # Manager resolution for Install/Upgrade: -Manager if given, else probe in the
-# order apt, dnf, pacman, flatpak, snap, pkg, brew (apt-cache policy -> apt;
-# dnf info; pacman -Si; flatpak remote-info on configured remotes; snap info; pkg info;
-# brew info). UpgradeAll checks every available manager unless -Manager restricts it.
+# order apt, apk, dnf, pacman, flatpak, snap, nix, pkg, brew (apt-cache policy -> apt;
+# apk search -x;
+# dnf info; pacman -Si; flatpak remote-info on configured remotes; snap info;
+# nix eval nixpkgs#<id> / nix-env -qa; pkg info; brew info).  An explicit
+# -Manager nix resolves without an attribute probe: evaluating a nixpkgs
+# attribute is expensive and the install itself is authoritative.
+# UpgradeAll checks every available manager unless -Manager restricts it.
 #
 # Uninstall/Reinstall: -Manager if given, else the first manager (same probe
-# order apt, dnf, pacman, flatpak, snap, pkg, brew) that has the package
-# INSTALLED (dpkg-query / pacman -Qi / rpm -q / flatpak list / snap list /
-# pkg query / brew list --versions). Uninstall of a package that is not
+# order apt, apk, dnf, pacman, flatpak, snap, nix, pkg, brew) that has the package
+# INSTALLED (dpkg-query / apk info -v / pacman -Qi / rpm -q / flatpak list / snap list /
+# nix profile list / nix-env -q / pkg query / brew list --versions). Uninstall of a package that is not
 # installed under the resolved manager prints "ALREADY-ABSENT: <id>" and
 # exits 0; Reinstall of a not-installed package degrades to a plain Install.
 # Per-manager operations:
 #   apt      Uninstall: apt-get remove -y <id> (config files are kept, no
 #            purge); Reinstall: apt-get install -y --reinstall <id>
+#   apk      Install: apk add --no-interactive --no-progress <id>; Upgrade:
+#            apk add --upgrade --no-interactive --no-progress <id> (a named
+#            upgrade is deterministic); UpgradeAll: apk upgrade --available
+#            --no-interactive --no-progress (only packages with a newer
+#            repository version move); Uninstall: apk del --no-progress <id>;
+#            Reinstall: apk fix <id> (apk has no reinstall verb - 'apk fix'
+#            re-installs the package files from the repository)
 #   pacman   Uninstall: pacman -R --noconfirm <id> (no -Rns: dependencies are
 #            kept); Reinstall: pacman -S --noconfirm <id> (AUR via yay like
 #            Install)
@@ -61,6 +72,15 @@
 #   snap     Uninstall: snap remove <id>; Reinstall: snap refresh <id> (snap
 #            has no reinstall operation - refresh re-deploys the snap from
 #            its channel, the closest equivalent)
+#   nix      Install: nix profile install nixpkgs#<id> (flakes), falling back
+#            to nix-env -iA nixpkgs.<id> (classic CLI / flakes disabled);
+#            Upgrade: nix profile upgrade <id>, falling back to nix-env -u
+#            <id>; UpgradeAll: nix profile upgrade --all (retried as
+#            nix profile upgrade '.*' on older CLIs), falling back to
+#            nix-env -u; Uninstall: nix profile remove <id>, falling back to
+#            nix-env -e <id>; Reinstall: nix profile upgrade <id> (nix has no
+#            reinstall verb - the upgrade re-realises the package from its
+#            flake, the same "closest equivalent" rule as snap)
 #   pkg      Uninstall: pkg delete -y <id>; Reinstall: pkg install -fy <id>
 #   brew     Uninstall: brew uninstall <id> (cask variant brew uninstall
 #            --cask <id>, incl. the 'No available formula' retry like the
@@ -98,7 +118,7 @@ REBOOT_FILE="${PKG_REBOOT_REQUIRED_FILE:-/var/run/reboot-required}"
 usage() {
   printf '%s\n' \
     'usage: runner.sh -Mode Install|Upgrade|UpgradeAll|Uninstall|Reinstall [-PackageId <id>]' \
-    '                [-Manager <apt|pacman|flatpak|snap|dnf|pkg|brew>]' \
+    '                [-Manager <apt|apk|pacman|flatpak|snap|nix|dnf|pkg|brew>]' \
     '                [-StopServices <svc1,svc2>] [-TimeoutSeconds 1800]' \
     '                [-LogRetentionDays 30]' \
     '                [-UpgradePolicyFile <path>]' >&2
@@ -443,9 +463,9 @@ case "$MODE_LC" in
 esac
 
 case "$MANAGER_ARG" in
-  ""|apt|dnf|pacman|flatpak|snap|pkg|brew) ;;
+  ""|apt|apk|dnf|pacman|flatpak|snap|nix|pkg|brew) ;;
   *)
-    log "invalid -Manager '$MANAGER_ARG' (apt|pacman|flatpak|snap|dnf|pkg|brew)"
+    log "invalid -Manager '$MANAGER_ARG' (apt|apk|pacman|flatpak|snap|nix|dnf|pkg|brew)"
     finish_failure 1 1
     ;;
 esac
@@ -524,13 +544,238 @@ brew_op() { # brew_op <args...>: one brew operation (as resolved user), op-style
   fi
 }
 
+# --------------------------------------------------------------- nix CLI
+# nix lives off PATH in service contexts: the multi-user default profile and
+# the current user's profile are probed when `command -v nix` finds nothing.
+# OCS_PKGMGR_NIX_PROFILE may name an explicit <prefix>/bin directory.
+NIX_READY=0 NIX_BIN="" NIX_ENV_BIN=""
+find_nix() {
+  [ "$NIX_READY" -eq 1 ] && return 0
+  if command -v nix >/dev/null 2>&1; then NIX_BIN=$(command -v nix); fi
+  if command -v nix-env >/dev/null 2>&1; then NIX_ENV_BIN=$(command -v nix-env); fi
+  if [ -z "$NIX_BIN$NIX_ENV_BIN" ]; then
+    local candidate
+    for candidate in "${OCS_PKGMGR_NIX_PROFILE:-}" /nix/var/nix/profiles/default/bin \
+                     "${HOME:-/root}/.nix-profile/bin"; do
+      [ -n "$candidate" ] || continue
+      [ -x "$candidate/nix" ] || [ -x "$candidate/nix-env" ] || continue
+      PATH="$candidate:$PATH"
+      export PATH
+      if command -v nix >/dev/null 2>&1; then NIX_BIN=$(command -v nix); fi
+      if command -v nix-env >/dev/null 2>&1; then NIX_ENV_BIN=$(command -v nix-env); fi
+      break
+    done
+  fi
+  NIX_READY=1
+  if [ -z "$NIX_BIN$NIX_ENV_BIN" ]; then
+    log "nix not found (PATH, /nix/var/nix/profiles/default/bin, ~/.nix-profile/bin)"
+    return 1
+  fi
+  log "nix: nix='${NIX_BIN:-none}' nix-env='${NIX_ENV_BIN:-none}'"
+  return 0
+}
+
+nix_call() { # nix_call <seconds> <args...>: flakes CLI (nix), stdout to caller
+  local secs=$1
+  shift
+  tmo "$secs" "$NIX_BIN" "$@"
+}
+
+nix_env_call() { # nix_env_call <seconds> <args...>: classic CLI (nix-env)
+  local secs=$1
+  shift
+  tmo "$secs" "$NIX_ENV_BIN" "$@"
+}
+
+nix_op() { # op-style flakes invocation
+  op "$NIX_BIN" "$@"
+}
+
+nix_env_op() { # op-style classic invocation
+  op "$NIX_ENV_BIN" "$@"
+}
+
+# Nix's own name/version convention: the version starts at the FIRST hyphen
+# that is followed by a digit ("linux-headers-6.1" -> linux-headers / 6.1).
+nix_split_nv() { # <string> -> "name<TAB>version"
+  printf '%s\n' "$1" | awk '{
+    if (match($0, /-[0-9]/)) { print substr($0, 1, RSTART - 1) "\t" substr($0, RSTART + 1) }
+    else { print $0 "\t" }
+  }'
+}
+
+# The ids nix can act on (profile element names, else store-path names).
+nix_installed_names() {
+  local out rc
+  find_nix || return 1
+  if [ -n "$NIX_BIN" ]; then
+    out=$(nix_call "$PROBE_TIMEOUT" profile list 2>/dev/null)
+    rc=$?
+    if [ $rc -eq 0 ]; then
+      printf '%s\n' "$out" | awk '
+        function storename(base,   n) {
+          sub(/^[^-]*-/, "", base)
+          if (match(base, /-[0-9]/)) base = substr(base, 1, RSTART - 1)
+          return base
+        }
+        /^[ \t]*(Name|Index):/ {
+          key = $0
+          sub(/^[ \t]*(Name|Index):[ \t]*/, "", key)
+          gsub(/[ \t]+$/, "", key)
+          if (key != "" && key !~ /^[0-9]+$/ && key !~ /[^A-Za-z0-9._+:~@-]/ && !(key in seen)) {
+            print key
+            seen[key] = 1
+          }
+          next
+        }
+        /^[ \t]*Store paths?:/ {
+          line = $0
+          sub(/^[ \t]*Store paths?:[ \t]*/, "", line)
+          n = split(line, parts, /[ \t]+/)
+          for (i = 1; i <= n; i++) {
+            if (parts[i] !~ /^\/nix\/store\//) continue
+            base = parts[i]
+            sub(/.*\//, "", base)
+            base = storename(base)
+            if (base != "" && base !~ /[^A-Za-z0-9._+:~@-]/ && !(base in seen)) {
+              print base
+              seen[base] = 1
+            }
+          }
+          next
+        }
+      '
+      return 0
+    fi
+  fi
+  if [ -n "$NIX_ENV_BIN" ]; then
+    out=$(nix_env_call "$PROBE_TIMEOUT" -q 2>/dev/null)
+    rc=$?
+    [ $rc -eq 0 ] || return 1
+    printf '%s\n' "$out" | awk '{
+      tok = $1
+      if (tok == "") next
+      if (match(tok, /-[0-9]/)) tok = substr(tok, 1, RSTART - 1)
+      if (tok !~ /[^A-Za-z0-9._+:~@-]/) print tok
+    }'
+    return 0
+  fi
+  return 1
+}
+
+# The installed nix packages with their versions: "name<TAB>version" lines.
+nix_installed_versions() {
+  local out rc
+  find_nix || return 1
+  if [ -n "$NIX_BIN" ]; then
+    out=$(nix_call "$PROBE_TIMEOUT" profile list 2>/dev/null)
+    rc=$?
+    if [ $rc -eq 0 ]; then
+      printf '%s\n' "$out" | awk '
+        function emit(base, key) {
+          sub(/^[^-]*-/, "", base)
+          if (match(base, /-[0-9]/)) {
+            name = substr(base, 1, RSTART - 1)
+            ver = substr(base, RSTART + 1)
+          } else {
+            name = base
+            ver = ""
+          }
+          if (name == "" || name ~ /[^A-Za-z0-9._+:~@-]/) return
+          if (name in seen) return
+          seen[name] = 1
+          print name "\t" ver
+        }
+        /^[ \t]*Store paths?:/ {
+          line = $0
+          sub(/^[ \t]*Store paths?:[ \t]*/, "", line)
+          n = split(line, parts, /[ \t]+/)
+          for (i = 1; i <= n; i++) {
+            if (parts[i] !~ /^\/nix\/store\//) continue
+            base = parts[i]
+            sub(/.*\//, "", base)
+            emit(base)
+          }
+          next
+        }
+      '
+      return 0
+    fi
+  fi
+  if [ -n "$NIX_ENV_BIN" ]; then
+    out=$(nix_env_call "$PROBE_TIMEOUT" -q 2>/dev/null)
+    rc=$?
+    [ $rc -eq 0 ] || return 1
+    printf '%s\n' "$out" | awk '{
+      tok = $1
+      if (tok == "") next
+      if (match(tok, /-[0-9]/)) { name = substr(tok, 1, RSTART - 1); ver = substr(tok, RSTART + 1) }
+      else { name = tok; ver = "" }
+      if (name !~ /[^A-Za-z0-9._+:~@-]/) print name "\t" ver
+    }'
+    return 0
+  fi
+  return 1
+}
+
+# The upgrade dry run: the only trustworthy source of available versions.
+# Neither CLI can print a candidate version, and a dry run realises nothing.
+nix_dry_run_output() {
+  local out rc
+  find_nix || return 1
+  if [ -n "$NIX_BIN" ]; then
+    out=$(nix_call "$PROBE_TIMEOUT" profile upgrade --all --dry-run 2>/dev/null)
+    rc=$?
+    if [ $rc -ne 0 ]; then
+      # older CLIs take a regex instead of --all
+      out=$(nix_call "$PROBE_TIMEOUT" profile upgrade '.*' --dry-run 2>/dev/null)
+      rc=$?
+    fi
+    if [ $rc -eq 0 ]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  if [ -n "$NIX_ENV_BIN" ]; then
+    out=$(nix_env_call "$PROBE_TIMEOUT" -u --dry-run 2>/dev/null)
+    rc=$?
+    if [ $rc -eq 0 ]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Pending nix upgrades: "name<TAB>version" lines, one per package the dry run
+# would realise at a DIFFERENT version than the installed one.
+nix_pending() {
+  local out installed rest nv name ver
+  out=$(nix_dry_run_output) || return 1
+  installed=$(nix_installed_versions) || return 2
+  printf '%s\n' "$out" | grep -o '/nix/store/[A-Za-z0-9._+~-]*' | while IFS= read -r path; do
+    rest=${path##*/}
+    rest=${rest#*-}
+    nv=$(nix_split_nv "$rest")
+    name=${nv%%$'\t'*}
+    ver=${nv#*$'\t'}
+    [ -n "$name" ] && [ -n "$ver" ] || continue
+    cur=$(printf '%s\n' "$installed" | awk -v id="$name" -F'\t' '$1 == id { print $2; exit }')
+    [ -n "$cur" ] || continue
+    [ "$cur" = "$ver" ] && continue
+    printf '%s\t%s\n' "$name" "$ver"
+  done
+}
+
 manager_available() { # command -v on the manager's main binary
   case "$1" in
     apt) command -v apt-get >/dev/null 2>&1 ;;
+    apk) command -v apk >/dev/null 2>&1 ;;
     dnf) command -v dnf >/dev/null 2>&1 ;;
     pacman) command -v pacman >/dev/null 2>&1 ;;
     flatpak) command -v flatpak >/dev/null 2>&1 ;;
     snap) command -v snap >/dev/null 2>&1 ;;
+    nix) find_nix ;;
     pkg) command -v pkg >/dev/null 2>&1 ;;
     brew) ensure_brew_ready ;;
     *) return 1 ;;
@@ -595,6 +840,17 @@ flatpak_remote_info() { # <id>: print the first successful configured-remote inf
 probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
   local m=$1 pid=$2 out rc=1
   case "$m" in
+    apk)
+      # apk search -x is an exact-name index query.  It exits 0 even without a
+      # hit, so the OUTPUT decides (like apt's Candidate check).
+      command -v apk >/dev/null 2>&1 || return 1
+      out=$(tmo "$PROBE_TIMEOUT" apk search -x "$pid"); rc=$?
+      if [ $rc -eq 0 ] && [ -n "$(printf '%s\n' "$out" | grep -v '^WARNING' | grep -v '^$' | head -n 1)" ]; then
+        rc=0
+      else
+        rc=1
+      fi
+      ;;
     apt)
       command -v apt-cache >/dev/null 2>&1 || return 1
       out=$(tmo "$PROBE_TIMEOUT" apt-cache policy "$pid"); rc=$?
@@ -630,6 +886,19 @@ probe_manager() { # probe_manager <manager> <id>: 0 if the manager knows <id>
     snap)
       out=$(tmo "$PROBE_TIMEOUT" snap info "$pid"); rc=$?
       ;;
+    nix)
+      # nix has no exact-id info query: evaluate the nixpkgs attribute (the
+      # flakes CLI) or ask the channel (classic).  Both are read-only.
+      find_nix || return 1
+      if [ -n "$NIX_BIN" ]; then
+        out=$(nix_call "$PROBE_TIMEOUT" eval --raw "nixpkgs#$pid.name"); rc=$?
+        if [ $rc -ne 0 ] && [ -n "$NIX_ENV_BIN" ]; then
+          out=$(nix_env_call "$PROBE_TIMEOUT" -qa "nixpkgs.$pid" 2>/dev/null); rc=$?
+        fi
+      else
+        out=$(nix_env_call "$PROBE_TIMEOUT" -qa "nixpkgs.$pid" 2>/dev/null); rc=$?
+      fi
+      ;;
     pkg)
       out=$(tmo "$PROBE_TIMEOUT" pkg info "$pid"); rc=$?
       ;;
@@ -655,7 +924,19 @@ BREW_BIN="" BREW_USER="" BREW_DELEGATE=0 BREW_READY=0 BREW_IS_CASK=0
 REINSTALL_FRESH=0
 resolve_install_manager() { # <id> -> 0 resolved, 1 unknown package, 2 no manager
   local pid=$1 m any=0
-  for m in apt dnf pacman flatpak snap pkg brew; do
+  # nix has no cheap exact-id info query: evaluating a nixpkgs attribute
+  # fetches the flake.  With an explicit -Manager nix the install itself is
+  # the authoritative probe, so resolution skips the attribute evaluation
+  # (a wrong attribute fails loudly in the operation instead).
+  if [ "$MANAGER_ARG" = "nix" ]; then
+    if manager_available nix; then
+      log "probe: explicit -Manager nix - resolving without an attribute probe"
+      RESOLVED=nix
+      return 0
+    fi
+    return 2
+  fi
+  for m in apt apk dnf pacman flatpak snap nix pkg brew; do
     manager_available "$m" || continue
     any=1
     if [ -n "$MANAGER_ARG" ] && [ "$m" != "$MANAGER_ARG" ]; then continue; fi
@@ -667,7 +948,7 @@ resolve_install_manager() { # <id> -> 0 resolved, 1 unknown package, 2 no manage
 
 resolve_uninstall_manager() { # <id> -> 0 installed (RESOLVED), 1 absent, 2 no manager
   # -Manager wins; else the first manager in the fixed probe order
-  # (apt, dnf, pacman, flatpak, snap, pkg, brew) that has <id> INSTALLED
+  # (apt, apk, dnf, pacman, flatpak, snap, nix, pkg, brew) that has <id> INSTALLED
   local pid=$1 m any=0
   if [ -n "$MANAGER_ARG" ]; then
     if ! manager_available "$MANAGER_ARG"; then
@@ -678,13 +959,62 @@ resolve_uninstall_manager() { # <id> -> 0 installed (RESOLVED), 1 absent, 2 no m
     if is_installed "$RESOLVED" "$pid"; then return 0; fi
     return 1
   fi
-  for m in apt dnf pacman flatpak snap pkg brew; do
+  for m in apt apk dnf pacman flatpak snap nix pkg brew; do
     manager_available "$m" || continue
     any=1
     if is_installed "$m" "$pid"; then RESOLVED=$m; return 0; fi
   done
   if [ $any -eq 1 ]; then return 1; fi
   return 2
+}
+
+# -------------------------------------------------------------------- apk
+apk_split_nv() { # "musl-1.2.4-r1" -> "name<TAB>version"
+  printf '%s\n' "$1" | awk '{
+    if (match($0, /-[0-9]/)) { print substr($0, 1, RSTART - 1) "\t" substr($0, RSTART + 1) }
+    else { print $0 "\t" }
+  }'
+}
+
+apk_index_present() {
+  local candidate
+  for candidate in /var/cache/apk/APKINDEX.tar.gz /etc/apk/cache/APKINDEX.tar.gz \
+                   /var/cache/apk/APKINDEX.*.tar.gz; do
+    [ -e "$candidate" ] && return 0
+  done
+  return 1
+}
+
+apk_pending() { # prints "name<TAB>newer-version" for pending apk upgrades
+  # 'apk version -l <' compares the installed set against the local index and
+  # never touches the network or the package cache.  rc 1 = unusable.
+  local out rc
+  command -v apk >/dev/null 2>&1 || return 1
+  out=$(tmo "$PROBE_TIMEOUT" apk version -l '<'); rc=$?
+  [ $rc -eq 0 ] || return 1
+  printf '%s\n' "$out" | awk '
+    /^[ \t]*(Installed|Available):/ { next }
+    /^WARNING/ { next }
+    {
+      line = $0
+      i = index(line, "<")
+      if (i == 0) next
+      left = substr(line, 1, i - 1)
+      right = substr(line, i + 1)
+      gsub(/^[ \t]+/, "", left); gsub(/[ \t]+$/, "", left)
+      gsub(/^[ \t]+/, "", right); gsub(/[ \t]+$/, "", right)
+      if (left == "" || right == "") next
+      n = split(left, lparts, /[ \t]+/)
+      key = lparts[n]
+      m = split(right, rparts, /[ \t]+/)
+      ver = rparts[1]
+      if (key !~ /^[A-Za-z0-9._+:~@-]+$/) next
+      if (ver !~ /^[A-Za-z0-9._+:~@-]+$/) next
+      if (match(key, /-[0-9]/)) name = substr(key, 1, RSTART - 1); else name = key
+      if (name == "" || name ~ /[^A-Za-z0-9._+:~@-]/) next
+      print name "\t" ver
+    }'
+  return 0
 }
 
 # ------------------------------------------------------------ version helpers
@@ -727,6 +1057,16 @@ installed_version() { # installed_version <manager> <id>: prints version, rc 1 i
       [ -n "$out" ] || return 1
       printf '%s\n' "$out"
       ;;
+    apk)
+      out=$(tmo 60 apk info -v "$pid") || return 1
+      out=$(printf '%s\n' "$out" | grep -v '^WARNING' | head -n 1)
+      out=${out%% *}
+      [ -n "$out" ] || return 1
+      out=$(apk_split_nv "$out")
+      out=${out#*$'\t'}
+      [ -n "$out" ] || return 1
+      printf '%s\n' "$out"
+      ;;
     pacman)
       out=$(tmo 60 pacman -Qi "$pid") || return 1
       out=$(ver_of "$out")
@@ -748,6 +1088,12 @@ installed_version() { # installed_version <manager> <id>: prints version, rc 1 i
     dnf)
       command -v rpm >/dev/null 2>&1 || return 1
       out=$(tmo 60 rpm -q --qf '%{VERSION}-%{RELEASE}\n' "$pid") || return 1
+      [ -n "$out" ] || return 1
+      printf '%s\n' "$out"
+      ;;
+    nix)
+      out=$(nix_installed_versions 2>/dev/null) || return 1
+      out=$(printf '%s\n' "$out" | awk -v id="$pid" -F'\t' '$1 == id { print $2; exit }')
       [ -n "$out" ] || return 1
       printf '%s\n' "$out"
       ;;
@@ -783,6 +1129,12 @@ available_version() { # available_version <manager> <id>: prints version, rc 1 i
       [ "$out" = "(none)" ] && return 1
       printf '%s\n' "$out"
       ;;
+    apk)
+      out=$(apk_pending 2>/dev/null) || return 1
+      out=$(printf '%s\n' "$out" | awk -v id="$pid" -F'\t' '$1 == id { print $2; exit }')
+      [ -n "$out" ] || return 1
+      printf '%s\n' "$out"
+      ;;
     pacman)
       out=$(tmo 60 pacman -Si "$pid") || return 1
       out=$(ver_of "$out")
@@ -804,6 +1156,13 @@ available_version() { # available_version <manager> <id>: prints version, rc 1 i
     dnf)
       out=$(tmo 60 dnf info "$pid") || return 1
       out=$(ver_of "$out")
+      [ -n "$out" ] || return 1
+      printf '%s\n' "$out"
+      ;;
+    nix)
+      # only a dry run can tell which version nix would realise
+      out=$(nix_pending 2>/dev/null) || return 1
+      out=$(printf '%s\n' "$out" | awk -v id="$pid" -F'\t' '$1 == id { print $2; exit }')
       [ -n "$out" ] || return 1
       printf '%s\n' "$out"
       ;;
@@ -902,6 +1261,15 @@ version_ge() { # version_ge <manager> <a> <b>: 0 if a >= b
     brew)
       brew_version_ge "$a" "$b"
       ;;
+    nix)
+      # nix-env ships a version comparator; without it fall back to equality
+      find_nix >/dev/null 2>&1 || return 1
+      if [ -n "$NIX_ENV_BIN" ]; then
+        nix_env_call 60 --compare-versions ge "$a" "$b"
+      else
+        [ "$a" = "$b" ]
+      fi
+      ;;
     *)
       [ "$a" = "$b" ]
       ;;
@@ -916,6 +1284,13 @@ is_pending() { # is_pending <manager> <id>: 0 pending, 1 not pending, 2 unknown
       inst=$(installed_version apt "$pid") || return 2
       cand=$(available_version apt "$pid") || return 1
       if tmo 60 dpkg --compare-versions "$inst" lt "$cand" 2>/dev/null; then
+        return 0
+      fi
+      return 1
+      ;;
+    apk)
+      out=$(apk_pending 2>/dev/null) || return 2
+      if printf '%s\n' "$out" | awk -v id="$pid" -F'\t' '$1 == id { found = 1; exit } END { exit found ? 0 : 1 }'; then
         return 0
       fi
       return 1
@@ -986,6 +1361,15 @@ is_pending() { # is_pending <manager> <id>: 0 pending, 1 not pending, 2 unknown
       fi
       return 1
       ;;
+    nix)
+      out=$(nix_pending 2>/dev/null)
+      rc=$?
+      [ $rc -eq 0 ] || return 2
+      if printf '%s\n' "$out" | awk -v id="$pid" -F'\t' '$1 == id { found = 1; exit } END { exit found ? 0 : 1 }'; then
+        return 0
+      fi
+      return 1
+      ;;
     brew)
       out=$(brew_exec 120 outdated --verbose --greedy "$pid"); rc=$?
       case $rc in 0|1) ;; *) return 2 ;; esac
@@ -1007,6 +1391,12 @@ has_pending_updates() { # <manager>: 0 pending, 1 none, 2 unknown
       if printf '%s\n' "$out" | grep -v '^Listing' | grep -q '[^[:space:]]'; then
         return 0
       fi
+      return 1
+      ;;
+    apk)
+      out=$(apk_pending 2>/dev/null); rc=$?
+      [ $rc -eq 0 ] || return 2
+      printf '%s\n' "$out" | grep -q . && return 0
       return 1
       ;;
     pacman)
@@ -1058,6 +1448,14 @@ has_pending_updates() { # <manager>: 0 pending, 1 none, 2 unknown
       [ $rc -eq 0 ] || return 2
       case "$out" in *" -> "*) return 0 ;; esac
       return 1
+      ;;
+    nix)
+      out=$(nix_pending 2>/dev/null); rc=$?
+      case $rc in
+        0) printf '%s\n' "$out" | grep -q . && return 0; return 1 ;;
+        2) return 2 ;;
+        *) return 2 ;;
+      esac
       ;;
     brew)
       out=$(brew_exec 120 outdated --greedy); rc=$?
@@ -1180,6 +1578,15 @@ run_operation() { # Install / Upgrade of PACKAGE_ID with RESOLVED manager
       fi
       rc=$?   # apt-get exit 100 = failure, like any non-zero exit
       ;;
+    apk)
+      if [ "$MODE_LC" = "install" ]; then
+        op apk add --no-interactive --no-progress "$PACKAGE_ID"
+      else
+        # 'apk add --upgrade' installs the repository version when it is newer
+        op apk add --upgrade --no-interactive --no-progress "$PACKAGE_ID"
+      fi
+      rc=$?
+      ;;
     pacman)
       op pacman -S --noconfirm --needed "$PACKAGE_ID"
       rc=$?
@@ -1211,6 +1618,33 @@ run_operation() { # Install / Upgrade of PACKAGE_ID with RESOLVED manager
         op dnf -y upgrade "$PACKAGE_ID"
       fi
       rc=$?
+      ;;
+    nix)
+      if [ "$MODE_LC" = "install" ]; then
+        if [ -n "$NIX_BIN" ]; then
+          nix_op profile install "nixpkgs#$PACKAGE_ID"
+          rc=$?
+        else
+          rc=1
+        fi
+        if [ "$rc" -ne 0 ] && [ -n "$NIX_ENV_BIN" ]; then
+          log "nix: flakes install failed (exit $rc) - retrying with the classic CLI (nix-env -iA)"
+          nix_env_op -iA "nixpkgs.$PACKAGE_ID"
+          rc=$?
+        fi
+      else
+        if [ -n "$NIX_BIN" ]; then
+          nix_op profile upgrade "$PACKAGE_ID"
+          rc=$?
+        else
+          rc=1
+        fi
+        if [ "$rc" -ne 0 ] && [ -n "$NIX_ENV_BIN" ]; then
+          log "nix: flakes upgrade failed (exit $rc) - retrying with the classic CLI (nix-env -u)"
+          nix_env_op -u "$PACKAGE_ID"
+          rc=$?
+        fi
+      fi
       ;;
     pkg)
       # pkg upgrade takes no package argument; `pkg install` upgrades in place
@@ -1251,6 +1685,13 @@ run_operation() { # Install / Upgrade of PACKAGE_ID with RESOLVED manager
 BLACKLIST=()
 LOCKED=()             # "<manager>|<id>" locks created by this run
 PACMAN_IGNORE_ARGS=() # pacman has no lock: --ignore travels on the command
+# nix has no lock either: the upgrade names every package that MAY move, so
+# the blacklisted ones are simply not named.  NIX_NOTHING=1 means the list is
+# empty because everything is blacklisted.
+NIX_UPGRADE_IDS=() NIX_NOTHING=0
+# apk has no per-run exclusion flag either: UpgradeAll names the upgradable
+# packages that are NOT blacklisted, so a blacklisted package never moves.
+APK_UPGRADE_IDS=() APK_NOTHING=0
 POLICY_ERROR=""
 
 policy_load() {
@@ -1385,6 +1826,66 @@ apply_exclusions() { # apply_exclusions <manager>: 0 protected, 1 refuse upgrade
         lock_add dnf "$id"
       done
       ;;
+    nix)
+      # nix applies no machine-visible lock, so instead of "upgrade all and
+      # hope", UpgradeAll is narrowed to the installed packages that are NOT
+      # blacklisted.  A blacklisted package is therefore never named and can
+      # never move.  When the installed set cannot be read the run fails
+      # closed rather than upgrading something it cannot protect.
+      NIX_UPGRADE_IDS=()
+      NIX_NOTHING=0
+      local nix_installed nix_keep="" nix_id
+      nix_installed=$(nix_installed_names) || {
+        log "blacklist: cannot enumerate the installed nix packages - refusing the nix upgrade"
+        return 1
+      }
+      [ -n "$nix_installed" ] || {
+        log "blacklist: nix reports no installed package - nothing to protect"
+        return 0
+      }
+      for nix_id in $nix_installed; do
+        if list_has "$nix_id" "$(printf '%s\n' ${BLACKLIST[@]+"${BLACKLIST[@]}"})"; then
+          log "blacklist: nix keeps $nix_id out of this upgrade (only the remaining packages are named)"
+          continue
+        fi
+        nix_keep="$nix_keep $nix_id"
+      done
+      if [ -z "$nix_keep" ]; then
+        NIX_NOTHING=1
+        log "blacklist: every installed nix package is blacklisted - nothing will be upgraded"
+        return 0
+      fi
+      # shellcheck disable=SC2206
+      NIX_UPGRADE_IDS=($nix_keep)
+      log "blacklist: nix upgrades ${#NIX_UPGRADE_IDS[@]} package(s) explicitly:$nix_keep"
+      ;;
+    apk)
+      # apk offers no "ignore" switch, so UpgradeAll is narrowed to the
+      # upgradable packages that are not blacklisted.  When the upgradable set
+      # cannot be read the run fails closed.
+      APK_UPGRADE_IDS=()
+      APK_NOTHING=0
+      local apk_pending_list apk_keep="" apk_id
+      apk_pending_list=$(apk_pending) || {
+        log "blacklist: cannot read the upgradable apk packages - refusing the apk upgrade"
+        return 1
+      }
+      for apk_id in $(printf '%s\n' "$apk_pending_list" | awk -F'\t' 'NF { print $1 }'); do
+        if list_has "$apk_id" "$(printf '%s\n' ${BLACKLIST[@]+"${BLACKLIST[@]}"})"; then
+          log "blacklist: apk keeps $apk_id out of this upgrade (only the remaining packages are named)"
+          continue
+        fi
+        apk_keep="$apk_keep $apk_id"
+      done
+      if [ -z "$apk_keep" ]; then
+        APK_NOTHING=1
+        log "blacklist: no upgradable apk package is left after the blacklist"
+        return 0
+      fi
+      # shellcheck disable=SC2206
+      APK_UPGRADE_IDS=($apk_keep)
+      log "blacklist: apk upgrades ${#APK_UPGRADE_IDS[@]} package(s) explicitly:$apk_keep"
+      ;;
     pkg)
       for id in $(policy_ids_for pkg); do
         log "blacklist: FreeBSD pkg offers no per-package exclusion; $id cannot be protected - refusing the pkg upgrade"
@@ -1437,6 +1938,10 @@ release_exclusions() {
   done
   LOCKED=()
   PACMAN_IGNORE_ARGS=()
+  NIX_UPGRADE_IDS=()
+  NIX_NOTHING=0
+  APK_UPGRADE_IDS=()
+  APK_NOTHING=0
 }
 
 run_upgrade_all() { # UpgradeAll with RESOLVED manager
@@ -1447,10 +1952,63 @@ run_upgrade_all() { # UpgradeAll with RESOLVED manager
       DEBIAN_FRONTEND=noninteractive op apt-get -y --no-remove upgrade "${APT_DPKG_OPTS[@]}"
       rc=$?
       ;;
+    apk)
+      # --available upgrades only packages whose repository version is newer,
+      # which is what an operator expects from "upgrade all".
+      if [ ${#APK_UPGRADE_IDS[@]} -gt 0 ]; then
+        op apk add --upgrade --no-interactive --no-progress "${APK_UPGRADE_IDS[@]}"
+        rc=$?
+      elif [ "${APK_NOTHING:-0}" -eq 1 ]; then
+        log "apk: every upgradable package is blacklisted - nothing to upgrade"
+        rc=0
+      else
+        op apk upgrade --available --no-interactive --no-progress
+        rc=$?
+      fi
+      ;;
     pacman) op pacman -Syu --noconfirm "${PACMAN_IGNORE_ARGS[@]}"; rc=$? ;;
     flatpak) op flatpak update -y --noninteractive; rc=$? ;;
     snap) op snap refresh; rc=$? ;;
     dnf) op dnf -y upgrade; rc=$? ;;
+    nix)
+      # A blacklist turns UpgradeAll into an explicit list of the packages
+      # that may move; nix applies no machine-visible lock, so nothing is
+      # left behind (and nothing has to be released).
+      if [ "${NIX_NOTHING:-0}" -eq 1 ]; then
+        log "nix: every installed package is blacklisted - nothing to upgrade"
+        return 0
+      fi
+      if [ ${#NIX_UPGRADE_IDS[@]} -gt 0 ]; then
+        if [ -n "$NIX_BIN" ]; then
+          nix_op profile upgrade "${NIX_UPGRADE_IDS[@]}"
+          rc=$?
+        else
+          rc=1
+        fi
+        if [ "$rc" -ne 0 ] && [ -n "$NIX_ENV_BIN" ]; then
+          log "nix: flakes upgrade of the selected packages failed (exit $rc) - retrying with the classic CLI"
+          nix_env_op -u "${NIX_UPGRADE_IDS[@]}"
+          rc=$?
+        fi
+        return $rc
+      fi
+      if [ -n "$NIX_BIN" ]; then
+        nix_op profile upgrade --all
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+          log "nix: 'profile upgrade --all' failed (exit $rc) - retrying with the '.*' selector"
+          nix_op profile upgrade '.*'
+          rc=$?
+        fi
+      else
+        rc=1
+      fi
+      if [ "$rc" -ne 0 ] && [ -n "$NIX_ENV_BIN" ]; then
+        log "nix: flakes upgrade failed (exit $rc) - retrying with the classic CLI (nix-env -u)"
+        nix_env_op -u
+        rc=$?
+      fi
+      ;;
     pkg) op pkg upgrade -y; rc=$? ;;
     brew)
       # brew update is guarded: a failure is NOT fatal
@@ -1474,6 +2032,10 @@ run_uninstall() { # Uninstall of PACKAGE_ID with RESOLVED manager
       DEBIAN_FRONTEND=noninteractive op apt-get remove -y "$PACKAGE_ID" "${APT_DPKG_OPTS[@]}"
       rc=$?
       ;;
+    apk)
+      op apk del --no-progress "$PACKAGE_ID"
+      rc=$?
+      ;;
     pacman)
       # -R only (no -Rns): installed dependencies are kept
       op pacman -R --noconfirm "$PACKAGE_ID"
@@ -1495,6 +2057,19 @@ run_uninstall() { # Uninstall of PACKAGE_ID with RESOLVED manager
     snap)
       op snap remove "$PACKAGE_ID"
       rc=$?
+      ;;
+    nix)
+      if [ -n "$NIX_BIN" ]; then
+        nix_op profile remove "$PACKAGE_ID"
+        rc=$?
+      else
+        rc=1
+      fi
+      if [ "$rc" -ne 0 ] && [ -n "$NIX_ENV_BIN" ]; then
+        log "nix: flakes removal failed (exit $rc) - retrying with the classic CLI (nix-env -e)"
+        nix_env_op -e "$PACKAGE_ID"
+        rc=$?
+      fi
       ;;
     pkg)
       op pkg delete -y "$PACKAGE_ID"
@@ -1534,6 +2109,12 @@ run_reinstall() { # Reinstall of PACKAGE_ID with RESOLVED manager
       DEBIAN_FRONTEND=noninteractive op apt-get install -y --reinstall "$PACKAGE_ID" "${APT_DPKG_OPTS[@]}"
       rc=$?
       ;;
+    apk)
+      # apk has no reinstall verb: 'apk fix' re-installs the package files from
+      # the repository, the closest equivalent (like snap's refresh).
+      op apk fix "$PACKAGE_ID"
+      rc=$?
+      ;;
     pacman)
       op pacman -S --noconfirm "$PACKAGE_ID"
       rc=$?
@@ -1560,6 +2141,24 @@ run_reinstall() { # Reinstall of PACKAGE_ID with RESOLVED manager
       # its current channel, which is the closest equivalent
       op snap refresh "$PACKAGE_ID"
       rc=$?
+      ;;
+    nix)
+      # nix has no reinstall verb: an upgrade re-realises the package from
+      # its flake/channel, which is the closest equivalent (like snap's
+      # refresh).  A not-installed package already degraded to a plain
+      # install above.
+      log "nix: no reinstall verb - re-realising '$PACKAGE_ID' with an upgrade"
+      if [ -n "$NIX_BIN" ]; then
+        nix_op profile upgrade "$PACKAGE_ID"
+        rc=$?
+      else
+        rc=1
+      fi
+      if [ "$rc" -ne 0 ] && [ -n "$NIX_ENV_BIN" ]; then
+        log "nix: flakes upgrade failed (exit $rc) - retrying with the classic CLI (nix-env -u)"
+        nix_env_op -u "$PACKAGE_ID"
+        rc=$?
+      fi
       ;;
     pkg)
       op pkg install -fy "$PACKAGE_ID"
@@ -1626,7 +2225,7 @@ if [ "$MODE_LC" = "upgradeall" ]; then
   if [ -n "$MANAGER_ARG" ]; then
     UA_MANAGERS=("$MANAGER_ARG")
   else
-    UA_MANAGERS=(apt dnf pacman flatpak snap pkg brew)
+    UA_MANAGERS=(apt apk dnf pacman flatpak snap nix pkg brew)
   fi
   UA_AVAILABLE=0
   UA_UNUSABLE=0

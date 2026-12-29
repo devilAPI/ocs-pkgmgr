@@ -15,10 +15,12 @@
 # supported manager prints ONE state-only row. Rows from ALL detected
 # managers are emitted; `manager` is the manager owning the package, and the
 # machine-level pm_version comes from the PRIMARY manager
-# (apt > dnf > pacman > pkg > flatpak > snap > brew).
+# (apt > apk > dnf > pacman > pkg > flatpak > snap > nix > brew).
 #
-# Supported managers: apt, pacman (incl. AUR builds via yay), flatpak, snap,
-# dnf (beta), pkg (beta), brew (Homebrew-on-Linux/Linuxbrew). A manager that
+# Supported managers: apt, apk (Alpine), pacman (incl. AUR builds via yay),
+# flatpak, snap,
+# nix (classic nix-env AND flakes/profiles), dnf, pkg, brew
+# (Homebrew-on-Linux/Linuxbrew). A manager that
 # is not installed contributes no rows and no error. Every package-manager invocation runs under coreutils
 # `timeout 120`; a manager that times out or fails is noted in the row error
 # field (accumulated with "; ") and the sweep continues - hence set -u but
@@ -28,6 +30,25 @@
 # brew invocation is delegated to a non-root user ($OCS_PKGMGR_BREW_USER,
 # else the owner of the brew executable) via "runuser -u <user> --"; with
 # no usable user the brew collection is skipped (error mentions the env var).
+#
+# nix (Linux): both CLIs are supported and picked at runtime.
+#   * flakes / profiles: "nix profile list --json" (parsed with python3; the
+#     text form "nix profile list" is the fallback without python3) gives the
+#     installed elements plus their store paths; the package name and version
+#     are read from the store path (<hash>-<name>-<version>).
+#   * classic: "nix-env -q" lists "name-version" strings.
+#   Pending upgrades come from ONE bounded dry run per mode
+#   ("nix profile upgrade --all --dry-run", retried as
+#   "nix profile upgrade '.*' --dry-run", or "nix-env -u --dry-run"). Nix has
+#   no query that prints a candidate version, so the available version is read
+#   from the /nix/store path the dry run would realise; a package is only
+#   marked upgradable when that version DIFFERS from the installed one. When
+#   the dry run is unavailable (old nix, flakes disabled, offline channel) the
+#   rows stay is_upgradable=false and manager_error says so - no version is
+#   ever invented. Every nix call is a read: nothing here needs root.
+#   Only the profile the agent's own user can reach is visible (root's
+#   default profile plus the multi-user default profile); a package installed
+#   in another user's profile is not inventoried.
 #
 # Cache: /var/lib/ocs-pkgmgr/last-scan.json (env PKG_CACHE_DIR overrides the
 # directory), refreshed at most once per day (file mtime); --no-cache forces
@@ -233,17 +254,20 @@ PM_AVAILABLE=0
 PM_VERSION=""
 PM_ERROR=""
 DETECTED_APT=0 DETECTED_PACMAN=0 DETECTED_FLATPAK=0 DETECTED_SNAP=0
-DETECTED_DNF=0 DETECTED_PKG=0 DETECTED_BREW=0
+DETECTED_DNF=0 DETECTED_PKG=0 DETECTED_BREW=0 DETECTED_NIX=0 DETECTED_APK=0
 BREW_BIN="" BREW_RUN_USER=""
+NIX_BIN="" NIX_ENV_BIN=""
 
 mark_detected() { # manager
   MGR_DETECTED[$1]=1
   MGR_AVAILABLE[$1]=1
   case "$1" in
     apt) DETECTED_APT=1 ;;
+    apk) DETECTED_APK=1 ;;
     pacman) DETECTED_PACMAN=1 ;;
     flatpak) DETECTED_FLATPAK=1 ;;
     snap) DETECTED_SNAP=1 ;;
+    nix) DETECTED_NIX=1 ;;
     dnf) DETECTED_DNF=1 ;;
     pkg) DETECTED_PKG=1 ;;
     brew) DETECTED_BREW=1 ;;
@@ -305,11 +329,13 @@ rows_ambiguous_if_unparsed() { # manager rows-before raw-output
 manager_for_error() {
   case "$1" in
     apt*|dpkg*) printf 'apt' ;;
+    apk*|busybox*) printf 'apk' ;;
     pacman*|checkupdates*|yay*) printf 'pacman' ;;
     flatpak*) printf 'flatpak' ;;
     snap*) printf 'snap' ;;
     dnf*|rpm*) printf 'dnf' ;;
     pkg*) printf 'pkg' ;;
+    nix*) printf 'nix' ;;
     brew*) printf 'brew' ;;
     *) printf '' ;;
   esac
@@ -359,6 +385,8 @@ extract_version() { # first version-like token of the first non-empty
     {
       for (i = 1; i <= NF; i++) {
         t = $i; sub(/^v/, "", t)
+        # "apk-tools 2.14.0, compiled for ..." -> drop trailing punctuation
+        gsub(/[,;:]+$/, "", t)
         if (t ~ /^[0-9]+\./) { print t; exit }
       }
       exit
@@ -466,6 +494,119 @@ collect_apt() {
     add_row "$pkg" "$pkg" "$ver" "$avail" "$upg" "$src" "apt" "machine"
   done <<<"$out"
   rows_ambiguous_if_unparsed apt "$rows_before" "$out"
+  return 0
+}
+
+apk_index_present() {
+  # apk never refreshes its index during a scan (that writes the system cache
+  # and may need root): the index that is already there is used, and its
+  # absence is reported instead of pretending "no upgrades".
+  local candidate
+  for candidate in /var/cache/apk/APKINDEX.tar.gz /etc/apk/cache/APKINDEX.tar.gz \
+                   /var/cache/apk/APKINDEX.*.tar.gz; do
+    [ -e "$candidate" ] && return 0
+  done
+  return 1
+}
+
+apk_split_nv() { # "musl-1.2.4-r1" -> name \t version
+  printf '%s\n' "$1" | awk '{
+    if (match($0, /-[0-9]/)) { print substr($0, 1, RSTART - 1) "\t" substr($0, RSTART + 1) }
+    else { print $0 "\t" }
+  }'
+}
+
+collect_apk() {
+  command -v apk >/dev/null 2>&1 || return 0
+  mark_detected apk
+  log "apk: collecting installed packages"
+  local out rc line name ver src avail upg rows_before key nv
+
+  AVAIL=()
+
+  # --- pending upgrades: apk version -l '<' (read-only, uses the local index)
+  if command -v apk >/dev/null 2>&1; then
+    out=$(pm_run apk version -l '<'); rc=$?
+    if [ $rc -ne 0 ]; then
+      add_error "apk version -l '<' failed (exit $rc) - available versions unknown"
+    else
+      while IFS= read -r line; do
+        case "$line" in
+          ''|'Installed:'*|'Available:'*|WARNING*) continue ;;
+        esac
+        case "$line" in
+          *'<'*)
+            key=${line%%<*}
+            ver=${line#*<}
+            ;;
+          *) continue ;;
+        esac
+        # trim both halves; the left side is a full name-version token
+        key=$(printf '%s' "$key" | tr -s ' \t' ' ' | sed -e 's/^ //' -e 's/ $//')
+        ver=$(printf '%s' "$ver" | tr -s ' \t' ' ' | sed -e 's/^ //' -e 's/ $//')
+        key=${key##* }
+        ver=${ver%% *}
+        case "$key" in ''|*[!A-Za-z0-9._+:~@-]*) continue ;; esac
+        case "$ver" in ''|*[!A-Za-z0-9._+:~@-]*) continue ;; esac
+        nv=$(apk_split_nv "$key")
+        name=${nv%%$'\t'*}
+        [ -n "$name" ] || continue
+        AVAIL[$name]=$ver
+      done <<<"$out"
+    fi
+  fi
+
+  # --- installed packages: apk list --installed (apk-tools >= 2.11) with the
+  #     older "apk info -v" list as the fallback
+  out=$(pm_run apk list --installed); rc=$?
+  if [ $rc -eq 0 ] && [ -n "$(printf '%s\n' "$out" | grep -v '^WARNING' | head -n 1)" ]; then
+    log "apk: installed list from 'apk list --installed'"
+    rows_before=${MGR_ROWS[apk]:-0}
+    while IFS= read -r line; do
+      case "$line" in ''|WARNING*) continue ;; esac
+      key=${line%% *}
+      case "$key" in ''|*[!A-Za-z0-9._+:~@-]*) continue ;; esac
+      nv=$(apk_split_nv "$key")
+      name=${nv%%$'\t'*}
+      ver=${nv#*$'\t'}
+      [ -n "$name" ] || continue
+      [ -n "${SEEN[$name]:-}" ] && continue
+      SEEN[$name]=1
+      avail=""; upg=0
+      if [ -n "${AVAIL[$name]:-}" ]; then avail=${AVAIL[$name]}; upg=1; fi
+      add_row "$name" "$name" "$ver" "$avail" "$upg" "apk" "apk" ""
+    done < <(printf '%s\n' "$out" | grep -v '^WARNING')
+    rows_ambiguous_if_unparsed apk "$rows_before" "$out"
+  else
+    log "apk: falling back to 'apk info -v' for the installed list"
+    out=$(pm_run apk info -v); rc=$?
+    if [ $rc -ne 0 ]; then
+      add_error "apk info -v failed (exit $rc)"
+      return 1
+    fi
+    rows_before=${MGR_ROWS[apk]:-0}
+    while IFS= read -r line; do
+      case "$line" in ''|WARNING*) continue ;; esac
+      key=${line%% *}
+      case "$key" in ''|*[!A-Za-z0-9._+:~@-]*) continue ;; esac
+      nv=$(apk_split_nv "$key")
+      name=${nv%%$'\t'*}
+      ver=${nv#*$'\t'}
+      [ -n "$name" ] || continue
+      [ -n "${SEEN[$name]:-}" ] && continue
+      SEEN[$name]=1
+      avail=""; upg=0
+      if [ -n "${AVAIL[$name]:-}" ]; then avail=${AVAIL[$name]}; upg=1; fi
+      add_row "$name" "$name" "$ver" "$avail" "$upg" "apk" "apk" ""
+    done <<<"$out"
+    rows_ambiguous_if_unparsed apk "$rows_before" "$out"
+  fi
+
+  # No pending upgrade AND no local index: the answer is "unknown", not "up to
+  # date".  Report the limitation instead of inventing an up-to-date machine.
+  if [ ${#AVAIL[@]} -eq 0 ] && ! apk_index_present; then
+    add_manager_error apk "apk package index missing (/var/cache/apk/APKINDEX): run 'apk update' outside the scan - available versions unknown"
+  fi
   return 0
 }
 
@@ -708,10 +849,231 @@ collect_snap() {
   return 0
 }
 
+# nix lives off PATH in service contexts: the multi-user default profile and
+# the current user's profile are probed when `command -v nix` finds nothing.
+# OCS_PKGMGR_NIX_PROFILE may name an explicit <prefix>/bin directory.
+find_nix() {
+  NIX_BIN=""; NIX_ENV_BIN=""
+  if command -v nix >/dev/null 2>&1; then NIX_BIN=$(command -v nix); fi
+  if command -v nix-env >/dev/null 2>&1; then NIX_ENV_BIN=$(command -v nix-env); fi
+  [ -z "$NIX_BIN$NIX_ENV_BIN" ] || return 0
+  local candidate
+  for candidate in "${OCS_PKGMGR_NIX_PROFILE:-}" /nix/var/nix/profiles/default/bin \
+                   "${HOME:-/root}/.nix-profile/bin"; do
+    [ -n "$candidate" ] || continue
+    [ -x "$candidate/nix" ] || [ -x "$candidate/nix-env" ] || continue
+    PATH="$candidate:$PATH"
+    export PATH
+    if command -v nix >/dev/null 2>&1; then NIX_BIN=$(command -v nix); fi
+    if command -v nix-env >/dev/null 2>&1; then NIX_ENV_BIN=$(command -v nix-env); fi
+    break
+  done
+}
+
+nix_split_nv() { # "hello-2.12.1" / store "hash-hello-2.12.1" -> name \t version
+  # Nix's own convention: the version starts at the FIRST hyphen that is
+  # followed by a digit ("linux-headers-6.1" -> linux-headers / 6.1).
+  printf '%s\n' "$1" | awk '{
+    if (match($0, /-[0-9]/)) { print substr($0, 1, RSTART - 1) "\t" substr($0, RSTART + 1) }
+    else { print $0 "\t" }
+  }'
+}
+
+# python3 parser for "nix profile list --json": prints name \t store-path \t url.
+# Both historical shapes are accepted: "elements" as an object keyed by element
+# name (nix >= 2.19 profiles) and as a list of objects carrying "name".
+NIX_PROFILE_PARSER='
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+elements = data.get("elements") if isinstance(data, dict) else None
+items = []
+if isinstance(elements, dict):
+    items = list(elements.items())
+elif isinstance(elements, list):
+    items = [((value or {}).get("name") or "", value) for value in elements]
+else:
+    raise SystemExit(1)
+for key, value in items:
+    if not isinstance(value, dict):
+        continue
+    name = key if isinstance(key, str) and key.strip() else (value.get("name") or "")
+    url = value.get("originalUrl") or value.get("url") or ""
+    paths = value.get("storePaths") or []
+    if isinstance(paths, str):
+        paths = [paths]
+    for path in paths:
+        if isinstance(path, str) and path:
+            sys.stdout.write("%s\t%s\t%s\n" % (name, path, url))
+'
+
+nix_profile_text_rows() { # text "nix profile list" -> name \t store-path \t url
+  printf '%s\n' "$1" | awk '
+    /^[ \t]*(Name|Index):/ {
+      key = $0
+      sub(/^[ \t]*(Name|Index):[ \t]*/, "", key)
+      gsub(/[ \t]+$/, "", key)
+      cur = key
+      next
+    }
+    /^[ \t]*Original flake URL:/ {
+      u = $0
+      sub(/^[ \t]*Original flake URL:[ \t]*/, "", u)
+      gsub(/[ \t]+$/, "", u)
+      url = u
+      next
+    }
+    /^[ \t]*Store paths?:/ {
+      line = $0
+      sub(/^[ \t]*Store paths?:[ \t]*/, "", line)
+      n = split(line, parts, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (parts[i] != "") print cur "\t" parts[i] "\t" url
+      }
+      next
+    }
+  '
+}
+
+nix_dry_run() { # prints the upgrade dry-run output; rc != 0 when unusable
+  local out rc
+  if [ -n "$NIX_BIN" ]; then
+    out=$(pm_run "$NIX_BIN" profile upgrade --all --dry-run); rc=$?
+    if [ $rc -ne 0 ]; then
+      out=$(pm_run "$NIX_BIN" profile upgrade '.*' --dry-run); rc=$?
+    fi
+    if [ $rc -eq 0 ]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  if [ -n "$NIX_ENV_BIN" ]; then
+    out=$(pm_run "$NIX_ENV_BIN" -u --dry-run); rc=$?
+    if [ $rc -eq 0 ]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+collect_nix() {
+  find_nix
+  [ -n "$NIX_BIN$NIX_ENV_BIN" ] || return 0
+  mark_detected nix
+  log "nix: collecting installed packages"
+  local out rc listing="" joined="" name ver src id path url base rest nv
+  local key i
+  local -a ids=() names=() vers=() srcs=()
+
+  AVAIL=()
+  SEEN=()
+
+  # --- installed packages: flakes / profile mode (preferred) -------------
+  if [ -n "$NIX_BIN" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      out=$(pm_run "$NIX_BIN" profile list --json); rc=$?
+      if [ $rc -eq 0 ] && [ -n "$out" ]; then
+        joined=$(printf '%s' "$out" | python3 -c "$NIX_PROFILE_PARSER" 2>&3)
+        listing=$out
+      fi
+    fi
+    if [ -z "$joined" ]; then
+      # no python3, or a nix without --json: the human-readable form carries
+      # the same element names and store paths
+      out=$(pm_run "$NIX_BIN" profile list); rc=$?
+      if [ $rc -ne 0 ]; then
+        add_error "nix profile list failed (exit $rc)"
+      else
+        listing=$out
+        joined=$(nix_profile_text_rows "$out")
+      fi
+    fi
+    while IFS=$'\t' read -r key path url; do
+      [ -n "$path" ] || continue
+      base=${path##*/}
+      rest=${base#*-}                  # drop the 32-char store hash
+      [ -n "$rest" ] || rest=$base
+      nv=$(nix_split_nv "$rest")
+      name=${nv%%$'\t'*}
+      ver=${nv#*$'\t'}
+      [ -n "$name" ] || continue
+      # The element name is what "nix profile upgrade/remove" accepts, so it
+      # wins whenever it is a usable package token; a bare index ("Index: 0")
+      # or an unusable key falls back to the store name.
+      id=$key
+      case "$id" in ''|*[!A-Za-z0-9._+:~@-]*) id=$name ;; esac
+      case "$id" in *[!0-9]*) ;; *) id=$name ;; esac
+      [ -n "${SEEN[$id]:-}" ] && continue
+      SEEN[$id]=1
+      src="flake"
+      case "$url" in *nixpkgs*) src="nixpkgs" ;; esac
+      ids+=("$id"); names+=("$name"); vers+=("$ver"); srcs+=("$src")
+    done <<<"$joined"
+  fi
+
+  # --- installed packages: classic nix-env ------------------------------
+  # Names already seen through the profile are skipped: on nix >= 2.16 the
+  # profile listing contains the nix-env packages as well.
+  if [ -n "$NIX_ENV_BIN" ]; then
+    out=$(pm_run "$NIX_ENV_BIN" -q); rc=$?
+    if [ $rc -ne 0 ]; then
+      add_error "nix-env -q failed (exit $rc)"
+    else
+      listing="${listing}${out}"
+      while read -r key; do
+        [ -n "$key" ] || continue
+        nv=$(nix_split_nv "$key")
+        name=${nv%%$'\t'*}
+        ver=${nv#*$'\t'}
+        [ -n "$name" ] || continue
+        [ -n "${SEEN[$name]:-}" ] && continue
+        SEEN[$name]=1
+        ids+=("$name"); names+=("$name"); vers+=("$ver"); srcs+=("nix-env")
+      done <<<"$out"
+    fi
+  fi
+
+  # --- pending upgrades: ONE bounded dry run ---------------------------
+  # Neither CLI can print a candidate version; the dry run's store paths are
+  # the only trustworthy source. A package counts as upgradable only when the
+  # dry run would realise a DIFFERENT version for it.
+  if ! out=$(nix_dry_run); then
+    add_manager_error nix "nix upgrade dry run unavailable (nix profile upgrade --all --dry-run / nix-env -u --dry-run failed) - available versions unknown, rows stay is_upgradable=false"
+    out=""
+  else
+    while read -r key; do
+      case "$key" in ''|*[!A-Za-z0-9._+~-]*) continue ;; esac
+      nv=$(nix_split_nv "$key")
+      name=${nv%%$'\t'*}
+      ver=${nv#*$'\t'}
+      [ -n "$name" ] && [ -n "$ver" ] && AVAIL[$name]=$ver
+    done <<<"$(printf '%s\n' "$out" | grep -o '/nix/store/[A-Za-z0-9._+~-]*' | sed 's|.*/||; s|^[^-]*-||')"
+  fi
+
+  for i in "${!ids[@]}"; do
+    id=${ids[$i]}; name=${names[$i]}; ver=${vers[$i]}; src=${srcs[$i]}
+    local avail="" upg=0
+    if [ -n "${AVAIL[$name]:-}" ] && [ "${AVAIL[$name]}" != "$ver" ]; then
+      avail=${AVAIL[$name]}
+      upg=1
+    fi
+    add_row "$id" "$name" "$ver" "$avail" "$upg" "$src" "nix" "machine"
+  done
+  # The listings above produced text but no usable row: never let that look
+  # like a complete, cacheable sweep.
+  if [ -n "$listing" ] && [ "${MGR_ROWS[nix]:-0}" -eq 0 ]; then
+    mark_ambiguous "nix returned output but no parseable package rows"
+  fi
+  return 0
+}
+
 collect_dnf() {
   command -v dnf >/dev/null 2>&1 || return 0
   mark_detected dnf
-  log "dnf (beta): collecting installed packages"
+  log "dnf: collecting installed packages"
   local out rc name ver repo src avail upg rows_before
 
   if ! command -v rpm >/dev/null 2>&1; then
@@ -763,7 +1125,7 @@ collect_dnf() {
 collect_pkg() {
   command -v pkg >/dev/null 2>&1 || return 0
   mark_detected pkg
-  log "pkg (beta): collecting installed packages"
+  log "pkg: collecting installed packages"
   local out rc line name ver origin src avail upg rows_before
 
   AVAIL=()
@@ -938,11 +1300,21 @@ read_manager_version() { # manager; populates MGR_VERSION and reports real failu
       command -v apt-get >/dev/null 2>&1 || return 0
       out=$(pm_run apt-get --version); rc=$?
       ;;
+    apk) out=$(pm_run apk --version); rc=$? ;;
     dnf) out=$(pm_run dnf --version); rc=$? ;;
     pacman) out=$(pm_run pacman --version); rc=$? ;;
     pkg) out=$(pm_run pkg --version); rc=$? ;;
     flatpak) out=$(pm_run flatpak --version); rc=$? ;;
     snap) out=$(pm_run snap version); rc=$? ;;
+    nix)
+      if [ -n "$NIX_BIN" ]; then
+        out=$(pm_run "$NIX_BIN" --version); rc=$?
+      elif [ -n "$NIX_ENV_BIN" ]; then
+        out=$(pm_run "$NIX_ENV_BIN" --version); rc=$?
+      else
+        return 0
+      fi
+      ;;
     brew)
       out=$(brew_call --version); rc=$?
       if [ $rc -eq 0 ]; then
@@ -966,9 +1338,9 @@ resolve_pm_state() {
   PM_AVAILABLE=0
   PM_VERSION=""
   # Read each detected manager once.  The legacy pm_version still comes from
-  # the primary manager (apt > dnf > pacman > pkg > flatpak > snap > brew),
+  # the primary manager (apt > apk > dnf > pacman > pkg > flatpak > snap > nix > brew),
   # while manager_version retains the per-provider value on every row.
-  for m in apt dnf pacman pkg flatpak snap brew; do
+  for m in apt apk dnf pacman pkg flatpak snap nix brew; do
     [ "${MGR_DETECTED[$m]:-0}" -eq 1 ] || continue
     [ "${MGR_AVAILABLE[$m]:-0}" -eq 1 ] && PM_AVAILABLE=1
     [ -n "$primary" ] || primary=$m
@@ -987,7 +1359,7 @@ emit_manager_state_rows() {
     # already carry manager_* state.  Add an empty row only when that provider
     # has no package rows; this avoids redundant states and still represents
     # removed providers with manager_available=false.
-    for m in apt dnf pacman pkg flatpak snap brew; do
+    for m in apt apk dnf pacman pkg flatpak snap nix brew; do
       if [ "${MGR_ROWS[$m]:-0}" -eq 0 ]; then
         add_state_row "$m"
       fi
@@ -996,7 +1368,7 @@ emit_manager_state_rows() {
     # On a partial/ambiguous sweep, report only providers actually detected;
     # never turn "not probed successfully" into "not installed".  Detected
     # providers with package rows already carry their precise manager_error.
-    for m in apt dnf pacman pkg flatpak snap brew; do
+    for m in apt apk dnf pacman pkg flatpak snap nix brew; do
       [ "${MGR_DETECTED[$m]:-0}" -eq 1 ] || continue
       if [ "${MGR_ROWS[$m]:-0}" -eq 0 ]; then
         add_state_row "$m"
@@ -1159,7 +1531,7 @@ try:
     # Only caches written by the complete-scan schema are authoritative.
     # A provider may be represented by package rows or by one state-only row;
     # either way at least one row must carry valid manager_* fields.
-    managers = {'apt', 'dnf', 'pacman', 'pkg', 'flatpak', 'snap', 'brew'}
+    managers = {'apt', 'apk', 'dnf', 'pacman', 'pkg', 'flatpak', 'snap', 'nix', 'brew'}
     for manager in managers:
         represented = [r for r in rows if r.get('manager') == manager]
         assert represented
@@ -1197,9 +1569,11 @@ if [ "$NO_CACHE" -eq 0 ] && [ -f "$CACHE_FILE" ]; then
 fi
 
 collect_apt
+collect_apk
 collect_pacman
 collect_flatpak
 collect_snap
+collect_nix
 collect_dnf
 collect_pkg
 collect_brew

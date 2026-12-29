@@ -95,6 +95,10 @@ calls() { # number of recorded shim invocations for $1
 
 called() { grep -qF "$1" "$STATE/calls.log" 2>/dev/null; }
 
+# Whole-line match: a prefix such as "nix profile upgrade --all" would also
+# match the longer "--all --dry-run" line with the substring helper above.
+called_exact() { grep -qxF "$1" "$STATE/calls.log" 2>/dev/null; }
+
 # ---------------------------------------------------------------- fake shims
 
 mk_dpkg() {
@@ -486,6 +490,85 @@ exit 0
 EOF
 }
 
+mk_apk() { # fake apk (apk-tools 2.14): list --installed + apk version
+  fake apk <<'EOF'
+#!/bin/bash
+echo "apk $*" >> "$FAKE_STATE/calls.log"
+if [ -f "$FAKE_STATE/apk-fail" ]; then
+  echo "ERROR: Unable to lock database: Permission denied" >&2
+  exit 1
+fi
+case "$1" in
+  --version) echo "apk-tools 2.14.0, compiled for x86_64."; exit 0 ;;
+  version)
+    if [ -f "$FAKE_STATE/apk-no-index" ]; then
+      echo "WARNING: Ignoring /var/cache/apk/APKINDEX.tar.gz: No such file or directory"
+      exit 0
+    fi
+    printf 'Installed:                Available:\n'
+    printf 'musl-1.2.4-r0             < 1.2.4-r1\n'
+    printf 'busybox-1.36.1-r5         < 1.36.1-r6\n'
+    exit 0
+    ;;
+  list)
+    printf 'alpine-baselayout-3.4.3-r1 Base layout {alpine-baselayout} (GPL-2.0)\n'
+    printf 'busybox-1.36.1-r5 Core utilities {busybox} (GPL-2.0)\n'
+    printf 'musl-1.2.4-r0 the musl c library {musl} (MIT)\n'
+    exit 0
+    ;;
+  info)
+    case "$2" in
+      -v)
+        case "$3" in
+          musl) echo "musl-1.2.4-r0"; exit 0 ;;
+        esac
+        exit 1
+        ;;
+    esac
+    exit 1
+    ;;
+  search)
+    case "$3" in
+      musl|hello) echo "$3-1.0-r0"; exit 0 ;;
+    esac
+    exit 0
+    ;;
+  add)
+    if [ "${FAKE_STATE:-}" ] && [ -f "$FAKE_STATE/apk-add-fail" ]; then
+      echo "ERROR: musl-9.9: temporary error" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  upgrade|del|fix) exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_apk_old() { # fake apk-tools < 2.11: no "apk list", only "apk info -v"
+  fake apk <<'EOF'
+#!/bin/bash
+echo "apk $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "apk-tools 2.10.8, compiled for x86_64."; exit 0 ;;
+  version) printf 'musl-1.1.24-r2             < 1.1.24-r3\n'; exit 0 ;;
+  list) echo "apk: unrecognized command 'list'" >&2; exit 1 ;;
+  info)
+    case "$2" in
+      -v)
+        if [ -n "${3:-}" ]; then echo "$3-1.1.24-r2"; exit 0; fi
+        printf 'musl-1.1.24-r2\nalpine-baselayout-3.2.0-r0\n'
+        exit 0
+        ;;
+    esac
+    exit 1
+    ;;
+esac
+exit 0
+EOF
+}
+
 mk_pkg() {
   fake pkg <<'EOF'
 #!/bin/bash
@@ -503,6 +586,118 @@ case "$1" in
   install) echo "Installing pkgapp-1.1"; exit 0 ;;
 esac
 exit 0
+EOF
+}
+
+mk_nix_flakes() { # fake flakes CLI: profile list/install/upgrade/remove
+  fake nix <<'EOF'
+#!/bin/bash
+echo "nix $*" >> "$FAKE_STATE/calls.log"
+if [ -f "$FAKE_STATE/nix-fail" ]; then
+  echo "error: opening lock file '/nix/var/nix/daemon-socket/socket': No such file or directory" >&2
+  exit 1
+fi
+case "$1" in
+  --version) echo "nix (Nix) 2.18.1"; exit 0 ;;
+  eval) echo "firefox-126.0"; exit 0 ;;
+  profile)
+    case "$2" in
+      list)
+        for arg in "$@"; do
+          if [ "$arg" = "--json" ]; then
+            printf '%s\n' '{"version":3,"elements":{"hello":{"active":true,"attrPath":"legacyPackages.x86_64-linux.hello","originalUrl":"flake:nixpkgs","storePaths":["/nix/store/0000000000000000000000000000001-hello-2.12.1"],"url":"flake:nixpkgs"},"ripgrep":{"active":true,"attrPath":"legacyPackages.x86_64-linux.ripgrep","originalUrl":"github:BurntSushi/ripgrep","storePaths":["/nix/store/0000000000000000000000000000002-ripgrep-14.1.0"],"url":"github:BurntSushi/ripgrep"}}}'
+            exit 0
+          fi
+        done
+        printf 'Name:               hello\n'
+        printf 'Flake attribute:    legacyPackages.x86_64-linux.hello\n'
+        printf 'Original flake URL: flake:nixpkgs\n'
+        printf 'Store paths:        /nix/store/0000000000000000000000000000001-hello-2.12.1\n'
+        printf '\n'
+        printf 'Name:               ripgrep\n'
+        printf 'Flake attribute:    legacyPackages.x86_64-linux.ripgrep\n'
+        printf 'Original flake URL: github:BurntSushi/ripgrep\n'
+        printf 'Store paths:        /nix/store/0000000000000000000000000000002-ripgrep-14.1.0\n'
+        exit 0
+        ;;
+      upgrade)
+        case " $* " in
+          *' --dry-run '*)
+            echo "these paths will be fetched (0.05 MiB download):"
+            echo "  /nix/store/0000000000000000000000000000003-hello-2.12.2"
+            exit 0
+            ;;
+        esac
+        exit 0
+        ;;
+      install|remove) exit 0 ;;
+    esac
+    ;;
+esac
+exit 0
+EOF
+}
+
+mk_nix_classic() { # fake classic CLI (nix-env): "name-version" listing
+  fake nix-env <<'EOF'
+#!/bin/bash
+echo "nix-env $*" >> "$FAKE_STATE/calls.log"
+if [ -f "$FAKE_STATE/nix-fail" ]; then
+  echo "error: nix-env: no usable profile" >&2
+  exit 1
+fi
+case "$1" in
+  --version) echo "nix-env (Nix) 2.15.0"; exit 0 ;;
+  --compare-versions) exit 0 ;;
+  -qa) echo "firefox-126.0"; exit 0 ;;
+  -q) printf 'hello-2.12.1\npython3-3.12.2\n'; exit 0 ;;
+  -u)
+    case " $* " in
+      *' --dry-run '*)
+        printf 'upgrading hello-2.12.1 to hello-2.12.2\n'
+        echo "  /nix/store/0000000000000000000000000000003-hello-2.12.2"
+        exit 0
+        ;;
+    esac
+    exit 0
+    ;;
+  -iA|-e) exit 0 ;;
+esac
+exit 0
+EOF
+}
+
+mk_nix_list_shape() { # nix profile list --json with "elements" as a LIST
+  fake nix <<'EOF'
+#!/bin/bash
+echo "nix $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "nix (Nix) 2.20.5"; exit 0 ;;
+  profile)
+    case "$2" in
+      list)
+        for arg in "$@"; do
+          if [ "$arg" = "--json" ]; then
+            printf '%s\n' '{"version":3,"elements":[{"name":"hello","originalUrl":"flake:nixpkgs","storePaths":["/nix/store/0000000000000000000000000000001-hello-2.12.1"]}]}'
+            exit 0
+          fi
+        done
+        exit 1
+        ;;
+      upgrade) exit 0 ;;
+    esac
+    ;;
+esac
+exit 0
+EOF
+}
+
+mk_nix_failing() { # nix present, every call fails (daemon down / broken install)
+  fake nix <<'EOF'
+#!/bin/bash
+echo "nix $*" >> "$FAKE_STATE/calls.log"
+echo "error: opening lock file '/nix/var/nix/daemon-socket/socket': No such file or directory" >&2
+exit 1
 EOF
 }
 
@@ -755,9 +950,9 @@ run_collector
 if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
 if [ ! -s "$ERRF" ]; then ok 'collector writes nothing to stderr'; else bad 'collector wrote to stderr'; fi
 if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
-pyassert 'len(rows) == 7' 'seven supported-manager state rows'
+pyassert 'len(rows) == 9' 'nine supported-manager state rows (Linux providers)'
 pyassert "all(r['id'] == '' for r in rows)" 'all no-manager rows are state-only'
-pyassert "{r['manager'] for r in rows} == {'apt','dnf','pacman','pkg','flatpak','snap','brew'}" 'every supported manager is represented'
+pyassert "{r['manager'] for r in rows} == {'apt','apk','dnf','pacman','pkg','flatpak','snap','nix','brew'}" 'every supported manager is represented'
 pyassert "all(r['manager_available'] is False for r in rows)" 'undetected managers are explicitly unavailable'
 pyassert "rows[0]['id'] == '' and rows[0]['name'] == '' and rows[0]['version'] == '' and rows[0]['available_version'] == ''" 'state-only row has empty id/name/version/available_version'
 pyassert "rows[0]['pm_available'] is False and rows[0]['is_upgradable'] is False" 'state-only row: pm_available=false, is_upgradable=false'
@@ -907,7 +1102,7 @@ else
   bad 'both services stopped+killed'
 fi
 
-echo '== 12. dnf + pkg rows (beta managers) =='
+echo '== 12. dnf + pkg rows (GA providers) =='
 new_sandbox c12
 mk_rpm; mk_dnf; mk_pkg
 run_collector
@@ -1399,7 +1594,7 @@ apt_set
 run_collector --no-cache
 pyassert "any(r['manager'] == 'apt' and r['id'] and r['manager_available'] is True and r['manager_version'] == '2.7.14' and r['manager_error'] == '' for r in rows)" 'apt package rows carry complete manager state'
 pyassert "not any(r['manager'] == 'apt' and r['id'] == '' for r in rows)" 'no redundant apt state row beside package rows'
-pyassert "all(any(r['manager'] == m for r in rows) for m in ('apt','dnf','pacman','pkg','flatpak','snap','brew'))" 'complete scan represents every supported provider'
+pyassert "all(any(r['manager'] == m for r in rows) for m in ('apt','apk','dnf','pacman','pkg','flatpak','snap','nix','brew'))" 'complete scan represents every supported provider'
 # Removing the provider is different from a transient failure: a clean sweep
 # must explicitly mark it unavailable.
 rm -f "$BIN/dpkg" "$BIN/dpkg-query" "$BIN/apt" "$BIN/apt-mark" "$BIN/apt-get" "$BIN/apt-cache"
@@ -1671,7 +1866,7 @@ run_collector --no-cache
 pyassert "all(any(r['id'] == x for r in rows) for x in ('name+test','name:test','name~test','name@test','@scope/pkg','@scope.name/pkg.name','.pkg'))" 'collector emits every valid special/scoped package ID'
 pyassert "not any(r['id'] in ('@@scope/package','@scope/@package','@scope','../bad') for r in rows)" 'collector omits every unsafe package ID row'
 pyassert "any(r['manager'] == 'brew' and 'unsafe package id' in r['manager_error'] for r in rows)" 'unsafe collector ID makes provider state explicitly ambiguous'
-pyassert "not any(r['manager'] in ('apt','dnf','pacman','pkg','flatpak','snap') for r in rows)" 'ambiguous collector scan does not claim other providers absent'
+pyassert "not any(r['manager'] in ('apt','apk','dnf','pacman','pkg','flatpak','snap','nix') for r in rows)" 'ambiguous collector scan does not claim other providers absent'
 if [ ! -e "$CACHE/last-scan.json" ]; then ok 'collector scan with unsafe IDs is not cached'; else bad 'unsafe collector scan was cached'; fi
 
 new_sandbox c42cache
@@ -1844,6 +2039,303 @@ mk_pkg
 printf 'somethings\n' >"$SB/policy.txt"
 run_runner -Mode UpgradeAll -Manager pkg -UpgradePolicyFile "$SB/policy.txt"
 if [ $RC -eq 0 ] || ! called 'pkg upgrade -y'; then ok 'blacklist: pkg never upgrades when the exclusion cannot be enforced'; else bad "blacklist pkg: $OUT (rc=$RC)"; fi
+
+echo '== 45. nix flakes: rows, versions from store paths, source =='
+new_sandbox c45
+mk_nix_flakes
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert "any(r['id'] == 'hello' and r['manager'] == 'nix' and r['name'] == 'hello' and r['version'] == '2.12.1' and r['available_version'] == '2.12.2' and r['is_upgradable'] is True and r['source'] == 'nixpkgs' and r['scope'] == 'machine' for r in rows)" 'nix flakes row: store-derived versions, pending upgrade, nixpkgs source'
+pyassert "any(r['id'] == 'ripgrep' and r['version'] == '14.1.0' and r['is_upgradable'] is False and r['available_version'] == '' and r['source'] == 'flake' for r in rows)" 'non-nixpkgs flake keeps source=flake and stays not upgradable'
+pyassert "all(r['manager_available'] is True and r['manager_version'] == '2.18.1' and r['manager_error'] == '' for r in rows if r['manager'] == 'nix')" 'nix rows carry complete manager state'
+pyassert "not any(r['manager'] == 'nix' and r['id'] == '' for r in rows)" 'no redundant nix state row beside package rows'
+pyassert "rows[0]['pm_version'] == '2.18.1' and rows[0]['pm_available'] is True" 'nix is the primary manager when it is the only one'
+pyassert "all(r['is_upgradable'] is False for r in rows if r['id'] in ('firefox',) or r['manager'] != 'nix')" 'no other provider claims a nix pending upgrade'
+if called 'nix profile list --json'; then ok 'installed set comes from nix profile list --json'; else bad 'nix profile list --json was used'; fi
+if [ "$(grep -c '^nix profile upgrade' "$STATE/calls.log" 2>/dev/null)" -eq 1 ]; then ok 'pending upgrades cost exactly one dry run'; else bad "dry run count $(grep -c '^nix profile upgrade' "$STATE/calls.log" 2>/dev/null)"; fi
+if called 'nix profile upgrade --all --dry-run'; then ok 'the dry run is the --all form first'; else bad 'nix profile upgrade --all --dry-run was used'; fi
+if [ -s "$CACHE/last-scan.json" ]; then ok 'a complete nix scan is cached'; else bad 'a complete nix scan was not cached'; fi
+if ! grep -q 'runuser' "$STATE/calls.log" 2>/dev/null; then ok 'no nix call is delegated through runuser (nix read-only, no root)'; else bad 'nix invoked through runuser'; fi
+
+echo '== 46. nix without python3: text profile list fallback =='
+new_sandbox c46
+mk_nix_flakes
+rm -f "$BIN/python3"
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'collector exits 0 without python3'; else bad "collector exit $RC without python3"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON (manual escaping)'; else bad 'output is single-line JSON (manual escaping)'; fi
+pyassert "any(r['id'] == 'hello' and r['version'] == '2.12.1' and r['available_version'] == '2.12.2' and r['is_upgradable'] is True for r in rows)" 'text listing yields the same rows as the JSON one'
+pyassert "any(r['id'] == 'ripgrep' and r['version'] == '14.1.0' for r in rows)" 'every element of the text listing is parsed'
+if ! called 'nix profile list --json'; then ok 'the JSON listing is skipped without python3'; else bad 'JSON listing attempted without python3'; fi
+
+echo '== 47. nix classic CLI (nix-env): rows, python3 name, upgrade detection =='
+new_sandbox c47
+mk_nix_classic
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+pyassert "any(r['id'] == 'hello' and r['manager'] == 'nix' and r['version'] == '2.12.1' and r['available_version'] == '2.12.2' and r['is_upgradable'] is True and r['source'] == 'nix-env' for r in rows)" 'classic row with a store-derived pending version'
+pyassert "any(r['id'] == 'python3' and r['version'] == '3.12.2' and r['is_upgradable'] is False for r in rows)" 'name/version split keeps python3 (first hyphen before a digit)'
+if called 'nix-env -u --dry-run'; then ok 'classic mode uses nix-env -u --dry-run'; else bad 'nix-env -u --dry-run was used'; fi
+if ! called 'nix profile'; then ok 'the flakes CLI is not touched when it is absent'; else bad 'flakes CLI used although absent'; fi
+
+echo '== 48. nix profile list --json: elements as a list (alternate shape) =='
+new_sandbox c48
+mk_nix_list_shape
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+pyassert "any(r['id'] == 'hello' and r['version'] == '2.12.1' and r['manager'] == 'nix' for r in rows)" 'both documented elements shapes are parsed'
+
+echo '== 49. nix present but failing: honest manager_error, no invented version =='
+new_sandbox c49
+mk_nix_failing
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'the scan still exits 0'; else bad "failing nix exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert "len(rows) == 1 and rows[0]['id'] == '' and rows[0]['manager'] == 'nix' and rows[0]['manager_available'] is True and 'nix profile list failed' in rows[0]['manager_error']" 'a broken nix keeps detected state plus the real error'
+pyassert "not any(r['is_upgradable'] for r in rows)" 'no available version is invented when nix cannot answer'
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'a failing nix scan is not cached'; else bad 'a failing nix scan was cached'; fi
+
+echo '== 50. nix absent: unavailable state row, the scan stays clean =='
+new_sandbox c50
+apt_set
+run_collector --no-cache
+pyassert "any(r['manager'] == 'nix' and r['id'] == '' and r['manager_available'] is False and r['manager_error'] == '' for r in rows)" 'absent nix is explicitly unavailable without an error'
+pyassert "rows[0]['error'] == ''" 'a missing nix never turns the scan into an error'
+
+echo '== 51. runner nix: install, upgrade, uninstall, reinstall, upgrade-all =='
+new_sandbox c51
+mk_nix_flakes
+run_runner -Mode Install -PackageId firefox -Manager nix
+if [ $RC -eq 0 ] && contains 'SUCCESS: nix Install firefox'; then ok 'nix Install exits 0 with the runner summary'; else bad "nix Install: $OUT (rc=$RC)"; fi
+if called 'nix profile install nixpkgs#firefox'; then ok 'install uses nix profile install nixpkgs#<attr>'; else bad 'install did not use nix profile install'; fi
+run_runner -Mode Upgrade -PackageId hello -Manager nix
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'nix Upgrade of a pending package exits 0'; else bad "nix Upgrade: $OUT (rc=$RC)"; fi
+if called_exact 'nix profile upgrade hello'; then ok 'upgrade names the profile element'; else bad 'upgrade did not name the element'; fi
+run_runner -Mode Upgrade -PackageId ripgrep -Manager nix
+if [ "$OUT" = 'ALREADY-SATISFIED: ripgrep' ]; then ok 'an up-to-date nix package is ALREADY-SATISFIED'; else bad "nix idempotent upgrade: $OUT"; fi
+if ! called_exact 'nix profile upgrade ripgrep'; then ok 'no upgrade runs for an up-to-date nix package'; else bad 'nix upgraded an up-to-date package'; fi
+run_runner -Mode Uninstall -PackageId hello -Manager nix
+if [ $RC -eq 0 ] && called 'nix profile remove hello'; then ok 'uninstall uses nix profile remove <name>'; else bad "nix Uninstall: $OUT (rc=$RC)"; fi
+run_runner -Mode Uninstall -PackageId nosuchpkg -Manager nix
+if [ "$OUT" = 'ALREADY-ABSENT: nosuchpkg' ]; then ok 'uninstall of an absent nix package is ALREADY-ABSENT'; else bad "nix Uninstall absent: $OUT"; fi
+run_runner -Mode Reinstall -PackageId hello -Manager nix
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'reinstall re-realises the package (no nix reinstall verb)'; else bad "nix Reinstall: $OUT (rc=$RC)"; fi
+run_runner -Mode UpgradeAll -Manager nix
+if [ $RC -eq 0 ] && contains 'SUCCESS: nix UpgradeAll'; then ok 'nix UpgradeAll exits 0'; else bad "nix UpgradeAll: $OUT (rc=$RC)"; fi
+if called_exact 'nix profile upgrade --all'; then ok 'UpgradeAll without a blacklist uses profile upgrade --all'; else bad 'nix UpgradeAll did not use --all'; fi
+
+echo '== 52. runner nix: classic CLI fallback (nix-env) =='
+new_sandbox c52
+mk_nix_classic
+run_runner -Mode Install -PackageId firefox -Manager nix
+if [ $RC -eq 0 ] && called 'nix-env -iA nixpkgs.firefox'; then ok 'install falls back to nix-env -iA nixpkgs.<attr>'; else bad "nix classic install: $OUT (rc=$RC)"; fi
+run_runner -Mode Upgrade -PackageId hello -Manager nix
+if [ $RC -eq 0 ] && called_exact 'nix-env -u hello'; then ok 'upgrade falls back to nix-env -u <name>'; else bad "nix classic upgrade: $OUT (rc=$RC)"; fi
+run_runner -Mode Uninstall -PackageId hello -Manager nix
+if [ $RC -eq 0 ] && called 'nix-env -e hello'; then ok 'uninstall falls back to nix-env -e <name>'; else bad "nix classic uninstall: $OUT (rc=$RC)"; fi
+run_runner -Mode UpgradeAll -Manager nix
+if [ $RC -eq 0 ] && called_exact 'nix-env -u'; then ok 'UpgradeAll falls back to nix-env -u'; else bad "nix classic UpgradeAll: $OUT (rc=$RC)"; fi
+
+echo '== 53. runner nix: unusable or absent nix never reports success =='
+new_sandbox c53
+mk_nix_failing
+run_runner -Mode Install -PackageId firefox -Manager nix
+if [ $RC -eq 1 ] && contains 'FAILURE'; then ok 'a failing nix install exits 1'; else bad "failing nix install: $OUT (rc=$RC)"; fi
+if ! contains 'SUCCESS'; then ok 'a failing nix install never claims SUCCESS'; else bad 'failing nix install claimed SUCCESS'; fi
+new_sandbox c53b
+run_runner -Mode Install -PackageId firefox -Manager nix
+if [ $RC -eq 2 ]; then ok '-Manager nix without nix installed exits 2'; else bad "-Manager nix without nix: $OUT (rc=$RC)"; fi
+
+echo '== 54. runner nix: UpgradeAll blacklist names only the allowed packages =='
+new_sandbox c54
+mk_nix_flakes
+printf 'hello\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager nix -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'blacklist: nix UpgradeAll succeeds'; else bad "blacklist nix: $OUT (rc=$RC)"; fi
+if called_exact 'nix profile upgrade ripgrep'; then ok 'blacklist: only the non-blacklisted package is named'; else bad 'blacklist: the allowed package was not upgraded'; fi
+if ! called_exact 'nix profile upgrade hello'; then ok 'blacklist: the blacklisted package is never named'; else bad 'blacklist: the blacklisted package was upgraded'; fi
+if ! called_exact 'nix profile upgrade --all'; then ok 'blacklist: --all is never used while a blacklist exists'; else bad 'blacklist: --all upgraded everything'; fi
+if ! grep -q 'nix profile pin\|nix-env --pin' "$STATE/calls.log" 2>/dev/null; then ok 'blacklist: no machine-visible lock is applied (nothing to release)'; else bad 'blacklist: an unexpected nix lock was applied'; fi
+new_sandbox c54all
+mk_nix_flakes
+printf 'hello\nripgrep\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager nix -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'blacklist: all-blacklisted UpgradeAll succeeds without work'; else bad "blacklist all: $OUT (rc=$RC)"; fi
+if ! called_exact 'nix profile upgrade hello' && ! called_exact 'nix profile upgrade ripgrep' && ! called_exact 'nix profile upgrade --all'; then ok 'blacklist: nothing is upgraded when everything is blacklisted'; else bad 'blacklist: something was upgraded although everything is blacklisted'; fi
+new_sandbox c54fail
+mk_nix_failing
+printf 'hello\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager nix -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 1 ] && contains 'FAILURE'; then ok 'blacklist: an unreadable nix inventory refuses the upgrade'; else bad "blacklist nix failure: $OUT (rc=$RC)"; fi
+if ! called_exact 'nix profile upgrade hello' && ! called_exact 'nix profile upgrade --all'; then ok 'blacklist: no upgrade runs when the blacklist cannot be enforced'; else bad 'blacklist: an upgrade ran without enforcement'; fi
+
+echo '== 55. dnf operations: install, upgrade, upgrade-all, blacklist =='
+new_sandbox c55
+mk_rpm; mk_dnf
+run_runner -Mode Install -PackageId firefox -Manager dnf
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'dnf Install exits 0'; else bad "dnf Install: $OUT (rc=$RC)"; fi
+if called 'dnf -y install firefox'; then ok 'dnf Install runs dnf -y install <id>'; else bad 'dnf Install command wrong'; fi
+run_runner -Mode Upgrade -PackageId firefox -Manager dnf
+if [ $RC -eq 0 ] && called 'dnf -y upgrade firefox'; then ok 'dnf Upgrade runs dnf -y upgrade <id>'; else bad "dnf Upgrade: $OUT (rc=$RC)"; fi
+run_runner -Mode UpgradeAll -Manager dnf
+if [ $RC -eq 0 ] && called 'dnf -y upgrade'; then ok 'dnf UpgradeAll runs dnf -y upgrade'; else bad "dnf UpgradeAll: $OUT (rc=$RC)"; fi
+new_sandbox c55lock
+mk_rpm; mk_dnf
+fake dnf <<'EOF'
+#!/bin/bash
+echo "dnf $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "4.18.1"; exit 0 ;;
+  -q)
+    case "$2" in
+      check-update) printf 'firefox.x86_64 127.0-1.fc40 updates\n'; exit 100 ;;
+      versionlock)
+        case "$3" in
+          list) exit 0 ;;
+          add) echo "Adding versionlock on: $4"; exit 0 ;;
+          delete) echo "Removing versionlock on: $4"; exit 0 ;;
+        esac
+        exit 0
+        ;;
+    esac
+    exit 0
+    ;;
+  -y) exit 0 ;;
+esac
+exit 0
+EOF
+printf 'firefox\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager dnf -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ]; then ok 'blacklist: dnf UpgradeAll with versionlock succeeds'; else bad "blacklist dnf: $OUT (rc=$RC)"; fi
+if called 'dnf -q versionlock add firefox'; then ok 'blacklist: dnf versionlocks the excluded package'; else bad 'blacklist: dnf versionlock add missing'; fi
+if called 'dnf -q versionlock delete firefox'; then ok 'blacklist: the versionlock is released afterwards'; else bad 'blacklist: the dnf versionlock was left behind'; fi
+if called 'dnf -y upgrade'; then ok 'blacklist: the dnf upgrade still runs'; else bad 'blacklist: the dnf upgrade was skipped'; fi
+new_sandbox c55nolock
+mk_rpm
+fake dnf <<'EOF'
+#!/bin/bash
+echo "dnf $*" >> "$FAKE_STATE/calls.log"
+case "$1" in
+  --version) echo "4.18.1"; exit 0 ;;
+  -q)
+    case "$2" in
+      check-update) printf 'firefox.x86_64 127.0-1.fc40 updates\n'; exit 100 ;;
+      versionlock) echo "No such command: versionlock" >&2; exit 1 ;;
+    esac
+    exit 0
+    ;;
+  -y) exit 0 ;;
+esac
+exit 0
+EOF
+printf 'firefox\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager dnf -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 1 ] && contains 'FAILURE'; then ok 'blacklist: a missing dnf versionlock plugin refuses the upgrade'; else bad "blacklist dnf nolock: $OUT (rc=$RC)"; fi
+if ! called 'dnf -y upgrade'; then ok 'blacklist: nothing is upgraded without the versionlock plugin'; else bad 'blacklist: dnf upgraded without its exclusion mechanism'; fi
+
+echo '== 56. pkg operations: install, upgrade-all =='
+new_sandbox c56
+mk_pkg
+run_runner -Mode Install -PackageId pkgapp -Manager pkg
+if [ $RC -eq 0 ] && called 'pkg install -y pkgapp'; then ok 'pkg Install runs pkg install -y <id> (upgrades in place)'; else bad "pkg Install: $OUT (rc=$RC)"; fi
+run_runner -Mode Upgrade -PackageId pkgapp -Manager pkg
+if [ $RC -eq 0 ] && called 'pkg install -y pkgapp'; then ok 'pkg Upgrade uses the same install-in-place verb'; else bad "pkg Upgrade: $OUT (rc=$RC)"; fi
+run_runner -Mode UpgradeAll -Manager pkg
+if [ $RC -eq 0 ] && called 'pkg upgrade -y'; then ok 'pkg UpgradeAll runs pkg upgrade -y'; else bad "pkg UpgradeAll: $OUT (rc=$RC)"; fi
+
+echo '== 57. apk rows: installed list, pending upgrades, empty scope =='
+new_sandbox c57
+mk_apk
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'collector exits 0'; else bad "collector exit $RC"; fi
+if is_single_line_json "$OUT"; then ok 'output is single-line JSON'; else bad 'output is single-line JSON'; fi
+pyassert "any(r['id'] == 'musl' and r['manager'] == 'apk' and r['version'] == '1.2.4-r0' and r['available_version'] == '1.2.4-r1' and r['is_upgradable'] is True for r in rows)" 'apk row with pending repository version'
+pyassert "any(r['id'] == 'busybox' and r['version'] == '1.36.1-r5' and r['available_version'] == '1.36.1-r6' and r['is_upgradable'] is True for r in rows)" 'second apk pending upgrade parsed'
+pyassert "any(r['id'] == 'alpine-baselayout' and r['version'] == '3.4.3-r1' and r['is_upgradable'] is False and r['available_version'] == '' for r in rows)" 'apk package without a newer version is not upgradable'
+pyassert "all(r['scope'] == '' for r in rows if r['manager'] == 'apk')" 'apk rows carry an empty scope (no machine/user distinction)'
+pyassert "all(r['source'] == 'apk' for r in rows if r['manager'] == 'apk')" 'apk rows use source=apk'
+pyassert "rows[0]['manager_version'] == '2.14.0' and rows[0]['manager_available'] is True and rows[0]['manager_error'] == ''" 'apk version reported without trailing punctuation, no error'
+if called 'apk list --installed'; then ok 'installed set comes from apk list --installed'; else bad 'apk list --installed was used'; fi
+if called "apk version -l <"; then ok 'pending upgrades come from apk version -l <'; else bad 'apk version -l < was used'; fi
+if ! called 'apk update'; then ok 'the scan never runs apk update (no cache write, no root)'; else bad 'the scan ran apk update'; fi
+
+echo '== 58. apk fallback for apk-tools < 2.11 (apk info -v) =='
+new_sandbox c58
+mk_apk_old
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'collector exits 0 with the old CLI'; else bad "collector exit $RC"; fi
+pyassert "any(r['id'] == 'musl' and r['version'] == '1.1.24-r2' and r['available_version'] == '1.1.24-r3' and r['is_upgradable'] is True for r in rows)" 'apk info -v fallback still reports installed versions and upgrades'
+pyassert "any(r['id'] == 'alpine-baselayout' and r['version'] == '3.2.0-r0' for r in rows)" 'fallback lists every installed package'
+if called 'apk info -v'; then ok 'the fallback ran apk info -v'; else bad 'apk info -v fallback missing'; fi
+
+echo '== 59. apk index missing: honest manager_error, never an invented version =='
+new_sandbox c59
+mk_apk
+touch "$STATE/apk-no-index"
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'collector exits 0 without an index'; else bad "collector exit $RC"; fi
+pyassert "any(r['manager'] == 'apk' and 'package index missing' in r['manager_error'] for r in rows)" 'a missing apk index is reported instead of pretending up-to-date'
+pyassert "all(r['is_upgradable'] is False for r in rows if r['manager'] == 'apk')" 'no available version is invented without an index'
+if [ ! -e "$CACHE/last-scan.json" ]; then ok 'the index-less scan is not cached'; else bad 'the index-less scan was cached'; fi
+
+echo '== 60. apk absent / failing: state rows, never a scan error =='
+new_sandbox c60
+run_collector --no-cache
+pyassert "any(r['manager'] == 'apk' and r['id'] == '' and r['manager_available'] is False and r['manager_error'] == '' for r in rows)" 'absent apk is explicitly unavailable without an error'
+new_sandbox c60b
+mk_apk
+touch "$STATE/apk-fail"
+run_collector --no-cache
+if [ $RC -eq 0 ]; then ok 'a failing apk still exits 0'; else bad "failing apk exit $RC"; fi
+pyassert "any(r['manager'] == 'apk' and r['manager_available'] is True and 'apk version' in r['manager_error'] for r in rows)" 'a failing apk keeps the real error on its state row'
+pyassert "not any(r['is_upgradable'] for r in rows if r['manager'] == 'apk')" 'a failing apk invents no upgrade'
+
+echo '== 61. runner apk: install, upgrade, uninstall, reinstall, upgrade-all =='
+new_sandbox c61
+mk_apk
+run_runner -Mode Install -PackageId musl -Manager apk
+if [ $RC -eq 0 ] && contains 'SUCCESS: apk Install musl'; then ok 'apk Install exits 0 with the runner summary'; else bad "apk Install: $OUT (rc=$RC)"; fi
+if called 'apk add --no-interactive --no-progress musl'; then ok 'install uses apk add --no-interactive --no-progress'; else bad 'apk install command wrong'; fi
+run_runner -Mode Upgrade -PackageId musl -Manager apk
+if [ $RC -eq 0 ] && called 'apk add --upgrade --no-interactive --no-progress musl'; then ok 'upgrade names the package with --upgrade'; else bad "apk Upgrade: $OUT (rc=$RC)"; fi
+run_runner -Mode Uninstall -PackageId musl -Manager apk
+if [ $RC -eq 0 ] && called 'apk del --no-progress musl'; then ok 'uninstall uses apk del'; else bad "apk Uninstall: $OUT (rc=$RC)"; fi
+run_runner -Mode Uninstall -PackageId absentpkg -Manager apk
+if [ "$OUT" = 'ALREADY-ABSENT: absentpkg' ]; then ok 'uninstall of an absent apk package is ALREADY-ABSENT'; else bad "apk absent uninstall: $OUT"; fi
+run_runner -Mode Reinstall -PackageId musl -Manager apk
+if [ $RC -eq 0 ] && called 'apk fix musl'; then ok 'reinstall uses apk fix (no reinstall verb)'; else bad "apk Reinstall: $OUT (rc=$RC)"; fi
+run_runner -Mode UpgradeAll -Manager apk
+if [ $RC -eq 0 ] && called 'apk upgrade --available --no-interactive --no-progress'; then ok 'UpgradeAll uses apk upgrade --available'; else bad "apk UpgradeAll: $OUT (rc=$RC)"; fi
+new_sandbox c61b
+mk_apk
+touch "$STATE/apk-add-fail"
+run_runner -Mode Install -PackageId musl -Manager apk
+if [ $RC -eq 1 ] && contains 'FAILURE'; then ok 'a failing apk install exits 1'; else bad "failing apk install: $OUT (rc=$RC)"; fi
+if ! contains 'SUCCESS'; then ok 'a failing apk install never claims SUCCESS'; else bad 'failing apk install claimed SUCCESS'; fi
+
+echo '== 62. runner apk: UpgradeAll honours the blacklist by naming packages =='
+new_sandbox c62
+mk_apk
+printf 'musl\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager apk -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'blacklist: apk UpgradeAll succeeds'; else bad "blacklist apk: $OUT (rc=$RC)"; fi
+if called 'apk add --upgrade --no-interactive --no-progress busybox'; then ok 'blacklist: only the non-blacklisted upgradable package is named'; else bad 'blacklist: the allowed apk package was not upgraded'; fi
+if ! called 'apk upgrade --available'; then ok 'blacklist: --available is never used while a blacklist exists'; else bad 'blacklist: apk upgraded everything'; fi
+if ! called 'apk add --upgrade --no-interactive --no-progress musl'; then ok 'blacklist: the blacklisted apk package is never named'; else bad 'blacklist: the blacklisted apk package was upgraded'; fi
+new_sandbox c62all
+mk_apk
+printf 'musl\nbusybox\n' >"$SB/policy.txt"
+run_runner -Mode UpgradeAll -Manager apk -UpgradePolicyFile "$SB/policy.txt"
+if [ $RC -eq 0 ] && contains 'SUCCESS'; then ok 'blacklist: all-blacklisted apk UpgradeAll succeeds without work'; else bad "blacklist all apk: $OUT (rc=$RC)"; fi
+if ! called 'apk upgrade --available' && ! called 'apk add --upgrade'; then ok 'blacklist: nothing is upgraded when everything is blacklisted'; else bad 'blacklist: apk upgraded although everything is blacklisted'; fi
+
+echo '== 63. the Linux runner rejects Windows-only providers =='
+new_sandbox c63
+mk_apk
+run_runner -Mode Install -PackageId musl -Manager choco
+if [ $RC -eq 1 ]; then ok 'the Linux runner rejects -Manager choco'; else bad "Linux runner accepted -Manager choco (rc=$RC)"; fi
+if contains 'invalid -Manager'; then ok 'the rejection names the valid managers'; else bad 'no invalid -Manager diagnosis'; fi
 
 # ----------------------------------------------- quick scan script contract
 # The scan script must always say something: the deployment engine reports a
