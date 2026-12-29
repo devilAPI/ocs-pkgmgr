@@ -2,7 +2,11 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $path = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-collector.ps1'
 $source = Get-Content -LiteralPath $path -Raw
-$start = $source.IndexOf('function Get-WingetListProbe')
+# The slice starts at Resolve-NoTableMeaning so the helpers Invoke-WingetScan
+# calls (table-header meaning, source-agreement probe) come along; starting at
+# Get-WingetListProbe silently dropped them and the scan could not run.
+$start = $source.IndexOf('function Resolve-NoTableMeaning')
+if ($start -lt 0) { $start = $source.IndexOf('function Get-WingetListProbe') }
 if ($start -lt 0) { $start = $source.IndexOf('function Invoke-WingetScan') }
 $end = $source.IndexOf('function Test-CachePayload', $start)
 if ($start -lt 0 -or $end -le $start) { throw 'Invoke-WingetScan not found' }
@@ -16,6 +20,9 @@ function Assert-That([bool]$Condition, [string]$Name) {
 }
 function Get-WingetVersion { return '1.0-test' }
 function Write-Log { param([string]$Message, [string]$Level = 'Info') }
+# Invoke-WingetScan probes the source agreements; the probe lives outside the
+# sliced region, so stub it here (a real scan only needs the yes/no answer).
+function Confirm-WingetSourceAgreements { return $true }
 # Stubs for the locale-independent table detection the scan now relies on.
 # The converters publish these script-scope flags; a stub must do the same or
 # Invoke-WingetScan cannot tell "empty table" from "unparsed output".

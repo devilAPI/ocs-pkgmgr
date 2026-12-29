@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/OCS%20Inventory-3.x-blue" alt="OCS v3"></a>
   <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/type-v3%20extension-informational" alt="v3 extension"></a>
-  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-2013%20checks-success" alt="tests"></a>
+  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-2258%20checks-success" alt="tests"></a>
   <a href="https://github.com/devilAPI/ocs-pkgmgr/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="license"></a>
 </p>
 
@@ -371,25 +371,27 @@ updates): [`docs/DEPLOY.md`](docs/DEPLOY.md) — full usage documentation:
 ## Tests
 
 ```bash
-bash tests/test-pkgmgr-linux.sh       # provider scripts     (464 checks)
-bash tests/test-pkgmgr-macos.sh       # brew/macOS scripts   (312 checks)
-bash tests/test-pkgmgr-repos.sh       # repo registration    (239 checks)
+bash tests/test-pkgmgr-linux.sh       # provider scripts     (607 checks)
+bash tests/test-pkgmgr-macos.sh       # brew/macOS scripts   (331 checks)
+bash tests/test-pkgmgr-repos.sh       # repo registration    (204 checks)
 bash tests/test-pkgmgr-install.sh     # install.sh           (110 checks)
-python3 tests/test-pkgmgr-rollout.py  # rollout bundle       (167 checks)
-node tests/test-frontend-fixes.mjs    # frontend regressions ( 43 checks)
-pwsh -NoProfile -File tests/test-pkgmgr-win.ps1          # winget runner (268 checks)
-pwsh -NoProfile -File tests/test-pkgmgr-win-brew.ps1     # fake-WSL brew  (216 checks)
+python3 tests/test-pkgmgr-rollout.py  # rollout bundle       (154 checks)
+node tests/test-frontend-fixes.mjs    # frontend regressions ( 71 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win.ps1          # winget runner (394 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-brew.ps1     # fake-WSL brew  (227 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-choco.ps1    # fake choco.exe (130 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win-bootstrap.ps1 # Windows ACLs  ( 10 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win-encoding.ps1  # UTF-8/UTF-16  ( 15 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win-scope.ps1     # scope fallback (  5 checks)
-# backend (PostgreSQL, against a running OCS server, 148 tests):
+# backend (PostgreSQL, against a running OCS server, 234 tests):
 python -m pytest extensions/pkgmgr -q
 ```
 
-The current integrated state passes **1,997 checks** across these suites,
-plus the locale-key verification (`node tests/verify_locales.mjs`). All
-provider suites are fixture-based — no root, no VM, no live package manager
-needed (the backend suite runs against a PostgreSQL-backed OCS server).
+The current integrated state passes **2,258 checks** across these suites,
+plus the locale-key verification (`node tests/verify_locales.mjs`) and the
+234 backend tests. All provider suites are fixture-based — no root, no VM, no
+live package manager needed (the backend suite runs against a
+PostgreSQL-backed OCS server).
 
 ## Repository layout
 
