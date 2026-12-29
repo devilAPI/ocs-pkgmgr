@@ -98,6 +98,18 @@
 				}
 			}
 
+			// own tab on the asset detail page (mechanism lives in
+			// lib/detailTab.js). Installed BEFORE the slot registration and as
+			// early as possible: the axios interceptors must be in the request
+			// chain before the Detail page fetches categories/, otherwise the
+			// synthetic tab never appears for the first asset the user opens.
+			try {
+				const tabMod = await api.importModule("/extensions/pkgmgr/lib/detailTab.js")
+				tabMod.installDetailTab(api)
+			} catch (e) {
+				console.warn("[pkgmgr] detail tab registration failed; continuing", e)
+			}
+
 			// Machine detail page section. The platform has no extension slot for
 			// whole tabs on the asset detail page, so the tab is built without
 			// touching core: we inject a synthetic "Package managers" category
@@ -115,14 +127,6 @@
 				})
 			} catch (e) {
 				console.warn("[pkgmgr] asset slot registration failed; continuing", e)
-			}
-
-			// own tab on the asset detail page (mechanism lives in lib/detailTab.js)
-			try {
-				const tabMod = await api.importModule("/extensions/pkgmgr/lib/detailTab.js")
-				tabMod.installDetailTab(api)
-			} catch (e) {
-				console.warn("[pkgmgr] detail tab registration failed; continuing", e)
 			}
 
 			// NOTE: a bulk action on machine lists is not possible: the core

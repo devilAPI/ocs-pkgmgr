@@ -99,21 +99,35 @@ resolves it at build time, so runtime wrapping is not possible either.
 
 **Chosen mechanism (no core patch, extension-contained):**
 
-- `plugin.js` wraps `api.http.get` once and appends a synthetic, client-side
-  category `{ id: 9000, name: "Package managers", is_protected: true,
-  inventory_sections: [] }` to the `categories/` response — only when the
-  request comes from the Detail route (`/inventory/<type>/<id>`, param
-  `expand=inventory_sections`). Every other consumer (category config page,
-  Section/Category modals, template editor) keeps seeing the real list.
+- `lib/detailTab.js` installs a **request/response interceptor pair** on the
+  shared axios client (it never replaces or wraps `api.http.get`, so it
+  composes with the other suite extensions) and appends a synthetic,
+  client-side category `{ id: 9000, name: "Package managers",
+  is_protected: true, inventory_sections: [] }` to the `categories/` response
+  — only when the request comes from the Detail route
+  (`/inventory/<type>/<id>`, param `expand=inventory_sections`), only after
+  the `asset/bases/<id>/` response for the same asset was recorded, and only
+  while the route still shows that asset. Every other consumer (category
+  config page, Section/Category modals, template editor) keeps seeing the real
+  list.
+- The response is **cloned** before the category is added: a new response
+  object, a new `data` object and a new `results` array are returned, so
+  cached or shared payloads are never mutated.
+- Injection fails closed: users without both `pkgmgr_*` view permissions get
+  no tab (`hasPermissions` fast path + authoritative `myaccount/` recheck),
+  and a `categories/` response that arrives before the base response waits for
+  it at most `BASE_WAIT_MS` (5 s) instead of losing the tab.
 - `is_protected: true` makes the Detail page's category filter keep the tab
   visible for every asset; empty `inventory_sections` make core render its
-  "no inventory" fallback inside the pane, which a tiny injected CSS rule
-  hides (`.pkgmgr-ext-pane > *:not(.pkgmgr-ext-mount)`).
-- `PkgAssetSlot` (still mounted through the afterAccountInfo slot) locates the
-  generated tab's pane via the nav pill's `aria-controls` and `Teleport`s its
-  UI into it. If the pane can't be found (older core, renamed title, race),
-  the teleport stays disabled and the UI renders inline as before — the old
-  behavior is the fallback.
+  "no inventory" fallback inside the pane, which an injected CSS rule keyed on
+  the `data-pkgmgr-pane` attribute hides (`lib/detailTab.js`).
+- `PkgAssetSlot` (still mounted through the afterAccountInfo slot) identifies
+  the generated tab **fail-closed** (`lib/assetTab.js`: the exact category
+  name must appear exactly once in `#detail .nav-pills .nav-link` and its pane
+  must exist) and `Teleport`s its UI into that pane. There is no DOM polling:
+  the interceptor notifies through `onDetailTabEvent`, and a MutationObserver
+  covers the remaining DOM updates. Without a uniquely identified pane nothing
+  is marked, hidden, loaded or rendered.
 - Tab title is localizable through the same key core uses,
   `category.Package managers` (en/fr/de merged by the extension).
 
@@ -122,6 +136,10 @@ teleports and survives tab switches and machine-to-machine navigation, the
 job modal opens from inside the tab, machines without pkgmgr data show an
 info message, and the synthetic category does not leak to the category
 configuration page or any other consumer.
+
+The interceptor + fail-closed identification pattern is shared with the
+winupdate extension (`lib/detailTab.js`, `lib/assetTab.js`), and the request
+layer (`lib/request.js`) is kept identical across the suite extensions.
 
 ---
 

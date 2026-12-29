@@ -4,12 +4,26 @@
 // The platform has no extension slot for whole tabs on the asset detail page
 // (see docs/FINDINGS.md), so the tab is built without touching core:
 // lib/detailTab.js injects a synthetic "Package managers" category into the
-// categories/ response for the Detail page; core then renders a real b-tab
-// for it. This component is still mounted through the
-// inventory.asset.detail.afterAccountInfo slot (inside category 1), locates
-// the generated tab pane via the nav pill's aria-controls, and teleports its
-// UI there. If anything goes wrong (pane not found, old core), the teleport
-// stays disabled and the UI renders inline as before.
+// categories/ response for the Detail page (axios interceptors, cloned
+// response); core then renders a real b-tab for it. This component is still
+// mounted through the inventory.asset.detail.afterAccountInfo slot (inside
+// category 1) and teleports its UI into that tab's pane. Vue and
+// bootstrap-vue retain ownership of all tab DOM and state.
+//
+// Fail-closed identification (lib/assetTab.js): the initial lookup matches the
+// exact injected category name within the asset's vertical tablist and
+// requires EXACTLY ONE match. On duplicates or ambiguity nothing is marked, no
+// hiding CSS class is added and no data is loaded. Only after unique
+// identification are the button/pane marked, the pane hidden via the
+// pkgmgr-ext-pane class, and the visible label replaced with the plugin's own
+// translation of "category.Package managers". Later lookups use the marker.
+//
+// The pane is found WITHOUT polling: the interceptor notifies through
+// onDetailTabEvent when the injection state changes, and a MutationObserver on
+// the detail container covers the remaining DOM updates. Data loading is gated
+// on BOTH the unique pane existing AND the interceptor having injected the
+// category for the current asset, so nothing is rendered or requested without
+// a pane.
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
@@ -18,7 +32,21 @@ export async function createComponent(api) {
 	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
 	const PkgJobModal = await JobModalMod.createComponent(api)
 
-	const CATEGORY_NAME = "Package managers"
+	const detailTab = await api.importModule("/extensions/pkgmgr/lib/detailTab.js")
+	const {
+		detailTabState,
+		injectionMatchesAsset,
+		onDetailTabEvent,
+		PKGMGR_DETAIL_CATEGORY_NAME,
+	} = detailTab
+	const { findMarkedTab, findUniqueCategoryTab, markCategoryTab, replaceTabLabel } =
+		await api.importModule("/extensions/pkgmgr/lib/assetTab.js")
+
+	// Display name of the synthetic tab: the plugin's own translation of the
+	// injected category name. This is the mechanism that was already shipped
+	// (en/fr/de carry "category.Package managers"); no new top-level key is
+	// added by the detail-tab rework.
+	const CATEGORY_NAME = PKGMGR_DETAIL_CATEGORY_NAME
 	// The slot renders both machine state and installed packages, so it
 	// requires the permissions of both endpoints it calls.
 	const SLOT_PERMS = ["pkgmgr_view_pkgmachinestate", "pkgmgr_view_pkginstalled"]
@@ -61,21 +89,16 @@ export async function createComponent(api) {
 		watch: {
 			assetId: {
 				immediate: true,
-				// re-locate the pane on every navigation: the Detail page may
-				// rebuild its tab tree, and a stale (detached) pane element
-				// would make the teleport render into a dead DOM node
+				// re-identify the pane on every navigation: the Detail page
+				// may rebuild its tab tree, and a stale (detached) pane
+				// element would make the teleport render into a dead DOM node
 				handler() {
-					this.paneEl = null
-					this.locateTries = 0
-					// Never show the previous machine while the new asset is
-					// loading (or when navigation clears assetId).
-					this.states = []
-					this.installed = []
-					this.upgradable = []
-					this.selectedManager = ""
-					this.locateTab()
-					this.load()
+					this.onAssetChange()
 				},
+			},
+			// re-apply the localized tab label after a locale switch
+			"$i18n.locale"() {
+				this.applyLabel()
 			},
 		},
 
@@ -100,11 +123,18 @@ export async function createComponent(api) {
 				upgradeManager: "",
 				closeProcesses: [],
 				// DOM element of our tab pane on the detail page (teleport
-				// target); null until found -> render inline as fallback.
+				// target) and of the tab button whose label we own; both
+				// stay null until fail-closed identification succeeded.
 				paneEl: null,
-				locateTimer: null,
-				locateTries: 0,
-				fallbackWarned: false,
+				buttonEl: null,
+				// last label this component applied (locale changes)
+				appliedLabel: null,
+				// asset id (string) for which data was already requested
+				loadedAssetId: null,
+				// false until mounted: the immediate assetId watcher fires
+				// before mounted() and must not touch the DOM or start
+				// requests
+				active: false,
 			}
 		},
 
@@ -151,21 +181,66 @@ export async function createComponent(api) {
 		},
 
 		created() {
+			// non-reactive: DOM observer and interceptor-event subscription
+			this.observer = null
+			this.unsubscribeDetail = null
 			this.checkPermissions()
 		},
 
+		mounted() {
+			this.active = true
+			// The interceptor notifies when the category injection state
+			// changes; this closes the gap where the DOM does not mutate
+			// after an injection. No polling anywhere.
+			this.unsubscribeDetail = onDetailTabEvent(() => this.locateTab())
+			this.startObserving()
+			this.locateTab()
+		},
+
 		beforeUnmount() {
-			// invalidate in-flight asset loads as well as the pane poller
+			// invalidate in-flight asset loads
+			this.active = false
 			this.loadGen++
-			if (this.locateTimer) {
-				clearTimeout(this.locateTimer)
-				this.locateTimer = null
-			}
+			this.unsubscribeDetail?.()
+			this.unsubscribeDetail = null
+			this.stopObserving()
 		},
 
 		methods: {
 			stateManager(state) {
 				return state?.manager || "unknown"
+			},
+
+			onAssetChange() {
+				// Re-arm identification for the new asset. Never show the
+				// previous machine while the new asset is loading (or when
+				// navigation clears assetId).
+				this.states = []
+				this.installed = []
+				this.upgradable = []
+				this.selectedManager = ""
+				this.paneEl = null
+				this.buttonEl = null
+				this.loadedAssetId = null
+				if (!this.active) return
+				this.startObserving()
+				this.locateTab()
+			},
+
+			startObserving() {
+				this.stopObserving()
+				if (!this.active) return
+				if (typeof MutationObserver === "undefined") return
+				if (typeof document === "undefined") return
+				const target = document.getElementById("detail") || document.body
+				if (!target) return
+				this.observer = new MutationObserver(() => this.locateTab())
+				this.observer.observe(target, { childList: true, subtree: true })
+			},
+
+			stopObserving() {
+				this.observer?.disconnect()
+				this.observer = null
 			},
 
 			async checkPermissions() {
@@ -188,7 +263,7 @@ export async function createComponent(api) {
 				this.permsOk = SLOT_PERMS.every((p) => perms.includes(p))
 				this.permsChecked = true
 				if (this.permsOk) {
-					await this.load()
+					this.maybeLoad()
 				} else {
 					this.loadGen++
 					this.loading = false
@@ -206,56 +281,64 @@ export async function createComponent(api) {
 				return CATEGORY_NAME
 			},
 
-			locateTab() {
-				if (this.paneEl && this.paneEl.isConnected) return
-				this.paneEl = null
+			applyLabel() {
+				const button = this.buttonEl
+				if (!button?.isConnected) return
+				const label = this.categoryTitle()
+				if (
+					replaceTabLabel(button, label, CATEGORY_NAME, this.appliedLabel)
+				) {
+					this.appliedLabel = label
+				}
+			},
 
-				if (this.locateTries >= 20) {
-					// stop polling; surface once so ops can see why the
-					// section renders at the bottom instead of in its tab
-					if (!this.fallbackWarned) {
-						this.fallbackWarned = true
-						console.warn(
-							"[pkgmgr] asset detail tab pane not found; rendering inline"
-						)
-					}
+			// `root` defaults to the document; injectable for tests.
+			locateTab(root = typeof document !== "undefined" ? document : null) {
+				if (!this.active) return
+				if (!root) return
+				// Fail-closed gate, checked BEFORE the fast path, marker
+				// lookup, marking and Teleport: only ever touch the tab when
+				// the interceptor injected the synthetic category for the
+				// CURRENT asset. Otherwise a real category with the same name
+				// or a stale marked pane from a previous asset could be
+				// hidden or claimed during navigation.
+				if (!injectionMatchesAsset(detailTabState, this.assetId)) {
+					this.paneEl = null
+					this.buttonEl = null
 					return
 				}
-
-				try {
-					const title = this.categoryTitle()
-					// our synthetic category always sorts last (id 9000),
-					// so scan from the end; if an admin ever creates a real
-					// category with the same name, theirs is found first
-					// and skipped below
-					const links = Array.from(
-						document.querySelectorAll(".nav-pills .nav-link")
-					).reverse()
-					for (const link of links) {
-						if ((link.textContent || "").trim() !== title) continue
-						const pane = document.getElementById(
-							link.getAttribute("aria-controls") || ""
-						)
-						if (!pane) continue
-						// never claim a real category's pane: core renders
-						// actual inventory sections (.detail-section) there,
-						// our synthetic category only ever contains the
-						// "no inventory" fallback alert
-						if (pane.querySelector(".detail-section")) continue
-						pane.classList.add("pkgmgr-ext-pane")
-						this.paneEl = pane
-						break
-					}
-				} catch (e) {
-					/* keep inline fallback */
+				// fast path: already identified and still connected
+				if (this.paneEl?.isConnected && this.buttonEl?.isConnected) {
+					this.maybeLoad()
+					return
 				}
-
-				if (!this.paneEl) {
-					// the detail page may still be loading its categories
-					this.locateTries++
-					clearTimeout(this.locateTimer)
-					this.locateTimer = setTimeout(() => this.locateTab(), 500)
+				this.paneEl = null
+				this.buttonEl = null
+				// later lookups use the marker; the initial lookup is the
+				// fail-closed unique-name identification
+				let found = findMarkedTab(root)
+				if (!found) {
+					const unique = findUniqueCategoryTab(root, CATEGORY_NAME)
+					// fail closed: no marker, no class, no data load
+					if (!unique) return
+					found = markCategoryTab(unique.button, unique.pane)
 				}
+				this.buttonEl = found.button
+				this.paneEl = found.pane
+				this.applyLabel()
+				this.maybeLoad()
+			},
+
+			// Load only when the unique pane exists for the current asset and
+			// the interceptor injected the category for this asset.
+			maybeLoad() {
+				const assetId = this.assetId
+				if (!assetId) return
+				if (!this.permsOk) return
+				if (!this.paneEl?.isConnected) return
+				if (!injectionMatchesAsset(detailTabState, assetId)) return
+				if (this.loadedAssetId === String(assetId)) return
+				this.load()
 			},
 
 			async fetchInstalled(assetId, gen) {
@@ -287,6 +370,9 @@ export async function createComponent(api) {
 					this.loading = false
 					return
 				}
+				// remember the asset we are loading so the pane/observer
+				// callbacks cannot stack a second identical load
+				this.loadedAssetId = String(this.assetId)
 				// latest asset load wins; navigation must not allow an old
 				// machine's states/rows to overwrite the new machine
 				this.loading = true
@@ -358,7 +444,12 @@ export async function createComponent(api) {
 
 		template: `
 			<Teleport :to="paneEl" :disabled="!paneEl">
-				<div class="pkgmgr-ext-mount" v-if="permsChecked && permsOk">
+				<!-- Nothing is rendered without a pane: the pane is identified
+				     fail-closed (lib/assetTab.js) and only then does the data
+				     load start, so inline fallback content could only ever be
+				     an empty shell. Both mount divs are direct pane children so
+				     the single-class pane-hide rule keeps them visible. -->
+				<div class="pkgmgr-ext-mount" v-if="paneEl && permsChecked && permsOk">
 					<div v-if="loading && !states.length" class="ocs-loader"><Loader /></div>
 					<Alert v-else-if="errored" variant="danger" :message="errormsg" />
 					<Alert
@@ -520,7 +611,7 @@ export async function createComponent(api) {
 				</div>
 				<!-- explain a mid-session permission revocation instead of
 				     rendering a silently blank tab body -->
-				<div v-else-if="permsChecked" class="pkgmgr-ext-mount">
+				<div v-else-if="paneEl && permsChecked" class="pkgmgr-ext-mount">
 					<Alert variant="info" :message="$t('message.dont_have_right_to_see')" />
 				</div>
 			</Teleport>
