@@ -18,10 +18,16 @@ export async function createComponent(api) {
 	// plus the two legacy buckets for machines without a provider.
 	const MANAGER_COLORS = {
 		winget: "#0d6efd",
+		// Chocolatey brand brown; apk gets Alpine's teal.  Both are distinct
+		// from every other slice so a provider keeps its colour for good.
+		choco: "#8b4513",
 		apt: "#dc3545",
+		apk: "#20c997",
 		pacman: "#6f42c1",
 		flatpak: "#0dcaf0",
 		snap: "#e83e8c",
+		// Nix's own brand blue: distinct from winget's #0d6efd
+		nix: "#5277c3",
 		dnf: "#198754",
 		pkg: "#fd7e14",
 		brew: "#ffc107",
@@ -31,10 +37,13 @@ export async function createComponent(api) {
 	// fixed slice order too: same providers in the same order every load
 	const MANAGER_ORDER = [
 		"winget",
+		"choco",
 		"apt",
+		"apk",
 		"pacman",
 		"flatpak",
 		"snap",
+		"nix",
 		"dnf",
 		"pkg",
 		"brew",

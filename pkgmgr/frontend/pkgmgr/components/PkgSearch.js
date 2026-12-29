@@ -27,10 +27,13 @@ export async function createComponent(api) {
 				manager: "winget",
 				allManagers: [
 					"winget",
+					"choco",
 					"apt",
+					"apk",
 					"pacman",
 					"flatpak",
 					"snap",
+					"nix",
 					"dnf",
 					"pkg",
 					"brew",

@@ -12,10 +12,13 @@ export async function createComponent(api) {
 
 	const ALL_MANAGERS = [
 		"winget",
+		"choco",
 		"apt",
+		"apk",
 		"pacman",
 		"flatpak",
 		"snap",
+		"nix",
 		"dnf",
 		"pkg",
 		"brew",

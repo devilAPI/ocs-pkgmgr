@@ -1037,10 +1037,13 @@ test("settings always lists ALL_MANAGERS and adopts PATCH response values", asyn
 	})
 	assert.deepEqual(ctx.managerList, [
 		"winget",
+		"choco",
 		"apt",
+		"apk",
 		"pacman",
 		"flatpak",
 		"snap",
+		"nix",
 		"dnf",
 		"pkg",
 		"brew",
@@ -1519,6 +1522,39 @@ test("provider pie keeps a fixed color and order per package manager", async () 
 	assert.deepEqual(ctx.managerKeys, ["winget", "zypper"])
 	assert.equal(ctx.managerPieOptions.colors[1], "#6c757d")
 	assert.equal(ctx.managerPieOptions.labels.length, 2)
+})
+
+test("every provider has its own colour and the canonical slice order", async () => {
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp)
+	const providers = [
+		"winget",
+		"choco",
+		"apt",
+		"apk",
+		"pacman",
+		"flatpak",
+		"snap",
+		"nix",
+		"dnf",
+		"pkg",
+		"brew",
+	]
+	ctx.stats = { by_manager: Object.fromEntries(providers.map((key, index) => [key, index + 1])) }
+	assert.deepEqual(ctx.managerKeys, providers, "payload order is ignored")
+	const colors = ctx.managerPieOptions.colors
+	assert.equal(colors.length, providers.length)
+	assert.equal(new Set(colors).size, colors.length, "no provider reuses a colour")
+	assert.equal(
+		new Set(colors.map((value) => value.toLowerCase())).size,
+		colors.length,
+		"no provider reuses a colour case-insensitively"
+	)
+	const byKey = Object.fromEntries(providers.map((key, index) => [key, colors[index]]))
+	assert.equal(byKey.winget, "#0d6efd")
+	assert.equal(byKey.choco, "#8b4513")
+	assert.equal(byKey.apk, "#20c997")
+	assert.equal(byKey.nix, "#5277c3")
 })
 
 test("machines tab opens the machine's inventory page", async () => {
