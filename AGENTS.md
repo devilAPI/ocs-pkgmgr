@@ -27,10 +27,14 @@ extension's pending packages as well.
 ## Verify before you say something works
 
 ```bash
-bash tests/test-pkgmgr-linux.sh        # provider scripts (225 checks)
-bash tests/test-pkgmgr-repos.sh       # repo registration (103; pwsh adds win checks)
-bash tests/test-pkgmgr-macos.sh       # brew/macos runner (108)
-bash tests/test-pkgmgr-win.ps1         # winget runner (74; needs pwsh)
+bash tests/test-pkgmgr-linux.sh        # provider scripts incl. nix/apk (607)
+bash tests/test-pkgmgr-repos.sh       # repo registration (239)
+bash tests/test-pkgmgr-macos.sh       # brew/macos runner (331)
+bash tests/test-pkgmgr-win.ps1         # winget runner (394; needs pwsh)
+pwsh -NoProfile -File tests/test-pkgmgr-win-choco.ps1   # fake choco.exe (130)
+pwsh -NoProfile -File tests/test-pkgmgr-win-brew.ps1    # fake-WSL brew (227)
+python3 tests/test-pkgmgr-rollout.py  # rollout bundle (167)
+node tests/test-frontend-fixes.mjs    # frontend regressions (79)
 # backend, on the rig:
 ssh root@<ocs-server> "source /root/env.sh && cd /opt/ocs-backend && /opt/venv/bin/python -m pytest extensions/pkgmgr -q"
 ```

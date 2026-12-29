@@ -390,15 +390,16 @@ not reuse the v2 plugin's agent scripts.
 
 ## Tests
 
-- Backend (PostgreSQL): `pytest extensions/pkgmgr` (**148 tests**) —
+- Backend (PostgreSQL): `pytest extensions/pkgmgr` (**236 tests**) —
   ingestion, target resolution, runner commands per OS, multi-OS package
   building, status aggregation, settings, cleanup, search cache/throttle,
   bootstrap reconciliation.
-- Frontend regressions: `node tests/test-frontend-fixes.mjs` (**43**).
-- Providers: `tests/test-pkgmgr-linux.sh` (**464**),
-  `tests/test-pkgmgr-macos.sh` (**312**), `tests/test-pkgmgr-win.ps1`
-  (**268**, winget), `tests/test-pkgmgr-win-brew.ps1` (**216**, fake-WSL
-  brew) — fixture-based, no real package manager required.
+- Frontend regressions: `node tests/test-frontend-fixes.mjs` (**79**).
+- Providers: `tests/test-pkgmgr-linux.sh` (**607**),
+  `tests/test-pkgmgr-macos.sh` (**331**), `tests/test-pkgmgr-win.ps1`
+  (**394**, winget), `tests/test-pkgmgr-win-brew.ps1` (**227**, fake-WSL
+  brew), `tests/test-pkgmgr-win-choco.ps1` (**130**, fake `choco.exe`) —
+  fixture-based, no real package manager required.
 - Windows hardening: `tests/test-pkgmgr-win-bootstrap.ps1` (**10**),
   `tests/test-pkgmgr-win-encoding.ps1` (**15**) and
   `tests/test-pkgmgr-win-scope.ps1` (**5**).
@@ -406,7 +407,7 @@ not reuse the v2 plugin's agent scripts.
   rollout bundle: `python3 tests/test-pkgmgr-rollout.py` (**167**);
   installer: `tests/test-pkgmgr-install.sh` (**110**).
 
-**Integrated total: 1,997 passing checks**, plus `verify_locales.mjs`
-(222 identical keys in each of en/fr/de). Live rig smoke also covered
+**Integrated total: 2,314 passing checks**, plus `verify_locales.mjs`
+(307 identical keys in each of en/fr/de). Live rig smoke also covered
 Windows agent ingestion (28 unique winget rows, 3 pending upgrades), a
 job preview, the pending-Result retry guard and a real APT binary search.
