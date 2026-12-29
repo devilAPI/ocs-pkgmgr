@@ -253,7 +253,12 @@
     "settings_quick_scan_age": "Scan machines whose data is older than (hours)",
     "settings_quick_scan_hint": "The hourly OCS schedule assigns the quick scan package to those machines. They run only the package collectors and post the result to the server - no reboot and no full inventory needed.",
     "settings_scan_now": "Scan stale machines now",
-    "settings_scan_now_result": "Assigned to {count} machine(s). The scan runs on their next agent contact."
+    "settings_scan_now_result": "Assigned to {count} machine(s). The scan runs on their next agent contact.",
+    "tab_machines": "Machines",
+    "machines_total": "Machines with package data",
+    "machines_filter": "Filter by machine name",
+    "machines_empty": "No machine has reported package data yet.",
+    "machines_hint": "One row per machine: the badges show each package manager with its pending upgrades, the number is the sum over all available providers. Data refreshes on the next agent contact."
   },
   "category.Package managers": "Package managers"
 }

@@ -5,6 +5,8 @@ export async function createComponent(api) {
 
 	const DashboardMod = await api.importModule("/extensions/pkgmgr/components/PkgDashboard.js")
 	const PkgDashboard = await DashboardMod.createComponent(api)
+	const MachinesMod = await api.importModule("/extensions/pkgmgr/components/PkgMachines.js")
+	const PkgMachines = await MachinesMod.createComponent(api)
 	const InstalledMod = await api.importModule("/extensions/pkgmgr/components/PkgInstalledTable.js")
 	const PkgInstalledTable = await InstalledMod.createComponent(api)
 	const SearchMod = await api.importModule("/extensions/pkgmgr/components/PkgSearch.js")
@@ -22,6 +24,7 @@ export async function createComponent(api) {
 	// (Django DefaultModelPermissions codenames, app label "pkgmgr")
 	const TAB_PERMS = {
 		dashboard: "pkgmgr_view_pkgmachinestate",
+		machines: "pkgmgr_view_pkgmachinestate",
 		installed: "pkgmgr_view_pkginstalled",
 		deploy: "pkgmgr_view_pkgpackage",
 		jobs: "pkgmgr_view_pkgjob",
@@ -33,6 +36,7 @@ export async function createComponent(api) {
 
 	const BASE_TABS = [
 		{ key: "dashboard", label: "pkgmgr.tab_dashboard", perm: TAB_PERMS.dashboard },
+		{ key: "machines", label: "pkgmgr.tab_machines", perm: TAB_PERMS.machines },
 		{ key: "installed", label: "pkgmgr.tab_installed", perm: TAB_PERMS.installed },
 		{ key: "deploy", label: "pkgmgr.tab_deploy", perm: TAB_PERMS.deploy },
 		{ key: "jobs", label: "pkgmgr.tab_jobs", perm: TAB_PERMS.jobs },
@@ -57,6 +61,7 @@ export async function createComponent(api) {
 			Alert,
 			Loader,
 			PkgDashboard,
+			PkgMachines,
 			PkgInstalledTable,
 			PkgSearch,
 			PkgJobs,
@@ -233,6 +238,7 @@ export async function createComponent(api) {
 						<KeepAlive>
 							<PkgDashboard v-if="activeTab === 'dashboard'" />
 						</KeepAlive>
+						<PkgMachines v-if="activeTab === 'machines'" />
 						<div v-if="activeTab === 'installed'">
 							<ul class="nav nav-pills mb-3">
 								<li v-for="sub in installedSubTabs" :key="sub.key" class="nav-item">

@@ -253,7 +253,12 @@
     "settings_quick_scan_age": "Maschinen scannen, deren Daten älter sind als (Stunden)",
     "settings_quick_scan_hint": "Die stündliche OCS-Planung weist diesen Maschinen das Schnellscan-Paket zu. Sie führen nur die Paket-Collectoren aus und senden das Ergebnis an den Server – ohne Neustart und ohne vollständiges Inventar.",
     "settings_scan_now": "Veraltete Maschinen jetzt scannen",
-    "settings_scan_now_result": "An {count} Maschine(n) zugewiesen. Der Scan läuft beim nächsten Agent-Kontakt."
+    "settings_scan_now_result": "An {count} Maschine(n) zugewiesen. Der Scan läuft beim nächsten Agent-Kontakt.",
+    "tab_machines": "Maschinen",
+    "machines_total": "Maschinen mit Paketdaten",
+    "machines_filter": "Nach Maschinenname filtern",
+    "machines_empty": "Noch keine Maschine hat Paketdaten gemeldet.",
+    "machines_hint": "Eine Zeile pro Maschine: die Badges zeigen jeden Paketmanager mit seinen ausstehenden Updates, die Zahl ist die Summe über alle verfügbaren Manager. Die Daten aktualisieren sich beim nächsten Agent-Kontakt."
   },
   "category.Package managers": "Paket-Manager"
 }

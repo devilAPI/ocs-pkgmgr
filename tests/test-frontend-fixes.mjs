@@ -1227,6 +1227,52 @@ test("global Top 10 uses one capped list for short, long, and empty responses", 
 	assert.deepEqual(ctx.topSeries[0].data, [])
 })
 
+test("machines tab aggregates one row per machine and sums available providers", async () => {
+	const comp = await component("components/PkgMachines.js")
+	const states = [
+		{ asset: 1, asset_name: "PC-1", manager: "winget", pm_available: true, pending_upgrade_count: 2, last_scan: "2026-12-29T08:00:00Z" },
+		{ asset: 1, asset_name: "PC-1", manager: "brew", pm_available: false, pending_upgrade_count: 0, last_scan: null },
+		{ asset: 2, asset_name: "PC-2", manager: "winget", pm_available: true, pending_upgrade_count: 5, last_scan: "2026-12-29T09:00:00Z" },
+	]
+	const generic = makeGeneric({
+		get: (url) => (url === "/pkgmgr/machines/" ? { results: states, next: null } : undefined),
+	})
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+	assert.equal(ctx.errored, false)
+	assert.equal(ctx.machines.length, 2)
+	// biggest pending count first, unavailable providers contribute nothing
+	assert.deepEqual(ctx.rows.map((row) => row.name), ["PC-2", "PC-1"])
+	assert.deepEqual(ctx.rows.map((row) => row.pending), [5, 2])
+	assert.equal(ctx.totalPending, 7)
+	assert.deepEqual(ctx.rows[1].providers, [{ manager: "winget", count: 2 }])
+	assert.ok(ctx.rows[1].lastScan)
+	// the request itself asks for the worst machines first, so the pagination
+	// ceiling cannot hide them; the client sorts again for the rendered table
+	assert.equal(generic.calls[0].arg.ordering, "-pending_upgrade_count")
+
+	// the filter narrows the visible rows without touching the totals
+	ctx.filter = "pc-1"
+	assert.deepEqual(ctx.rows.map((row) => row.name), ["PC-1"])
+	assert.equal(ctx.totalPending, 7)
+
+	// an empty fleet renders the empty state instead of an error
+	const empty = instantiate(comp, {
+		mocks: {
+			$api: { generic: makeGeneric({ get: () => ({ results: [], next: null }) }) },
+		},
+	})
+	await empty.load()
+	assert.deepEqual(empty.rows, [])
+	assert.equal(empty.errored, false)
+})
+
+test("machines tab is registered next to the dashboard", async () => {
+	const page = await component("components/PkgPage.js")
+	assert.ok(page.template.includes("PkgMachines"))
+	assert.ok(page.template.includes("activeTab === 'machines'"))
+})
+
 test("dashboard fetches omitted automation independently and tolerates its failure", async () => {
 	const generic = makeGeneric({
 		get: async (url) => {

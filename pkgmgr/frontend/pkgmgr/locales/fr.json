@@ -253,7 +253,12 @@
     "settings_quick_scan_age": "Scanner les machines dont les données datent de plus de (heures)",
     "settings_quick_scan_hint": "La planification OCS horaire affecte le paquet de scan rapide à ces machines. Elles n'exécutent que les collecteurs de paquets et envoient le résultat au serveur — sans redémarrage ni inventaire complet.",
     "settings_scan_now": "Scanner maintenant les machines obsolètes",
-    "settings_scan_now_result": "Affecté à {count} machine(s). Le scan s'exécute au prochain contact de l'agent."
+    "settings_scan_now_result": "Affecté à {count} machine(s). Le scan s'exécute au prochain contact de l'agent.",
+    "tab_machines": "Machines",
+    "machines_total": "Machines avec données de paquets",
+    "machines_filter": "Filtrer par nom de machine",
+    "machines_empty": "Aucune machine n'a encore envoyé de données de paquets.",
+    "machines_hint": "Une ligne par machine : les badges indiquent chaque gestionnaire de paquets et ses mises à jour en attente, le nombre est le total sur tous les gestionnaires disponibles. Les données se rafraîchissent au prochain contact de l'agent."
   },
   "category.Package managers": "Gestionnaires de paquets"
 }
