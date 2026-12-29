@@ -46,6 +46,17 @@ globalThis.localStorage = {
 const TREE = join(TMP, "tree")
 cpSync(FRONTEND, TREE, { recursive: true })
 
+// plugin.js registers on the window object that exists when it is first
+// evaluated, and Node caches the module. A test that needs to observe
+// registration against its own window therefore imports a private copy.
+async function importFreshPlugin() {
+	const { writeFileSync } = await import("node:fs")
+	const unique = join(TMP, "plugin-fresh-" + Date.now() + "-" + (freshPluginCount++) + ".js")
+	writeFileSync(unique, readFileSync(join(TREE, "plugin.js"), "utf8"))
+	return import(pathToFileURL(unique).href)
+}
+let freshPluginCount = 0
+
 const moduleCache = new Map()
 async function loadFrontend(relativePath) {
 	if (moduleCache.has(relativePath)) return moduleCache.get(relativePath)
@@ -2402,6 +2413,91 @@ test("page uses providers endpoint, filters tabs, and chains providers after per
 	await initializing
 	assert.ok(chainedCalls.includes("pkgmgr/providers/"))
 	assert.ok(chainedCalls.indexOf("myaccount/") < chainedCalls.indexOf("pkgmgr/providers/"))
+})
+
+test("the menu entry is offered for the permission spelling the console stores", async () => {
+	// Core's myaccount/ joins Django's "app.codename" with an UNDERSCORE, so a
+	// dotted "pkgmgr.view_pkgpackage" never matches what the console holds and
+	// the menu entry silently vanished - for superusers too. This is the exact
+	// bug that made PkgMgr disappear from the console navigation.
+	const oldFetch = globalThis.fetch
+	const oldWarn = console.warn
+	const oldWindow = globalThis.window
+	try {
+		globalThis.fetch = async () => ({ ok: true, json: async () => ({}) })
+		console.warn = () => {}
+		globalThis.window = { location: { pathname: "/" }, OCS_EXTENSIONS: {} }
+		await importFreshPlugin()
+		const register = globalThis.window.OCS_EXTENSIONS.pkgmgr.register
+
+		async function registerWith(held) {
+			let menu = null
+			const api = makeApi({
+				hasPermissions: (codes) => codes.every((code) => held.includes(code)),
+				addMenuItem: (item) => {
+					menu = item
+				},
+			})
+			await register(api)
+			return menu
+		}
+
+		// exactly what core stores for a superuser / granted group
+		const stored = [
+			"pkgmgr_view_pkgmachinestate",
+			"pkgmgr_view_pkginstalled",
+			"pkgmgr_view_pkgpackage",
+			"pkgmgr_view_pkgjob",
+		]
+		let menu = await registerWith(stored)
+		assert.ok(menu, "the menu entry must be registered for the stored codenames")
+		assert.equal(menu.index, "pkgmgr")
+		assert.equal(menu.link, "/pkgmgr")
+
+		// one view permission is enough - the tabs gate themselves
+		menu = await registerWith(["pkgmgr_view_pkginstalled"])
+		assert.ok(menu, "any one view permission offers the entry")
+
+		// a future core that keeps Django's dotted spelling keeps working
+		menu = await registerWith(["pkgmgr.view_pkgpackage"])
+		assert.ok(menu, "the dotted spelling is accepted as well")
+
+		// and an operator without any pkgmgr permission does not get the entry
+		menu = await registerWith(["pkgmgr_view_pkgjob"])
+		assert.equal(menu, null)
+	} finally {
+		globalThis.fetch = oldFetch
+		console.warn = oldWarn
+		globalThis.window = oldWindow
+	}
+})
+
+test("no dotted permission codename survives in any frontend module", async () => {
+	// the console only ever holds "<app>_<codename>"; a dotted literal can
+	// never match, so it silently hides whatever it gates
+	const { readdirSync, readFileSync } = await import("node:fs")
+	const { join } = await import("node:path")
+	const offenders = []
+	for (const dir of ["components", "lib", "."]) {
+		const base = join(FRONTEND, dir)
+		for (const file of readdirSync(base)) {
+			if (!file.endsWith(".js")) continue
+			const lines = readFileSync(join(base, file), "utf8").split("\n")
+			lines.forEach((line, index) => {
+				// only the declaration sites of permission lists and the
+				// hasPermissions() calls decide visibility
+				const gates =
+					/hasPermissions?\(/.test(line) ||
+					/(MENU_PERMISSIONS|SLOT_PERMS|_PERMISSIONS)\s*[=:]/.test(line) ||
+					/^\s*"pkgmgr[._][a-z_]+",?$/.test(line)
+				if (!gates) return
+				for (const match of line.matchAll(/["']([a-z_]+\.[a-z_]+)["']/g)) {
+					offenders.push(`${dir}/${file}:${index + 1}: ${match[1]}`)
+				}
+			})
+		}
+	}
+	assert.deepEqual(offenders, [])
 })
 
 test("plugin registration isolates a failed page import from later steps", async () => {

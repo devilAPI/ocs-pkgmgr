@@ -7,7 +7,7 @@
 winget and Chocolatey on Windows, apt / apk / pacman / yay / flatpak / snap / nix / dnf on Linux, FreeBSD `pkg`, Homebrew on macOS/Linux and through WSL2 on Windows — one extension, every package manager.
 
 [![OCS Inventory 3.x](https://img.shields.io/badge/OCS%20Inventory-3.x-blueviolet)](https://www.ocsinventory-ng.org/)
-[![Version](https://img.shields.io/badge/version-1.7.1-blue)](#releases)
+[![Version](https://img.shields.io/badge/version-1.7.2-blue)](#releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Backend](https://img.shields.io/badge/backend-Django%20%2B%20DRF-092e20)](https://www.django.com/)
 [![Frontend](https://img.shields.io/badge/frontend-Vue%203-42b883)](https://vuejs.org/)

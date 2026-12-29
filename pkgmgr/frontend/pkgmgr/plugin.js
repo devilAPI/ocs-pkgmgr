@@ -2,17 +2,33 @@
 // The core loader fetches this file and calls register(api) once the
 // extension is enabled (see src/extensions/loader.js).
 ;(() => {
-	// Does this operator hold any permission that lets the page render? The
-	// page re-checks authoritatively on mount; this only decides whether the
-	// menu entry is offered at all. Same gate runschedules uses.
+	// Permissions that let the page render at all. The console stores them as
+	// "<app>_<codename>" - core's myaccount/ joins Django's "app.codename" with
+	// an underscore - so a dotted "pkgmgr.view_pkgpackage" NEVER matches and the
+	// menu entry silently disappeared for everyone, superusers included.
+	const MENU_PERMISSIONS = [
+		"pkgmgr_view_pkgmachinestate",
+		"pkgmgr_view_pkginstalled",
+		"pkgmgr_view_pkgpackage",
+	]
+
+	// The core has used both spellings over time; accept either instead of
+	// hiding a working page because of a separator.
+	function permissionVariants(code) {
+		if (!code.includes("_")) return [code]
+		const dotted = code.replace("_", ".")
+		return dotted === code ? [code] : [code, dotted]
+	}
+
+	// Does this operator hold any permission that lets the page render? Any one
+	// is enough (the tabs gate themselves); this only decides whether the menu
+	// entry is offered at all. The page re-checks authoritatively on mount.
 	function hasPkgmgrAccess(api) {
 		try {
 			if (typeof api.hasPermissions !== "function") return true
-			return api.hasPermissions([
-				"pkgmgr.view_pkgpackage",
-				"pkgmgr.view_pkginstalled",
-				"pkgmgr.view_pkgmachine",
-			])
+			return MENU_PERMISSIONS.some((code) =>
+				permissionVariants(code).some((variant) => api.hasPermissions([variant]))
+			)
 		} catch (e) {
 			// never hide the entry because the permission helper broke
 			console.warn("[pkgmgr] permission check failed; offering the entry", e)
