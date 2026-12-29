@@ -380,6 +380,9 @@ Assert-That ($collectorSource -match [regex]::Escape('OCSInventory\pkgmgr')) 'co
 Assert-That ($collectorSource -match 'ConvertTo-Json -InputObject') 'collector serializes with -InputObject (a 1-row array stays an array)'
 Assert-That ($collectorSource -match [regex]::Escape('table header not recognized')) 'collector sets a visible error when the table header is not recognized'
 Assert-That ($collectorSource -match '65535') 'collector treats winget upgrade exit 65535 as no-upgrades (not an error)'
+$collectorNoAppsLine = @($collectorSource -split "`n" | Where-Object { $_ -match '\$script:NoAppsFoundCodes =' }) -join ' '
+Assert-That ($collectorNoAppsLine -match '0x8A150014' -and $collectorNoAppsLine -match '-1978335212') 'collector treats an empty list result (NO_APPLICATIONS_FOUND) as no rows, not an error'
+Assert-That ($collectorNoAppsLine -match '0x8A15002B') 'collector keeps UPDATE_NOT_APPLICABLE as nothing to report'
 
 Write-Host "== collector: winget-repo and Store sources are merged by id =="
 # The scan probes both sources because a package is only addressable through
@@ -394,7 +397,7 @@ function Write-Log { param([string]$Message, [string]$Level = 'Info') }
 function Get-WingetVersion { return 'v1.30.320' }
 function Get-WingetScopeMap { return @{ Map = @{}; Complete = $true; Conflict = $false } }
 $script:WingetSources = @('winget', 'msstore')
-$script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
+$script:NoAppsFoundCodes = @(0x8A15002B, -1978335189, 0x8A150014, -1978335212)
 # use the pattern shipped by the collector so the locale coverage under
 # test is the one that runs in production
 $script:NoTableNoisePattern = ([regex]::Match($scanSource, '\$script:NoTableNoisePattern = ''([^'']*)''')).Groups[1].Value
@@ -625,6 +628,16 @@ Assert-That ($rebootLine -match '0x8A150109' -and $rebootLine -match '3010') 'ru
 Assert-That ($rebootLine -notmatch '0x80190010' -and $rebootLine -notmatch '1978335189') 'contradicted HRESULTs are not guessed as reboot required'
 Assert-That ($runnerSource -match '-1978335189') 'runner classifies documented UPDATE_NOT_APPLICABLE separately'
 Assert-That ($runnerSource -match '65535') 'runner treats UpgradeAll 65535 as already up to date'
+# A real fleet hit `winget list --id X --exact` exiting 0x8A150014 ("No packages
+# found") on a machine that did NOT have the package: the Install aborted with
+# "installed-package pre-check failed" instead of installing it. Both the signed
+# and unsigned form must be in the not-found family.
+$notFoundLine = @($runnerSource -split "`n" | Where-Object { $_ -match '\$notFoundCodes =' }) -join ' '
+Assert-That ($notFoundLine -match '0x8A150014' -and $notFoundLine -match '-1978335212') 'runner treats winget list NO_APPLICATIONS_FOUND as absent, so Install of a missing package proceeds'
+$notInstalledLine = @($runnerSource -split "`n" | Where-Object { $_ -match '\$notInstalledCodes =' }) -join ' '
+Assert-That ($notInstalledLine -match '0x8A150014' -and $notInstalledLine -match '-1978335212') 'runner treats an UpgradeAll of a not-installed package as nothing to do'
+Assert-That ($runnerSource -match [regex]::Escape('is not installed (nothing to upgrade)')) 'runner prints a distinguishable UpgradeAll no-op message'
+Assert-That (-not $notFoundLine.Contains('0x8A150013')) 'unrelated source errors stay fail-closed in the not-found family'
 $exitMapOk = ($runnerSource -match 'exit 2' -and $runnerSource -match 'exit 3010' -and $runnerSource -match 'exit 1' -and $runnerSource -match 'exit 0')
 Assert-That $exitMapOk 'runner has 0 / 3010 / 1 / 2 exit codes'
 

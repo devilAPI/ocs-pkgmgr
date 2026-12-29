@@ -322,6 +322,7 @@
     "scope_summary": "{type}: {count} selected",
     "scope_summary_empty": "{type}: nothing selected yet",
     "scope_none_selected": "Nothing selected yet.",
-    "scope_remove": "Remove from the selection"
+    "scope_remove": "Remove from the selection",
+    "install_already_present": "Install leaves {count} of {targets} target(s) untouched: they already have this package. Use Upgrade to move them to the newest version."
   }
 }

@@ -1516,9 +1516,14 @@ if ($PackageId -and ($Mode -eq 'Install' -or $Mode -eq 'Uninstall' -or $Mode -eq
     # winget list exits nonzero when the id is NOT installed (the same
     # "not found" family the upgrade path treats as no-update). Tolerating
     # that family plus an unrecognized table keeps Install/Uninstall/Reinstall
-    # idempotent; every other code fails closed. These codes are defensive:
-    # real-VM verification of winget exit codes is still outstanding.
-    $notFoundCodes = @(0x8A15002B, -1978335189)
+    # idempotent; every other code fails closed.
+    #
+    # 0x8A150014 = APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND ("No packages
+    # found") is what `winget list --id <id> --exact` returns on a machine that
+    # does NOT have the package: without it, a plain Install of a not-yet
+    # installed package aborted with "installed-package pre-check failed
+    # (exit -1978335212)" instead of installing it (seen on a real fleet).
+    $notFoundCodes = @(0x8A15002B, -1978335189, 0x8A150014, -1978335212)
     $absent = $false
     if ($listResult.Code -ne 0) {
         if ($notFoundCodes -contains $listResult.Code) {
@@ -1674,6 +1679,15 @@ if ($exitMeaning) { $comment = "$exitMeaning | $comment" }
 # any additional reboot codes before they are added.
 $rebootCodes = @(3010, 0x8A150109, -1978334967)
 $noUpdateCodes = @(65535, -1, -1978335189, 0x8A15002B)
+# 0x8A150014 = "No packages found": the id is not installed on this machine at
+# all. In an UpgradeAll sweep that is nothing to upgrade, not a failure - the
+# inventory can list a package that was removed since the last scan.
+$notInstalledCodes = @(0x8A150014, -1978335212)
+if ($Mode -eq 'UpgradeAll' -and ($notInstalledCodes -contains $code)) {
+    Write-Log 'winget reports the package as not installed - nothing to upgrade'
+    Write-Output "SUCCESS: $PackageId is not installed (nothing to upgrade)"
+    exit 0
+}
 if ($Mode -eq 'UpgradeAll' -and ($noUpdateCodes -contains $code)) {
     Write-Log 'no applicable upgrade found - already up to date'
     Write-Output 'SUCCESS: no applicable upgrade (already up to date)'

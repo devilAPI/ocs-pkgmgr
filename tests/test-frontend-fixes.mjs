@@ -1211,6 +1211,57 @@ test("retry 409 requires fresh review and mutation errors stay in the modal", as
 	assert.equal(events.length, 0)
 })
 
+test("an install preview warns when the targets already have the package", async () => {
+	// A no-op install must not look like work: the runner exits 0 at once on a
+	// machine that already has the package, and the console can only show a
+	// plain "Success". The preview therefore counts the targets that already
+	// report it and says so before the operator confirms.
+	const preview = {
+		asset_ids: [1, 2, 3],
+		target_count: 3,
+		close_processes: [],
+		close_processes_by_os: {},
+		already_installed: { count: 2, targets: 3 },
+	}
+	const generic = makeGeneric({
+		post: async (url) => {
+			if (url === "/pkgmgr/jobs/preview/") return preview
+			if (url === "/pkgmgr/jobs/") return { id: 12 }
+			throw new Error(`unexpected ${url}`)
+		},
+	})
+	const ctx = await modalContext(generic, { type: "install", packageId: "Mozilla.Firefox" })
+	ctx.$t = (key, params) =>
+		params ? `${key}|${params.count}/${params.targets}` : key
+	ctx.targetIds = [1, 2, 3]
+	ctx.preview = preview
+	assert.equal(
+		ctx.installNoOpNotice,
+		"pkgmgr.install_already_present|2/3"
+	)
+
+	// nothing to warn about: a fresh install
+	ctx.preview = { ...preview, already_installed: { count: 0, targets: 3 } }
+	assert.equal(ctx.installNoOpNotice, "")
+
+	// an upgrade is the right action for installed packages: no warning
+	ctx.preview = preview
+	ctx.type = "upgrade"
+	assert.equal(ctx.installNoOpNotice, "")
+
+	// a preview from an older backend carries no count at all
+	ctx.type = "install"
+	ctx.preview = { asset_ids: [1], target_count: 1 }
+	assert.equal(ctx.installNoOpNotice, "")
+
+	// the notice is rendered in the review step
+	const source = readFileSync(
+		join(FRONTEND, "components/PkgJobModal.js"),
+		"utf8"
+	)
+	assert.match(source, /v-if="installNoOpNotice"/)
+})
+
 test("retry preview 413 is readable and directs large fleets to automation", async () => {
 	const detail = "manual request resolves 501 assets; the synchronous limit is 500"
 	const generic = makeGeneric({

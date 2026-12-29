@@ -465,6 +465,79 @@ def test_migration_renames_legacy_tag_targets_to_asset_groups(assets, user):
     assert settings.auto_upgrade_scope_ids == [3]
 
 
+def test_preview_reports_targets_that_already_have_the_package(assets, user, api_rf):
+    """An install that is a no-op on most targets must be visible up front.
+
+    The runner exits 0 immediately on a machine that already carries the package
+    ("ALREADY-INSTALLED"), and the console can only show a plain "Success" for
+    that, so the preview counts the targets that already report it.
+    """
+
+    package = PkgPackage.objects.create(manager="apt", package_id="firefox")
+    for asset in assets[:2]:
+        PkgInstalled.objects.create(
+            asset=asset,
+            package=package,
+            package_identifier=package.package_id,
+            manager="apt",
+            installed_version="120.0",
+        )
+
+    view = views.PkgJobViewSet()
+    response = view.preview(
+        _request(
+            api_rf,
+            {
+                "type": "install",
+                "package_id": "firefox",
+                "manager": "apt",
+                "target_type": "machine",
+                "target_ids": [asset.id for asset in assets],
+            },
+            user,
+        )
+    )
+    assert response.status_code == 200, response.data
+    assert response.data["already_installed"] == {"count": 2, "targets": 3}
+
+    # a different provider never counts: the same id under another manager is a
+    # different package
+    response = view.preview(
+        _request(
+            api_rf,
+            {
+                "type": "install",
+                "package_id": "firefox",
+                "manager": "flatpak",
+                "target_type": "machine",
+                "target_ids": [asset.id for asset in assets],
+            },
+            user,
+        )
+    )
+    assert response.data["already_installed"] == {"count": 0, "targets": 3}
+
+
+def test_preview_already_installed_is_empty_without_a_package_id(assets, user, api_rf):
+    """upgrade_all has no single package, so there is nothing to count."""
+
+    view = views.PkgJobViewSet()
+    response = view.preview(
+        _request(
+            api_rf,
+            {
+                "type": "upgrade_all",
+                "package_id": "",
+                "target_type": "machine",
+                "target_ids": [assets[0].id],
+            },
+            user,
+        )
+    )
+    assert response.status_code == 200, response.data
+    assert response.data["already_installed"] == {"count": 0, "targets": 1}
+
+
 def test_installed_search_matches_package_version_provider_and_machine(
     assets, user, api_rf, monkeypatch
 ):
@@ -853,6 +926,7 @@ def test_http_dispatch_preview_is_side_effect_free(assets, api_rf):
         "target_count",
         "close_processes",
         "close_processes_by_os",
+        "already_installed",
     }
     assert PkgJob.objects.count() == 0
     assert Package.objects.count() == 0

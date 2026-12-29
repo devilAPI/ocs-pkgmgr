@@ -185,6 +185,17 @@ export async function createComponent(api) {
 					0
 				)
 			},
+			// an "install" on a machine that already has the package is a
+			// no-op: the runner exits 0 at once and the console can only show
+			// a plain "Success", so say it before the operator confirms
+			installNoOpNotice() {
+				const info = this.preview?.already_installed
+				if (!info || this.type !== "install" || !info.count) return ""
+				return this.$t("pkgmgr.install_already_present", {
+					count: info.count,
+					targets: info.targets ?? this.previewTargetCount,
+				})
+			},
 			// normalized [{os, processes}] from the preview's
 			// close_processes_by_os (accepts an object map or an array of
 			// {os, processes} entries)
@@ -764,6 +775,9 @@ export async function createComponent(api) {
 											{{ g.os }}: {{ g.processes.join(', ') }}
 										</li>
 									</ul>
+								</div>
+								<div v-if="installNoOpNotice" class="alert alert-warning py-2">
+									{{ installNoOpNotice }}
 								</div>
 								<p class="text-muted small">{{ $t(isRetry ? 'pkgmgr.retry_review_hint' : 'pkgmgr.review_hint') }}</p>
 							</template>

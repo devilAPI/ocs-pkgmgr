@@ -7,7 +7,7 @@
 winget and Chocolatey on Windows, apt / apk / pacman / yay / flatpak / snap / nix / dnf on Linux, FreeBSD `pkg`, Homebrew on macOS/Linux and through WSL2 on Windows — one extension, every package manager.
 
 [![OCS Inventory 3.x](https://img.shields.io/badge/OCS%20Inventory-3.x-blueviolet)](https://www.ocsinventory-ng.org/)
-[![Version](https://img.shields.io/badge/version-1.7.0-blue)](#releases)
+[![Version](https://img.shields.io/badge/version-1.7.1-blue)](#releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Backend](https://img.shields.io/badge/backend-Django%20%2B%20DRF-092e20)](https://www.django.com/)
 [![Frontend](https://img.shields.io/badge/frontend-Vue%203-42b883)](https://vuejs.org/)
@@ -521,6 +521,21 @@ API for "what is the latest version". What is feasible — inventory with
 provenance (`play` / `fdroid` / `sideload`) plus real drift detection against
 the public F-Droid `index-v2.json` — is planned in
 [`android-feasability.md`](android-feasability.md).
+
+### Why a deploy can report "Success" instantly
+
+`Success` means the generated runner exited 0, which covers the deliberate
+no-ops: an **Install** on a machine that already has the package exits at once
+(`ALREADY-INSTALLED`) without changing anything, an **Uninstall** of an absent
+package does the same (`ALREADY-ABSENT`), and **Upgrade all** reports "no
+applicable upgrade"/"not installed" as success. To move already-installed
+packages, use **Upgrade**, not Install — the deploy dialog warns you when the
+inventory says the package is already present on targets.
+
+1.7.1 also fixed the reverse case: `winget list --id <id> --exact` exits
+`0x8A150014` ("No packages found") on a machine that does *not* have the
+package, and that used to abort an Install with `installed-package pre-check
+failed` instead of installing it.
 
 ### Honest test limits
 

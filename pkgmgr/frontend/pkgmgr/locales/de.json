@@ -322,6 +322,7 @@
     "scope_summary": "{type}: {count} ausgewählt",
     "scope_summary_empty": "{type}: noch nichts ausgewählt",
     "scope_none_selected": "Noch nichts ausgewählt.",
-    "scope_remove": "Aus der Auswahl entfernen"
+    "scope_remove": "Aus der Auswahl entfernen",
+    "install_already_present": "Die Installation lässt {count} von {targets} Ziel(en) unverändert: Dort ist dieses Paket bereits vorhanden. Nutzen Sie Aktualisieren, um sie auf die neueste Version zu bringen."
   }
 }

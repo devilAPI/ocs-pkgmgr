@@ -48,8 +48,13 @@ if ($NoStoreSource) { $script:WingetSources = @('winget') }
 # notice whenever the acceptance is not persisted for this account.
 $script:SourceAgreementPattern = 'requires that you view|Terms of Transaction|microsoft-store-terms-of-transaction|geographic region|Vereinbarungen|Nutzungsbedingungen|geografische Region|Conditions d.utilisation|Termini di transazione|Condiciones de uso'
 $script:AgreementsConfirmed = $false
-# APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND: an empty source is not an error.
-$script:NoAppsFoundCodes = @(0x8A15002B, -1978335189)
+# "Nothing to report" exit codes from `winget list/upgrade`: a machine with no
+# package from a source, or no applicable upgrade, is not an error. Both are
+# listed in their signed and unsigned form so a 32/64-bit int mismatch cannot
+# turn them into failures:
+#   0x8A150014 / -1978335212  APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
+#   0x8A15002B / -1978335189  APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE
+$script:NoAppsFoundCodes = @(0x8A15002B, -1978335189, 0x8A150014, -1978335212)
 $script:NoTableNoisePattern = 'No installed package|No package|no applicable|No available upgrade|already up.to.date|Kein|Aucun|Aucune|No hay|No se |Nessun|Non ci sono|Ning|Nenhum|Geen|Brak|Niczego|Yok|Yukseltme|Nincs|Ingen|Ei paiv|requires that you view|Terms of Transaction|microsoft-store-terms-of-transaction|geographic region|Vereinbarungen|Nutzungsbedingungen|geografische Region|Conditions d.utilisation|Termini di transazione|Condiciones de uso'
 if (-not $LogDir) {
     $LogDir = if ($env:PKG_LOG_DIR) { $env:PKG_LOG_DIR } else { Join-Path $CacheDir 'logs' }

@@ -179,6 +179,36 @@ installation rights. Grant pkgmgr job/repository permissions only to
 users who may manage the entire fleet; there is currently no per-asset or
 per-tag restriction layer.
 
+## Reading a deployment result
+
+The console result table shows what the OCS agent recorded for the generated
+package: **Waiting notification** / **Notified** while the client has not run it
+yet, **Success** (status 0, comment taken from the agent) once it has, and
+**Error** with the runner's log tail when it failed.
+
+`Success` means "the runner exited 0", which includes the deliberate no-ops:
+
+| job type | machine state | what the runner does |
+|---|---|---|
+| Install | package already installed | prints `ALREADY-INSTALLED`, exits 0 in under a second, changes nothing |
+| Install | package absent | installs it |
+| Uninstall | package absent | prints `ALREADY-ABSENT`, exits 0, changes nothing |
+| UpgradeAll | nothing to upgrade | prints `SUCCESS: no applicable upgrade`, exits 0 |
+| UpgradeAll | package no longer installed | prints `SUCCESS: <id> is not installed`, exits 0 |
+
+So an *Install* over a fleet that already has the package legitimately reports
+`Success` immediately on every machine — nothing was installed because nothing
+had to be. Use **Upgrade** (or *Upgrade all*) to move already-installed
+packages to their newest version. The deploy dialog warns before you confirm
+("Install leaves N of M targets untouched: they already have this package")
+when the inventory says the package is already present on targets.
+
+A machine without the package is *not* an error any more: `winget list
+--id <id> --exact` answers `0x8A150014` ("No packages found") there, which the
+runner reads as "absent" and then installs. Before 1.7.1 that exit code aborted
+the action with `installed-package pre-check failed`, so an Install only worked
+on machines that already had the package.
+
 ## Tags vs asset groups
 
 OCS has two different objects and PkgMgr targets them separately. Earlier

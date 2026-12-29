@@ -343,7 +343,11 @@ def test_retry_preview_is_failed_only_scoped_and_side_effect_free(
     response = view.retry_preview(request, pk=job.id)
     assert response.status_code == 200, response.data
     assert set(response.data) == {
-        "asset_ids", "target_count", "close_processes", "close_processes_by_os"
+        "asset_ids",
+        "target_count",
+        "close_processes",
+        "close_processes_by_os",
+        "already_installed",
     }
     assert response.data["asset_ids"] == sorted([assets[0].id, assets[2].id])
     assert response.data["target_count"] == 2

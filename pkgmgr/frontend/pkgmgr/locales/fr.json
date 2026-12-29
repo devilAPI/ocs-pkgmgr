@@ -322,6 +322,7 @@
     "scope_summary": "{type} : {count} sélectionné(s)",
     "scope_summary_empty": "{type} : rien de sélectionné",
     "scope_none_selected": "Rien n'est encore sélectionné.",
-    "scope_remove": "Retirer de la sélection"
+    "scope_remove": "Retirer de la sélection",
+    "install_already_present": "L'installation ne touche pas {count} cible(s) sur {targets} : ce paquet y est déjà présent. Utilisez Mettre à niveau pour les passer à la dernière version."
   }
 }

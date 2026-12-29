@@ -584,8 +584,33 @@ def normalize_close_processes_by_os(value):
     return normalized
 
 
+def already_installed_summary(job, asset_ids):
+    """How many targets already report this exact package installed.
+
+    ``install`` is idempotent: on a machine that already carries the package the
+    runner exits 0 immediately ("ALREADY-INSTALLED") without changing anything,
+    and the console can only show that plain "Success". Counting the targets
+    that already have it lets the preview *say so* before the operator deploys
+    an install that turns out to be a no-op on most of the fleet.
+    """
+
+    targets = len(asset_ids or [])
+    package_id = (job.package_id or "").strip()
+    if not targets or not package_id:
+        return {"count": 0, "targets": targets}
+    rows = PkgInstalled.objects.filter(
+        asset_id__in=asset_ids, package_identifier=package_id
+    )
+    if job.manager:
+        rows = rows.filter(manager=job.manager)
+    return {
+        "count": rows.values("asset_id").distinct().count(),
+        "targets": targets,
+    }
+
+
 def preview_for_job(job):
-    """Return the four-field, side-effect-free job preview contract."""
+    """Return the side-effect-free job preview contract."""
 
     asset_ids = sorted(set(job.asset_ids or resolve_target_assets(job)))
     by_os = close_processes_by_os_for(job, asset_ids=asset_ids)
@@ -595,6 +620,9 @@ def preview_for_job(job):
         "target_count": len(asset_ids),
         "close_processes": union,
         "close_processes_by_os": by_os,
+        # an install that changes nothing on most targets must be visible
+        # before the operator confirms it
+        "already_installed": already_installed_summary(job, asset_ids),
     }
 
 
