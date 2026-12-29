@@ -2,9 +2,11 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .views import (
+    PkgInstalledExportView,
     PkgInstalledViewSet,
     PkgJobViewSet,
     PkgMachineStateViewSet,
+    PkgMachinesExportView,
     PkgPackageViewSet,
     PkgRepositoryViewSet,
     PkgSettingsView,
@@ -33,6 +35,19 @@ router.register(r"repositories", PkgRepositoryViewSet, basename="pkgrepository")
 # Custom paths precede the router include so detail routes cannot swallow
 # dashboard/automation/action endpoints.
 urlpatterns = [
+    # streaming CSV exports: the router detail route (machines/<pk> and
+    # installed/<pk>) would swallow machines/export/ and installed/export/,
+    # so both explicit paths must precede the include below.
+    path(
+        "machines/export/",
+        PkgMachinesExportView.as_view(),
+        name="pkgmgr-machines-export",
+    ),
+    path(
+        "installed/export/",
+        PkgInstalledExportView.as_view(),
+        name="pkgmgr-installed-export",
+    ),
     path("repositories/rollout/", PkgmgrRepoRolloutView.as_view(), name="pkgmgr-repo-rollout"),
     # rebuild the searchable indexes of custom repositories (Search & deploy)
     path(

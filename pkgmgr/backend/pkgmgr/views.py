@@ -1,6 +1,8 @@
 """DRF endpoints for the PkgMgr extension."""
 
 from collections.abc import Mapping
+import csv
+from datetime import datetime
 import functools
 import json
 import logging
@@ -11,14 +13,16 @@ from asset.inventory_base.scope import AssetScopeMixin, visible_asset_ids_for
 from django.conf import settings as django_settings
 from django.db import connections, transaction
 from django.db.models import Count, Max, Q, Sum
+from django.http import StreamingHttpResponse
 from deployment.result.models import Result
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError as DRFValidationError
-from rest_framework.filters import OrderingFilter, SearchFilter
+from rest_framework.filters import OrderingFilter, SearchFilter, search_smart_split
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 
 from permission.permissions import DefaultModelPermissions
@@ -83,6 +87,137 @@ CONFIRMATION_FIELDS = (
     "confirmed_close_processes",
     "confirmed_close_processes_by_os",
 )
+
+# Streaming CSV exports: rows are pulled from the database in chunks, so a
+# fleet-wide export never materialises its full result set in memory.
+CSV_STREAM_CHUNK = 500
+# Spreadsheet formula-injection prefixes (=, +, @), plus leading tab/CR/LF
+# which spreadsheets also interpret as formula/start-of-cell markers. A bare
+# leading '-' is NOT prefixed: it is common in legitimate data (machine names,
+# version strings) and is not a formula trigger in Excel or Google Sheets.
+CSV_DANGEROUS_PREFIXES = ("=", "+", "@", "\t", "\r", "\n")
+
+# The search/ordering contract of the machines list, shared with its export.
+MACHINE_SEARCH_FIELDS = ("asset__name", "manager")
+MACHINE_ORDERING_FIELDS = ("last_scan", "pending_upgrade_count", "manager")
+MACHINE_DEFAULT_ORDERING = ("asset_id", "manager")
+# the installed list contract, shared with its export
+INSTALLED_ORDERING_FIELDS = (
+    "package_identifier",
+    "name",
+    "last_seen",
+    "installed_version",
+)
+INSTALLED_DEFAULT_ORDERING = ("package_identifier",)
+
+
+def _operator(request):
+    """The acting user, for audit records: a username, never the object."""
+
+    user = getattr(request, "user", None)
+    if user is None or not getattr(user, "is_authenticated", False):
+        return "anonymous"
+    username = getattr(user, "username", "")
+    return username or f"user#{getattr(user, 'pk', '?')}"
+
+
+# --- shared list filters (list endpoints and exports use the same ones) -----
+
+
+def _search_terms(params):
+    """DRF SearchFilter term splitting: quoted phrases stay one term."""
+
+    raw = str(params.get("search") or "")
+    return [term for term in search_smart_split(raw) if term]
+
+
+def _apply_search(queryset, params, fields):
+    """SearchFilter semantics: terms are ANDed, fields within a term ORed."""
+
+    for term in _search_terms(params):
+        term_filter = Q()
+        for field in fields:
+            term_filter |= Q(**{f"{field}__icontains": term})
+        queryset = queryset.filter(term_filter)
+    return queryset
+
+
+def _apply_ordering(queryset, params, allowed, default):
+    """OrderingFilter semantics on a whitelist, always ending with a unique
+    ``id`` tiebreaker so a streaming export is deterministic and resumable."""
+
+    ordering = str(params.get("ordering") or "").strip()
+    fields = []
+    for term in ordering.split(","):
+        term = term.strip()
+        if not term:
+            continue
+        name = term[1:] if term.startswith("-") else term
+        if name in allowed:
+            fields.append(term)
+    if not fields:
+        fields = list(default)
+    if not any(field.lstrip("-") == "id" for field in fields):
+        fields.append("id")
+    return queryset.order_by(*fields)
+
+
+def _apply_machine_filters(queryset, params):
+    """The PkgMachineStateViewSet filters, shared with the machines export."""
+
+    asset = params.get("asset")
+    if asset:
+        if not asset.isdigit():
+            raise DRFValidationError({"asset": ["must be an integer asset id"]})
+        queryset = queryset.filter(asset_id=int(asset))
+    manager = params.get("manager")
+    if manager:
+        queryset = queryset.filter(manager=manager)
+    return queryset
+
+
+def _installed_search_filter(queryset, raw, fields, max_terms):
+    """The installed free-text search: words are ANDed, fields ORed.
+
+    ``?search=`` is matched against the package identity, both versions, the
+    provider, the source and the machine name, and the query is split into
+    words that are ANDed: "winget edge" finds Microsoft Edge rows reported by
+    winget, in any word order.  DRF's SearchFilter cannot express that (it
+    matches one string against one field list).  A pathological query must
+    not turn into an unbounded OR/AND tree, hence ``max_terms``.
+    """
+
+    terms = [term for term in str(raw).replace(",", " ").split() if term]
+    for term in terms[:max_terms]:
+        term_filter = Q()
+        for field in fields:
+            term_filter |= Q(**{f"{field}__icontains": term})
+        queryset = queryset.filter(term_filter)
+    return queryset
+
+
+def _apply_installed_filters(queryset, params, search_fields, max_terms):
+    """The PkgInstalledViewSet filters, shared with the installed export."""
+
+    asset = (params.get("asset") or "").strip()
+    if asset:
+        # an id, or the machine name: "PPMX" is what users have at hand
+        if asset.isdigit():
+            queryset = queryset.filter(asset_id=int(asset))
+        else:
+            queryset = queryset.filter(asset__name__icontains=asset)
+    search = (params.get("search") or "").strip()
+    if search:
+        queryset = _installed_search_filter(queryset, search, search_fields, max_terms)
+    upgradable = params.get("upgradable")
+    if upgradable is not None:
+        if upgradable.lower() not in ("true", "false", "1", "0"):
+            raise DRFValidationError({"upgradable": ["must be true or false"]})
+        queryset = queryset.filter(is_upgradable=upgradable.lower() in ("true", "1"))
+    manager = params.get("manager")
+    if manager:
+        queryset = queryset.filter(manager=manager)
+    return queryset
 
 
 def _runner_entries_for(asset_ids, manager="", groups=None):
@@ -220,16 +355,9 @@ class PkgMachineStateViewSet(AssetScopeMixin, viewsets.ReadOnlyModelViewSet):
     queryset = PkgMachineState.objects.select_related("asset").defer("last_payload")
 
     def get_queryset(self):
-        queryset = super().get_queryset()
-        asset = self.request.query_params.get("asset")
-        if asset:
-            if not asset.isdigit():
-                raise DRFValidationError({"asset": ["must be an integer asset id"]})
-            queryset = queryset.filter(asset_id=int(asset))
-        manager = self.request.query_params.get("manager")
-        if manager:
-            queryset = queryset.filter(manager=manager)
-        return queryset
+        return _apply_machine_filters(
+            super().get_queryset(), self.request.query_params
+        )
 
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())
@@ -252,6 +380,9 @@ class PkgInstalledViewSet(AssetScopeMixin, viewsets.ReadOnlyModelViewSet):
     words that are ANDed: "winget edge" finds Microsoft Edge rows reported by
     winget, in any word order.  DRF's SearchFilter is not used because it
     matches one string against one field list and cannot express that.
+
+    The filter implementation lives in ``_apply_installed_filters`` so the
+    streaming CSV export applies exactly the same filters.
     """
 
     permission_classes = [DefaultModelPermissions]
@@ -280,38 +411,220 @@ class PkgInstalledViewSet(AssetScopeMixin, viewsets.ReadOnlyModelViewSet):
     MAX_SEARCH_TERMS = 6
 
     def _search_filter(self, queryset, raw):
-        terms = [term for term in str(raw).replace(",", " ").split() if term]
-        for term in terms[: self.MAX_SEARCH_TERMS]:
-            term_filter = Q()
-            for field in self.SEARCH_FIELDS:
-                term_filter |= Q(**{f"{field}__icontains": term})
-            queryset = queryset.filter(term_filter)
-        return queryset
+        return _installed_search_filter(
+            queryset, raw, self.SEARCH_FIELDS, self.MAX_SEARCH_TERMS
+        )
 
     def get_queryset(self):
-        queryset = super().get_queryset()
+        return _apply_installed_filters(
+            super().get_queryset(),
+            self.request.query_params,
+            self.SEARCH_FIELDS,
+            self.MAX_SEARCH_TERMS,
+        )
+
+
+# --- streaming CSV exports -------------------------------------------------
+#
+# Both exports serve the complete filtered result set of their list endpoint
+# (same scoping, same filters, deterministic ordering, no pagination) as one
+# streamed CSV file.  The response is produced one line at a time and the
+# database is read through ``.iterator()`` in CSV_STREAM_CHUNK batches, so a
+# fleet-wide export never holds every row in memory.  Driver cursor buffering
+# is backend-dependent and is not claimed to be bounded on every database.
+# Throttling is per process with Django's default LocMemCache; a shared cache
+# is required for a fleet-global limit.
+
+
+def _csv_cell(value):
+    """One CSV cell, with spreadsheet formula-injection mitigation.
+
+    Cells beginning with = + @ or a leading tab/CR/LF are prefixed with an
+    apostrophe so Excel and Google Sheets treat them as text instead of a
+    formula or control marker.
+    """
+
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        text = value.isoformat()
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    else:
+        text = str(value)
+    if text[:1] in CSV_DANGEROUS_PREFIXES:
+        return "'" + text
+    return text
+
+
+class _Echo:
+    """Pseudo-buffer: csv.writer returns the string passed to write()."""
+
+    def write(self, value):
+        return value
+
+
+def _stream_csv(header, rows):
+    """Yield CSV lines: the header first, then one line per row."""
+
+    writer = csv.writer(_Echo())
+    yield writer.writerow([_csv_cell(cell) for cell in header])
+    for row in rows:
+        yield writer.writerow([_csv_cell(cell) for cell in row])
+
+
+class PkgmgrExportThrottle(UserRateThrottle):
+    """Bounds unpaginated streaming exports (full filtered result sets)."""
+
+    scope = "pkgmgr_export"
+    rate = "30/min"
+
+
+class MachinesExportPermission(DefaultModelPermissions):
+    """Machines export reads state rows: requires the state view permission."""
+
+    def has_permission(self, request, view):
+        return super().has_permission(request, view) and request.user.has_perm(
+            "pkgmgr.view_pkgmachinestate"
+        )
+
+
+class InstalledExportPermission(DefaultModelPermissions):
+    """Installed export reads installed rows: requires its view permission."""
+
+    def has_permission(self, request, view):
+        return super().has_permission(request, view) and request.user.has_perm(
+            "pkgmgr.view_pkginstalled"
+        )
+
+
+class _BaseExportView(APIView):
+    """Scoped, permissioned, streaming CSV export (unpaginated by design)."""
+
+    throttle_classes = [PkgmgrExportThrottle]
+    filename = "pkgmgr-export.csv"
+    header = ()
+
+    def get_queryset(self):
+        raise NotImplementedError
+
+    def get_rows(self, queryset):
+        raise NotImplementedError
+
+    def get(self, request):
+        queryset = self.get_queryset()
+        response = StreamingHttpResponse(
+            _stream_csv(self.header, self.get_rows(queryset)),
+            content_type="text/csv; charset=utf-8",
+        )
+        response["Content-Disposition"] = f'attachment; filename="{self.filename}"'
+        return response
+
+
+class PkgMachinesExportView(_BaseExportView):
+    """Streaming CSV export of machine states (machines list filters)."""
+
+    permission_classes = [MachinesExportPermission]
+    filename = "pkgmgr-machines-export.csv"
+    header = (
+        "id",
+        "asset",
+        "asset_name",
+        "manager",
+        "pm_available",
+        "pm_version",
+        "last_scan",
+        "pending_upgrade_count",
+        "last_error",
+        "last_inventory_id",
+    )
+
+    def get_queryset(self):
         params = self.request.query_params
-        asset = (params.get("asset") or "").strip()
-        if asset:
-            # an id, or the machine name: "PPMX" is what users have at hand
-            if asset.isdigit():
-                queryset = queryset.filter(asset_id=int(asset))
-            else:
-                queryset = queryset.filter(asset__name__icontains=asset)
-        search = (params.get("search") or "").strip()
-        if search:
-            queryset = self._search_filter(queryset, search)
-        upgradable = params.get("upgradable")
-        if upgradable is not None:
-            if upgradable.lower() not in ("true", "false", "1", "0"):
-                raise DRFValidationError({"upgradable": ["must be true or false"]})
-            queryset = queryset.filter(
-                is_upgradable=upgradable.lower() in ("true", "1")
+        queryset = _scoped(
+            PkgMachineState.objects.select_related("asset").defer("last_payload"),
+            self.request,
+        )
+        queryset = _apply_machine_filters(queryset, params)
+        queryset = _apply_search(queryset, params, MACHINE_SEARCH_FIELDS)
+        return _apply_ordering(
+            queryset, params, MACHINE_ORDERING_FIELDS, MACHINE_DEFAULT_ORDERING
+        )
+
+    def get_rows(self, queryset):
+        for state in queryset.iterator(chunk_size=CSV_STREAM_CHUNK):
+            yield (
+                state.id,
+                state.asset_id,
+                state.asset.name if state.asset_id else "",
+                state.manager,
+                state.pm_available,
+                state.pm_version,
+                state.last_scan,
+                state.pending_upgrade_count,
+                state.last_error,
+                state.last_inventory_id,
             )
-        manager = params.get("manager")
-        if manager:
-            queryset = queryset.filter(manager=manager)
-        return queryset
+
+
+class PkgInstalledExportView(_BaseExportView):
+    """Streaming CSV export of installed rows (installed list filters)."""
+
+    permission_classes = [InstalledExportPermission]
+    filename = "pkgmgr-installed-export.csv"
+    header = (
+        "id",
+        "asset",
+        "asset_name",
+        "package_id",
+        "manager",
+        "source",
+        "name",
+        "installed_version",
+        "available_version",
+        "scope",
+        "is_upgradable",
+        "user_scope_only",
+        "close_before_install",
+        "process_list",
+        "last_seen",
+    )
+
+    def get_queryset(self):
+        params = self.request.query_params
+        queryset = _scoped(
+            PkgInstalled.objects.select_related("asset", "package"), self.request
+        )
+        queryset = _apply_installed_filters(
+            queryset,
+            params,
+            PkgInstalledViewSet.SEARCH_FIELDS,
+            PkgInstalledViewSet.MAX_SEARCH_TERMS,
+        )
+        return _apply_ordering(
+            queryset, params, INSTALLED_ORDERING_FIELDS, INSTALLED_DEFAULT_ORDERING
+        )
+
+    def get_rows(self, queryset):
+        for row in queryset.iterator(chunk_size=CSV_STREAM_CHUNK):
+            package = row.package
+            yield (
+                row.id,
+                row.asset_id,
+                row.asset.name if row.asset_id else "",
+                row.package_identifier,
+                row.manager,
+                row.source,
+                row.name,
+                row.installed_version,
+                row.available_version,
+                row.scope,
+                row.is_upgradable,
+                row.user_scope_only,
+                bool(package and package.close_before_install),
+                package.process_list if package else "",
+                row.last_seen,
+            )
 
 
 def _target_error(exc):
@@ -769,6 +1082,18 @@ class PkgmgrRepoIndexRefreshView(APIView):
             )
         summary = refresh_summary(results)
         summary["force"] = force
+        # Audit record: who rebuilt which repository indexes, and the outcome.
+        logger.info(
+            "pkgmgr repository index refresh by %s: repositories=%s force=%s "
+            "refreshed=%s recent=%s skipped=%s failed=%s",
+            _operator(request),
+            "all" if repo_ids is None else sorted(repo_ids),
+            force,
+            summary["refreshed"],
+            summary["recent"],
+            summary["skipped"],
+            summary["failed"],
+        )
         succeeded = summary["refreshed"] + summary["recent"] + summary["skipped"]
         # Honest status: a run where every repository failed is a failure,
         # a partial run stays 200 with the failed rows in the body.
@@ -784,6 +1109,19 @@ class PkgRepositoryViewSet(viewsets.ModelViewSet):
     search_fields = ["name", "url", "notes"]
     ordering_fields = ["name", "manager", "updated_at"]
     queryset = PkgRepository.objects.all()
+
+    def perform_create(self, serializer):
+        super().perform_create(serializer)
+        repo = serializer.instance
+        # Audit record: who registered which repository.  The URL is never
+        # logged - a mirror URL can carry embedded credentials.
+        logger.info(
+            "pkgmgr repository #%s (%s) %r registered by %s",
+            repo.pk,
+            repo.manager,
+            repo.name,
+            _operator(self.request),
+        )
 
 
 class RolloutPermissions(DefaultModelPermissions):
@@ -871,6 +1209,19 @@ class PkgmgrRepoRolloutView(APIView):
             for repo in repos
             if repo.manager == "pacman"
         ]
+        # Audit record: who rolled out which repositories, to how many
+        # targets.  The target ids themselves are deliberately not logged.
+        logger.info(
+            "pkgmgr rollout by %s: repositories=%s target_type=%s targets=%s "
+            "packages=%s skipped=%s override=%s",
+            _operator(request),
+            [repo.id for repo in repos],
+            target_type,
+            len(asset_ids),
+            len(packages),
+            len(skipped or []),
+            override,
+        )
         return Response(
             {
                 "packages": [package.id for package in packages],
@@ -1521,6 +1872,18 @@ class PkgmgrAutomationRunView(APIView):
         except Exception as exc:
             logger.exception("pkgmgr: manual automation run failed")
             return Response({"detail": _failure_detail("run failed", exc)}, status=500)
+        # Audit record: who started the automation run and what it produced.
+        outcome = result if isinstance(result, dict) else {}
+        logger.info(
+            "pkgmgr automation run by %s: scope=%s targets=%s created=%s "
+            "failed=%s skipped=%s",
+            _operator(request),
+            "settings" if resolved_scope is None else "resolved",
+            "unresolved" if resolved_scope is None else len(resolved_scope),
+            outcome.get("created", "?"),
+            outcome.get("failed", 0),
+            outcome.get("skipped", ""),
+        )
         return Response(result)
 
 
@@ -1544,6 +1907,14 @@ class PkgmgrPruneView(APIView):
         else:
             asset_ids = visible
         deleted = prune_stale(asset_ids=asset_ids)
+        # Audit record: who pruned, inside which scope, and how much went.
+        logger.info(
+            "pkgmgr prune by %s: scope=%s targets=%s deleted=%s",
+            _operator(request),
+            "all" if asset_ids is None else "explicit",
+            "unrestricted" if asset_ids is None else len(asset_ids),
+            deleted,
+        )
         return Response({"deleted": deleted})
 
 
@@ -1674,4 +2045,11 @@ class PkgmgrScanRunView(APIView):
             if visible is not None:
                 asset_ids = [pk for pk in asset_ids if pk in set(visible)]
         summary = assign_scan(settings_obj, asset_ids=asset_ids)
+        # Audit record: who requested a quick scan, over how many machines.
+        logger.info(
+            "pkgmgr quick scan requested by %s: targets=%s assigned=%s",
+            _operator(request),
+            summary.get("targets"),
+            summary.get("assigned"),
+        )
         return Response({"status": "ok", **summary})
