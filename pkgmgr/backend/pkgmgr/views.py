@@ -967,20 +967,25 @@ class PkgmgrDashboardView(APIView):
         # Compute the global ranking independently from every scoped
         # upgradable row.  Combining only per-provider top tens can omit a
         # package ranked below #10 in each provider but first fleet-wide.
-        # Identity is package_identifier + display name, so identical IDs
-        # from several providers contribute to one global Count(asset,
-        # distinct=True), and the database returns at most ten rows.
+        # Identity is the provider's package identifier alone: a display name
+        # is not stable, because vendors embed the build in it (winget reports
+        # "IrfanView 4.70 (64-bit)" and "IrfanView 4.72 (64-bit)" for the same
+        # IrfanView.IrfanView package).  Grouping by name therefore split one
+        # package into several chart entries and undercounted its machines.
         top_packages = list(
             installed.filter(is_upgradable=True)
             .order_by()
-            .values("package_identifier", "name")
+            .values("package_identifier")
             .annotate(count=Count("asset", distinct=True))
-            .order_by("-count", "package_identifier", "name")[:10]
+            .order_by("-count", "package_identifier")[:10]
         )
         for row in top_packages:
             # A global row can span providers; retain the old response key
             # without falsely attributing it to one arbitrary manager.
             row["manager"] = ""
+            # The chart labels the bar with this value: the stable package
+            # identifier, never an arbitrary versioned display name.
+            row["name"] = row["package_identifier"]
         return Response(
             {
                 "machines": machines_stats,

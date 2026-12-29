@@ -1111,13 +1111,12 @@ def test_dashboard_global_top_ten_is_independent_and_all_rankings_are_sql_bounde
     top = response.data["top_packages"]
     assert len(top) == 10
     assert top[0]["package_identifier"] == "combined"
-    assert top[0]["name"] == "Combined package"
+    # the chart label is the stable package identifier, not a display name
+    assert top[0]["name"] == "combined"
     assert top[0]["count"] == 18
     assert top[0]["manager"] == ""
-    assert len({(row["package_identifier"], row["name"]) for row in top}) == 10
-    ranking_keys = [
-        (-row["count"], row["package_identifier"], row["name"]) for row in top
-    ]
+    assert len({row["package_identifier"] for row in top}) == 10
+    ranking_keys = [(-row["count"], row["package_identifier"]) for row in top]
     assert ranking_keys == sorted(ranking_keys)
     for manager in ("apt", "flatpak"):
         provider_top = response.data["top_packages_by_manager"][manager]
@@ -1143,6 +1142,67 @@ def test_dashboard_global_top_ten_is_independent_and_all_rankings_are_sql_bounde
     assert source_row_count == 218
     assert returned_top_rows == 30
     assert len(top_queries) < returned_top_rows < source_row_count
+
+
+def test_dashboard_top_ten_groups_one_package_per_identifier(
+    db, user, api_rf, monkeypatch
+):
+    """A versioned display name must not split one package into two entries.
+
+    winget reports "IrfanView 4.70 (64-bit)" and "IrfanView 4.72 (64-bit)" for
+    the same IrfanView.IrfanView package, so grouping by name produced one bar
+    per installed version and undercounted the fleet.
+    """
+
+    settings = PkgSettings.load()
+    settings.disabled_managers = []
+    settings.save()
+    monkeypatch.setattr(views, "visible_asset_ids_for", lambda request: None)
+    machines = [
+        InventoryBase.objects.create(
+            name=f"irfan-{index}", uuid=f"irfan-{index}", osname="Microsoft Windows 11 Pro"
+        )
+        for index in range(3)
+    ]
+    # one catalog row (manager + package_id is unique); the display *name* is
+    # per installation and carries the build number, which is exactly why the
+    # chart must not group by it
+    package = PkgPackage.objects.create(
+        manager="winget", package_id="IrfanView.IrfanView", name="IrfanView"
+    )
+    PkgInstalled.objects.bulk_create(
+        [
+            PkgInstalled(
+                asset=machines[0], package=package, manager="winget",
+                package_identifier="IrfanView.IrfanView",
+                name="IrfanView 4.70 (64-bit)", installed_version="4.70",
+                is_upgradable=True,
+            ),
+            PkgInstalled(
+                asset=machines[1], package=package, manager="winget",
+                package_identifier="IrfanView.IrfanView",
+                name="IrfanView 4.72 (64-bit)", installed_version="4.72",
+                is_upgradable=True,
+            ),
+            PkgInstalled(
+                asset=machines[2], package=package, manager="winget",
+                package_identifier="IrfanView.IrfanView",
+                name="IrfanView 4.72 (64-bit)", installed_version="4.72",
+                is_upgradable=True,
+            ),
+        ]
+    )
+
+    view = views.PkgmgrDashboardView()
+    request = _get_request(view, api_rf, "/pkgmgr/dashboard/", user)
+    response = view.get(request)
+    assert response.status_code == 200
+    top = response.data["top_packages"]
+    assert len(top) == 1
+    assert top[0]["package_identifier"] == "IrfanView.IrfanView"
+    # the bar is labelled with the stable package name, not a build number
+    assert top[0]["name"] == "IrfanView.IrfanView"
+    assert top[0]["count"] == 3
 
 
 def test_dashboard_exposes_the_installed_extension_version(
