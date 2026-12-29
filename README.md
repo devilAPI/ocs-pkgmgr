@@ -30,7 +30,7 @@
 | 🚀 **Deploy** | Install, upgrade, reinstall and uninstall any package on a machine, a tag or a union of tags — all through the native v3 deployment engine |
 | ⬆️ **Update management** | One-click *upgrade all* per machine / tag / multi-tag, idempotent by design |
 | ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope, recurrence and e-mail notification |
-| 📊 **Analytics** | Dashboard with semantic update-status buckets (no updates → 50+), per-provider split, top pending packages — click a slice to drill down to the machines |
+| 📊 **Analytics** | Dashboard with headline numbers (machines reporting, machines with/without a package manager, provider coverage %, pending upgrades), semantic update-status buckets (no updates → 50+), per-provider split, top pending packages — click a slice to drill down to the machines |
 | 🔎 **Search & deploy** | Real upstream search: packages.debian.org (binary packages), AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports and a cached Homebrew index — deploy straight from the results |
 | 🗂 **Repositories** | Roll out custom package repositories (apt / pacman / dnf / flatpak / winget) per machine or tag; existing client configurations are never touched unless you explicitly override |
 | 🧹 **Retention** | Automatic cleanup of jobs, generated deployment packages and stale inventory rows |
@@ -93,6 +93,22 @@ set as a reboot, brew only when its output states that a reboot is required,
 winget maps exit 3010 / `0x8A150109`; flatpak and snap log a restart hint only.
 pkgmgr itself does not query CVE feeds — see
 [`cve-feasability.md`](cve-feasability.md).
+
+### What the dashboard numbers mean
+
+The overview card at the top of the dashboard counts machines, not rows:
+
+| Number | Meaning |
+|---|---|
+| **Machines reporting** | every machine with at least one package state row — **including machines that have no supported package manager at all** (a bare Windows install without App Installer reports `pm_available = false` and still counts here) |
+| **With a package manager** | machines where at least one provider is actually available |
+| **Without a package manager** | the difference: reporting machines the extension cannot patch. These are the machines worth looking at — install a provider (winget/App Installer, apt, …) or add the host to the inventory exclusion list |
+| **Provider coverage** | the share of reporting machines that have at least one supported package manager, one decimal. Green at 100 %, amber while any machine lacks one |
+| **Pending upgrades** | the fleet-wide sum of upgradable packages over all reporting machines |
+
+The split is measured before the enabled/disabled provider filter: switching a
+provider off in Settings hides its tab and its pie slice but does not turn a
+machine that *has* it into a machine without a package manager.
 
 ### Package data freshness (quick scan)
 

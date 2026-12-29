@@ -260,7 +260,13 @@
     "machines_empty": "Aucune machine n'a encore envoyé de données de paquets.",
     "machines_hint": "Une ligne par machine. Cliquez sur un en-tête de colonne pour trier ; le nombre est le total sur tous les gestionnaires disponibles et l'infobulle des badges donne le détail par gestionnaire. Les données se rafraîchissent au prochain contact de l'agent.",
     "group_identical": "Regrouper les paquets identiques",
-    "machines_provider_pending": "{manager} : {count} mise(s) à jour en attente"
+    "machines_provider_pending": "{manager} : {count} mise(s) à jour en attente",
+    "dashboard_overview": "Vue d'ensemble",
+    "stat_machines_reporting": "Machines remontant des données",
+    "stat_machines_with_manager": "Avec un gestionnaire de paquets",
+    "stat_machines_without_manager": "Sans gestionnaire de paquets",
+    "stat_manager_coverage": "Couverture des gestionnaires",
+    "dashboard_overview_hint": "Les machines remontantes incluent celles sans aucun gestionnaire de paquets pris en charge ; le pourcentage est la part des machines remontantes qui en ont au moins un (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Les mises à jour en attente sont comptées sur toutes les machines remontantes."
   },
   "category.Package managers": "Gestionnaires de paquets"
 }

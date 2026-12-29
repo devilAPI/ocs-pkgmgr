@@ -1077,6 +1077,60 @@ test("jobs keep raw ISO created_at and open retry review without a direct POST",
 	assert.match(other.listWarning, /error_refresh_list/)
 })
 
+test("dashboard overview card reports machine coverage, including machines without a manager", async () => {
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp)
+	// No coverage object from an older backend: zeros, never NaN/undefined.
+	ctx.stats = {}
+	assert.deepEqual(ctx.coverage, {
+		machines_reporting: 0,
+		machines_with_manager: 0,
+		machines_without_manager: 0,
+		manager_coverage_percent: 0,
+		machines_with_updates: 0,
+		pending_upgrades: 0,
+	})
+	assert.equal(ctx.coverageVariant, "text-muted")
+
+	ctx.stats = {
+		coverage: {
+			machines_reporting: 23,
+			machines_with_manager: 20,
+			machines_without_manager: 3,
+			manager_coverage_percent: 87,
+			machines_with_updates: 11,
+			pending_upgrades: 34,
+		},
+	}
+	// 23 reporting = machines without any package manager included
+	assert.equal(ctx.coverage.machines_reporting, 23)
+	assert.equal(ctx.coverage.machines_without_manager, 3)
+	assert.equal(ctx.coveragePercentText, "87%")
+	assert.equal(ctx.coverageVariant, "text-warning")
+	ctx.stats.coverage.machines_without_manager = 0
+	ctx.stats.coverage.manager_coverage_percent = 100
+	ctx.stats.coverage.machines_with_manager = 23
+	assert.equal(ctx.coverageVariant, "text-success")
+	assert.equal(ctx.coveragePercentText, "100%")
+
+	// The card renders the numbers (the winupdate dashboard style) and a
+	// footer that explains what "reporting" means.
+	const template = comp.template
+	assert.match(template, /pkgmgr\.dashboard_overview/)
+	for (const key of [
+		"stat_machines_reporting",
+		"stat_machines_with_manager",
+		"stat_machines_without_manager",
+		"stat_manager_coverage",
+		"pending_upgrades",
+		"dashboard_overview_hint",
+	]) {
+		assert.ok(template.includes(`pkgmgr.${key}`), `card uses ${key}`)
+	}
+	assert.match(template, /coverage\.machines_reporting/)
+	assert.match(template, /coveragePercentText/)
+})
+
 test("dashboard drilldown uses bucket/manager endpoint", async () => {
 	const generic = makeGeneric({
 		get: async () => ({

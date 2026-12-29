@@ -1356,6 +1356,74 @@ def test_by_manager_chart_counts_only_available_managers(assets, user, api_rf, m
     assert set(by_manager) == {"apt", "flatpak", "none"}
 
 
+def test_dashboard_coverage_counts_machines_without_any_manager(
+    assets, user, api_rf, monkeypatch
+):
+    """The overview numbers describe machines, not providers.
+
+    A reporting machine whose providers are all unavailable (bare Windows
+    without App Installer, or any host with no supported package manager) has
+    to appear in "machines reporting" *and* in the "without a package
+    manager" count, because that is the number an admin acts on. The
+    percentage is the share of reporting machines with at least one usable
+    provider, and the disabled-provider setting must not hide a machine that
+    does have one.
+    """
+
+    # assets[0]: winget usable, one upgradable package
+    PkgMachineState.objects.create(
+        asset=assets[0], manager="winget", pm_available=True, pending_upgrade_count=1
+    )
+    winget_pkg = PkgPackage.objects.create(
+        manager="winget", package_id="Test.Pkg", name="Test Pkg"
+    )
+    PkgInstalled.objects.create(
+        asset=assets[0],
+        package=winget_pkg,
+        package_identifier="Test.Pkg",
+        manager="winget",
+        name="Test Pkg",
+        installed_version="1.0",
+        available_version="2.0",
+        is_upgradable=True,
+    )
+    # assets[1]: reports, but no provider is usable
+    PkgMachineState.objects.create(
+        asset=assets[1], manager="winget", pm_available=False, last_error="no winget"
+    )
+    PkgMachineState.objects.create(
+        asset=assets[1], manager="", pm_available=False
+    )
+    # assets[2]: apt usable, nothing upgradable
+    PkgMachineState.objects.create(asset=assets[2], manager="apt", pm_available=True)
+    # assets[3] never reported and must not be counted at all
+
+    monkeypatch.setattr(views, "visible_asset_ids_for", lambda request: None)
+    view = views.PkgmgrDashboardView()
+    request = _get_request(view, api_rf, "/pkgmgr/dashboard/", user)
+    response = view.get(request)
+
+    coverage = response.data["coverage"]
+    assert coverage["machines_reporting"] == 3
+    assert coverage["machines_with_manager"] == 2
+    assert coverage["machines_without_manager"] == 1
+    assert coverage["manager_coverage_percent"] == 66.7
+    assert coverage["machines_with_updates"] == 1
+    assert coverage["pending_upgrades"] == 1
+
+    # Disabling the provider does not turn assets[0] into a machine without a
+    # package manager: coverage describes the machine, the pies describe what
+    # the extension currently collects.
+    settings_row = PkgSettings.load()
+    settings_row.disabled_managers = ["winget"]
+    settings_row.save()
+    request = _get_request(view, api_rf, "/pkgmgr/dashboard/", user)
+    response = view.get(request)
+    coverage = response.data["coverage"]
+    assert coverage["machines_with_manager"] == 2
+    assert coverage["machines_without_manager"] == 1
+
+
 def test_storage_failure_names_the_media_root():
     """An unwritable file store must not surface as an opaque failure.
 

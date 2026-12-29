@@ -135,6 +135,41 @@ export async function createComponent(api) {
 					colors: bucketColors,
 				}
 			},
+			// Headline numbers (same card style as the winupdate dashboard):
+			// the backend reports them as one aggregate object, and an older
+			// backend without it degrades to zeros instead of breaking the
+			// page.
+			coverage() {
+				const raw = this.stats?.coverage
+				const cov = raw && typeof raw === "object" ? raw : {}
+				return {
+					machines_reporting: Number(cov.machines_reporting) || 0,
+					machines_with_manager: Number(cov.machines_with_manager) || 0,
+					machines_without_manager: Number(cov.machines_without_manager) || 0,
+					manager_coverage_percent: Number(cov.manager_coverage_percent) || 0,
+					machines_with_updates: Number(cov.machines_with_updates) || 0,
+					pending_upgrades: Number(cov.pending_upgrades) || 0,
+				}
+			},
+			// "42.9 %" - one decimal, locale aware separator
+			coveragePercentText() {
+				const value = this.coverage.manager_coverage_percent
+				let text = String(value)
+				try {
+					text = new Intl.NumberFormat(this.$i18n.locale, {
+						maximumFractionDigits: 1,
+					}).format(value)
+				} catch (e) {
+					text = String(value)
+				}
+				return `${text}%`
+			},
+			// green once every reporting machine has a provider, amber
+			// otherwise (a fleet without coverage cannot be patched at all)
+			coverageVariant() {
+				if (!this.coverage.machines_reporting) return "text-muted"
+				return this.coverage.machines_without_manager ? "text-warning" : "text-success"
+			},
 			managerPieOptions() {
 				return { ...this.pieOptions, labels: this.managerLabels }
 			},
@@ -483,6 +518,46 @@ export async function createComponent(api) {
 						:message="automationStatusMessage"
 						class="mb-3"
 					/>
+					<div class="row g-3 mb-3">
+						<div class="col-12">
+							<div class="card h-100">
+								<div class="card-header">{{ $t('pkgmgr.dashboard_overview') }}</div>
+								<div class="card-body d-flex flex-wrap align-items-center justify-content-center text-center gap-4">
+									<div>
+										<h2 class="mb-1 fw-bold">{{ coverage.machines_reporting }}</h2>
+										<span class="text-muted small">{{ $t('pkgmgr.stat_machines_reporting') }}</span>
+									</div>
+									<div class="vr"></div>
+									<div>
+										<h2 class="mb-1 fw-bold text-success">{{ coverage.machines_with_manager }}</h2>
+										<span class="text-muted small">{{ $t('pkgmgr.stat_machines_with_manager') }}</span>
+									</div>
+									<div class="vr"></div>
+									<div>
+										<h2 class="mb-1 fw-bold" :class="coverage.machines_without_manager ? 'text-warning' : ''">
+											{{ coverage.machines_without_manager }}
+										</h2>
+										<span class="text-muted small">{{ $t('pkgmgr.stat_machines_without_manager') }}</span>
+									</div>
+									<div class="vr"></div>
+									<div>
+										<h2 class="mb-1 fw-bold" :class="coverageVariant">{{ coveragePercentText }}</h2>
+										<span class="text-muted small">{{ $t('pkgmgr.stat_manager_coverage') }}</span>
+									</div>
+									<div class="vr"></div>
+									<div>
+										<h2 class="mb-1 fw-bold" :class="coverage.pending_upgrades ? 'text-danger' : ''">
+											{{ coverage.pending_upgrades }}
+										</h2>
+										<span class="text-muted small">{{ $t('pkgmgr.pending_upgrades') }}</span>
+									</div>
+								</div>
+								<div class="card-footer text-muted small">
+									{{ $t('pkgmgr.dashboard_overview_hint') }}
+								</div>
+							</div>
+						</div>
+					</div>
 					<div class="row g-3">
 						<div class="col-md-6">
 							<div class="card h-100">

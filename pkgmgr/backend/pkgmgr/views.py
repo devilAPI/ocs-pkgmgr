@@ -855,6 +855,54 @@ def _machine_bucket_counts(states):
     }
 
 
+def _machine_coverage(states, request):
+    """Headline machine numbers for the dashboard cards.
+
+    ``states`` must be the *unfiltered* state queryset (only visibility
+    scoping applied): a machine that reports package data but has no usable
+    provider is a real machine and has to be counted, not hidden.
+
+    - ``machines_reporting``: every machine with at least one state row, which
+      includes machines whose rows all say ``pm_available = False`` (no
+      supported package manager installed, e.g. a bare Windows install
+      without App Installer / winget).
+    - ``machines_with_manager`` / ``machines_without_manager``: the split by
+      whether any row reports an available provider.
+    - ``manager_coverage_percent``: share of reporting machines with at least
+      one supported package manager, rounded to one decimal (0 without data).
+    - ``machines_with_updates`` / ``pending_upgrades``: machines with at least
+      one upgradable package and the fleet-wide sum of pending upgrades.
+
+    Four aggregate queries, no per-machine rows cross into Python.
+    """
+
+    reporting = states.order_by().values("asset_id").distinct().count()
+    with_manager = (
+        states.filter(pm_available=True)
+        .exclude(manager="")
+        .order_by()
+        .values("asset_id")
+        .distinct()
+        .count()
+    )
+    # Same visibility scoping as the state rows the cards describe.
+    upgradable = _scoped(PkgInstalled.objects.filter(is_upgradable=True), request)
+    machines_with_updates = (
+        upgradable.order_by().values("asset_id").distinct().count()
+    )
+    pending_upgrades = upgradable.count()
+    without_manager = max(0, reporting - with_manager)
+    percent = round(with_manager * 100.0 / reporting, 1) if reporting else 0.0
+    return {
+        "machines_reporting": reporting,
+        "machines_with_manager": with_manager,
+        "machines_without_manager": without_manager,
+        "manager_coverage_percent": percent,
+        "machines_with_updates": machines_with_updates,
+        "pending_upgrades": pending_upgrades,
+    }
+
+
 def _pending_bucket(pending):
     if pending == 0:
         return "no_updates"
@@ -911,6 +959,10 @@ class PkgmgrDashboardView(APIView):
         managers = [manager for manager in MANAGER_ORDER if manager not in disabled]
         states = _scoped(PkgMachineState.objects.all(), request)
         installed = _scoped(PkgInstalled.objects.all(), request)
+        # Provider coverage describes the machines themselves, so it is
+        # measured before the enabled/disabled filter: a machine whose only
+        # package manager is switched off in Settings still *has* one.
+        coverage = _machine_coverage(states, request)
         if disabled:
             states = states.exclude(manager__in=disabled)
             installed = installed.exclude(manager__in=disabled)
@@ -989,6 +1041,11 @@ class PkgmgrDashboardView(APIView):
         return Response(
             {
                 "machines": machines_stats,
+                # Headline numbers for the dashboard cards: how many machines
+                # report at all (including those without any package manager),
+                # how many of those have at least one, and how much work is
+                # pending fleet-wide.
+                "coverage": coverage,
                 "top_packages": top_packages,
                 "top_packages_by_manager": top_by_manager,
                 "by_manager": by_manager,
