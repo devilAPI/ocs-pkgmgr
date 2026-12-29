@@ -206,12 +206,15 @@ def test_exports_stream_and_do_not_materialise_the_result_set(
     assert isinstance(response, StreamingHttpResponse)
     assert response["Content-Type"] == "text/csv; charset=utf-8"
     assert "pkgmgr-machines-export.csv" in response["Content-Disposition"]
-    assert iterator_calls, "the export must use a chunked queryset iterator"
-    # every read goes through one chunked iterator, never a full fetch
-    assert all(size == CSV_STREAM_CHUNK for size in iterator_calls)
+    # building the response must not touch the database: the queryset is only
+    # read while the client consumes the stream
+    assert iterator_calls == [], "the export materialised the queryset early"
 
     body = b"".join(response.streaming_content)
     assert body.count(b"\n") == 1 + len(states)
+    assert iterator_calls, "the export must use a chunked queryset iterator"
+    # every read goes through one chunked iterator, never a full fetch
+    assert all(size == CSV_STREAM_CHUNK for size in iterator_calls)
 
 
 def test_machines_export_fails_only_when_the_stream_is_consumed(
@@ -303,9 +306,13 @@ def test_machines_export_matches_the_list_filters(admin, api_rf, states, assets)
         force_authenticate(request, admin)
         listing = views.PkgMachineStateViewSet.as_view({"get": "list"})(request)
         assert listing.status_code == 200, params
+        rows = (
+            listing.data["results"]
+            if isinstance(listing.data, dict)
+            else listing.data
+        )
         listed = [
-            [str(row["asset"]), row["asset_name"], row["manager"]]
-            for row in listing.data["results"]
+            [str(row["asset"]), row["asset_name"], row["manager"]] for row in rows
         ]
         assert exported == listed, params
 
@@ -563,12 +570,13 @@ def test_prune_logs_the_operator(admin, api_rf, assets, audit_log, monkeypatch):
 
 
 def test_repository_create_logs_the_operator(admin, api_rf, audit_log):
-    response = _post(
-        views.PkgRepositoryViewSet,
-        admin,
+    request = APIRequestFactory().post(
         "/pkgmgr/repositories/",
         {"name": "internal-dnf", "manager": "dnf", "url": "https://repo.example/dnf"},
+        format="json",
     )
+    force_authenticate(request, user=admin)
+    response = views.PkgRepositoryViewSet.as_view({"post": "create"})(request)
     assert response.status_code == 201, response.data
     messages = [
         message for message in audit_log.messages() if "registered by" in message

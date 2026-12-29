@@ -38,7 +38,7 @@
 // Display name: the injected category carries the exact internal name
 // "Package managers" and the plugin's own translation of it. The visible tab
 // label is looked up through the existing, already-shipped key
-// "category.Package managers" (see components/PkgAssetSlot.js); no new
+// the extension's own locale namespace (see components/PkgAssetSlot.js); no
 // top-level locale key is introduced by this mechanism.
 
 // Permissions required to see the PkgMgr asset tab (machine state and
@@ -58,7 +58,7 @@ export const BASE_WAIT_MS = 5000
 
 export const PKGMGR_DETAIL_CATEGORY_ID = 9000
 // Internal category name. It is the same string the plugin has always
-// injected, so "category.Package managers" (already shipped in en/fr/de)
+// injected; the label itself comes from the pkgmgr locale namespace, so
 // stays the display-name source. The tab lookup matches this exact string
 // within the asset's tablist and requires exactly one match, so a second
 // category with the same name makes the extension step back instead of

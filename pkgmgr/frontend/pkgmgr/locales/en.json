@@ -41,6 +41,9 @@
     "is_upgradable": "Upgradable",
     "no_packages": "No packages reported",
     "machine_section_title": "Packages",
+    "machine_category_title": "Package managers",
+    "export_csv": "Export CSV",
+    "error_export": "The export failed: {error}",
     "installed_packages": "Installed packages",
     "upgradable_only": "Upgradable only",
     "target_type": "Target type",
@@ -311,6 +314,5 @@
     "scope_summary_empty": "{type}: nothing selected yet",
     "scope_none_selected": "Nothing selected yet.",
     "scope_remove": "Remove from the selection"
-  },
-  "category.Package managers": "Package managers"
+  }
 }

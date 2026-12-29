@@ -270,10 +270,14 @@ export async function createComponent(api) {
 				}
 			},
 
+			// The label lives in the extension's own namespace: the suite rule is
+			// one top-level locale namespace per extension, so no "category.*"
+			// key is added to the core i18n tree. Core renders the synthetic
+			// category by its internal name and this relabels the tab.
 			categoryTitle() {
 				try {
-					if (this.$te("category." + CATEGORY_NAME)) {
-						return this.$t("category." + CATEGORY_NAME)
+					if (this.$te("pkgmgr.machine_category_title")) {
+						return this.$t("pkgmgr.machine_category_title")
 					}
 				} catch (e) {
 					/* fall through */

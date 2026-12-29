@@ -41,6 +41,9 @@
     "is_upgradable": "Mettable à jour",
     "no_packages": "Aucun paquet signalé",
     "machine_section_title": "Paquets",
+    "machine_category_title": "Gestionnaires de paquets",
+    "export_csv": "Exporter en CSV",
+    "error_export": "L'export a échoué : {error}",
     "installed_packages": "Paquets installés",
     "upgradable_only": "Mettables à jour uniquement",
     "target_type": "Type de cible",
@@ -311,6 +314,5 @@
     "scope_summary_empty": "{type} : rien de sélectionné",
     "scope_none_selected": "Rien n'est encore sélectionné.",
     "scope_remove": "Retirer de la sélection"
-  },
-  "category.Package managers": "Gestionnaires de paquets"
+  }
 }

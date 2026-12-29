@@ -41,6 +41,9 @@
     "is_upgradable": "Aktualisierbar",
     "no_packages": "Keine Pakete gemeldet",
     "machine_section_title": "Pakete",
+    "machine_category_title": "Paketverwaltungen",
+    "export_csv": "CSV exportieren",
+    "error_export": "Der Export ist fehlgeschlagen: {error}",
     "installed_packages": "Installierte Pakete",
     "upgradable_only": "Nur aktualisierbare",
     "target_type": "Zieltyp",
@@ -311,6 +314,5 @@
     "scope_summary_empty": "{type}: noch nichts ausgewählt",
     "scope_none_selected": "Noch nichts ausgewählt.",
     "scope_remove": "Aus der Auswahl entfernen"
-  },
-  "category.Package managers": "Paket-Manager"
+  }
 }
