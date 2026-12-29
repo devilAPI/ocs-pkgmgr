@@ -1244,11 +1244,12 @@ test("global Top 10 uses one capped list for short, long, and empty responses", 
 			count: 12 - index,
 		})),
 	}
-	assert.equal(ctx.topPackages.length, 10)
+	// twenty rows fit the chart now, so twelve rows are kept in full
+	assert.equal(ctx.topPackages.length, 12)
 	// biggest first: apexcharts draws the first horizontal category at the top,
 	// so the longest bar must be first in the list, not last
-	assert.deepEqual(ctx.topCategories, Array.from({ length: 10 }, (_, index) => `pkg-${index}`))
-	assert.deepEqual(ctx.topSeries[0].data, Array.from({ length: 10 }, (_, index) => 12 - index))
+	assert.deepEqual(ctx.topCategories, Array.from({ length: 12 }, (_, index) => `pkg-${index}`))
+	assert.deepEqual(ctx.topSeries[0].data, Array.from({ length: 12 }, (_, index) => 12 - index))
 	assert.equal(ctx.topCategories.length, ctx.topSeries[0].data.length)
 
 	// an unordered response is sorted by the console, not trusted
@@ -1299,6 +1300,33 @@ test("machines tab aggregates one row per machine and sums available providers",
 	// the request itself asks for the worst machines first, so the pagination
 	// ceiling cannot hide them; the client sorts again for the rendered table
 	assert.equal(generic.calls[0].arg.ordering, "-pending_upgrade_count")
+
+	// header clicks re-sort the same data set without a refetch
+	ctx.setSort("pending")
+	assert.equal(ctx.sortDir, "asc")
+	assert.deepEqual(ctx.rows.map((row) => row.pending), [2, 5])
+	ctx.setSort("pending")
+	assert.equal(ctx.sortDir, "desc")
+	assert.deepEqual(ctx.rows.map((row) => row.pending), [5, 2])
+	ctx.setSort("name")
+	assert.equal(ctx.sortKey, "name")
+	assert.equal(ctx.sortDir, "asc")
+	assert.deepEqual(ctx.rows.map((row) => row.name), ["PC-1", "PC-2"])
+	ctx.setSort("lastScan")
+	assert.equal(ctx.sortKey, "lastScan")
+	assert.deepEqual(ctx.rows.map((row) => row.name), ["PC-2", "PC-1"])
+	// the server hint follows the chosen column and direction
+	assert.equal(ctx.serverOrdering(), "-last_scan")
+	ctx.setSort("lastScan")
+	assert.equal(ctx.serverOrdering(), "last_scan")
+	ctx.setSort("name")
+	assert.equal(ctx.serverOrdering(), "")
+	// an unsortable column is ignored, and the icons/aria state follow along
+	assert.equal(ctx.sortIcon("lastScan"), "↕")
+	assert.equal(ctx.sortIcon("name"), "↑")
+	assert.equal(ctx.ariaSort("name"), "ascending")
+	ctx.setSort("providers")
+	assert.equal(ctx.sortKey, "name")
 
 	// the filter narrows the visible rows without touching the totals
 	ctx.filter = "pc-1"

@@ -6,7 +6,7 @@
     "tab_jobs": "Aufträge",
     "tab_settings": "Einstellungen",
     "dashboard_machines": "Maschinen nach Update-Status",
-    "dashboard_top_packages": "Top 10 Pakete mit ausstehenden Updates",
+    "dashboard_top_packages": "Top 20 Pakete mit ausstehenden Updates",
     "dashboard_drilldown": "Maschinen mit fehlenden Updates",
     "dashboard_pie_hint": "Klicken Sie auf ein Segment, um die Maschinen dieser Gruppe zu sehen.",
     "stat_no_updates": "Keine Updates nötig",
@@ -258,8 +258,9 @@
     "machines_total": "Maschinen mit Paketdaten",
     "machines_filter": "Nach Maschinenname filtern",
     "machines_empty": "Noch keine Maschine hat Paketdaten gemeldet.",
-    "machines_hint": "Eine Zeile pro Maschine: die Badges zeigen jeden Paketmanager mit seinen ausstehenden Updates, die Zahl ist die Summe über alle verfügbaren Manager. Die Daten aktualisieren sich beim nächsten Agent-Kontakt.",
-    "group_identical": "Identische Pakete gruppieren"
+    "machines_hint": "Eine Zeile pro Maschine. Spaltenkopf anklicken zum Sortieren; die Zahl ist die Summe über alle verfügbaren Paketmanager, der Badge-Tooltip nennt den Zähler je Manager. Die Daten aktualisieren sich beim nächsten Agent-Kontakt.",
+    "group_identical": "Identische Pakete gruppieren",
+    "machines_provider_pending": "{manager}: {count} ausstehende(s) Update(s)"
   },
   "category.Package managers": "Paket-Manager"
 }

@@ -222,7 +222,7 @@ export async function createComponent(api) {
 			machinesLabels() {
 				return BUCKETS.map((b) => this.$t(`pkgmgr.stat_${b.key}`))
 			},
-			// The backend may cap this global list below ten entries. Use one
+			// The backend may cap this global list below twenty entries. Use one
 			// shared, defensively capped list for both categories and values
 			// so short/empty lists cannot make the chart axes diverge. The
 			// list is sorted here as well (biggest first) so the chart reads
@@ -237,7 +237,7 @@ export async function createComponent(api) {
 				return rows
 					.filter((row) => row && typeof row === "object")
 					.sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0))
-					.slice(0, 10)
+					.slice(0, 20)
 			},
 			topCategories() {
 				// apexcharts draws the first horizontal-bar category at the
@@ -268,18 +268,22 @@ export async function createComponent(api) {
 						bar: {
 							horizontal: true,
 							borderRadius: 2,
-							barHeight: "62%",
+							// twenty bars share the same card height, so the
+							// rows get thinner instead of the card growing
+							barHeight: "55%",
 						},
 					},
 					dataLabels: {
 						enabled: true,
-						style: { fontSize: "12px" },
+						style: { fontSize: "10px" },
+						offsetX: 0,
 					},
 					xaxis: {
 						categories: this.topCategories,
 						labels: {
 							trim: false,
 							hideOverlappingLabels: false,
+							style: { fontSize: "10px" },
 						},
 					},
 					grid: { padding: { left: 8, right: 24 } },

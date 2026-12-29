@@ -1109,19 +1109,27 @@ def test_dashboard_global_top_ten_is_independent_and_all_rankings_are_sql_bounde
     # every provider-top package's global count of 10.  Flattening provider top
     # tens would omit it completely.
     top = response.data["top_packages"]
-    assert len(top) == 10
+    assert len(top) == 20
     assert top[0]["package_identifier"] == "combined"
     # the chart label is the stable package identifier, not a display name
     assert top[0]["name"] == "combined"
     assert top[0]["count"] == 18
     assert top[0]["manager"] == ""
-    assert len({row["package_identifier"] for row in top}) == 10
+    assert len({row["package_identifier"] for row in top}) == 20
     ranking_keys = [(-row["count"], row["package_identifier"]) for row in top]
     assert ranking_keys == sorted(ranking_keys)
     for manager in ("apt", "flatpak"):
         provider_top = response.data["top_packages_by_manager"][manager]
-        assert len(provider_top) == 10
-        assert "combined" not in {row["package_identifier"] for row in provider_top}
+        # ten provider packages plus "combined": the data set is the bound,
+        # not the twenty-row cap
+        assert len(provider_top) == 11
+        # with the wider twenty-row list "combined" (rank 11 inside its
+        # provider, count 9) is included again - the global ranking must still
+        # show the union count 18, not a single provider's 9
+        combined_rows = [
+            row for row in provider_top if row["package_identifier"] == "combined"
+        ]
+        assert [row["count"] for row in combined_rows] == [9]
 
     normalized_queries = [
         "".join(query["sql"].lower().split()) for query in queries.captured_queries
@@ -1131,7 +1139,7 @@ def test_dashboard_global_top_ten_is_independent_and_all_rankings_are_sql_bounde
         if "pkgmgr_pkginstalled" in sql
         and "groupby" in sql
         and "count(distinct" in sql
-        and "limit10" in sql
+        and "limit20" in sql
     ]
     # One global query plus at most one per enabled provider, independent of
     # the 218 grouped source rows.  Every ranking is limited by SQL to ten.
@@ -1140,7 +1148,7 @@ def test_dashboard_global_top_ten_is_independent_and_all_rankings_are_sql_bounde
         len(rows) for rows in response.data["top_packages_by_manager"].values()
     )
     assert source_row_count == 218
-    assert returned_top_rows == 30
+    assert returned_top_rows == 42
     assert len(top_queries) < returned_top_rows < source_row_count
 
 

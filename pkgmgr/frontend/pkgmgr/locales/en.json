@@ -6,7 +6,7 @@
     "tab_jobs": "Jobs",
     "tab_settings": "Settings",
     "dashboard_machines": "Machines by update status",
-    "dashboard_top_packages": "Top 10 packages with pending upgrades",
+    "dashboard_top_packages": "Top 20 packages with pending upgrades",
     "dashboard_drilldown": "Machines with missing updates",
     "dashboard_pie_hint": "Click a slice to see the machines in that group.",
     "stat_no_updates": "No updates needed",
@@ -258,8 +258,9 @@
     "machines_total": "Machines with package data",
     "machines_filter": "Filter by machine name",
     "machines_empty": "No machine has reported package data yet.",
-    "machines_hint": "One row per machine: the badges show each package manager with its pending upgrades, the number is the sum over all available providers. Data refreshes on the next agent contact.",
-    "group_identical": "Group identical packages"
+    "machines_hint": "One row per machine. Click a column header to sort; the number is the sum over all available package managers, and the badge tooltip shows each manager's own count. Data refreshes on the next agent contact.",
+    "group_identical": "Group identical packages",
+    "machines_provider_pending": "{manager}: {count} pending upgrade(s)"
   },
   "category.Package managers": "Package managers"
 }

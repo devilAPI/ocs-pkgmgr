@@ -21,6 +21,9 @@ export async function createComponent(api) {
 				truncated: false,
 				machines: [],
 				filter: "",
+				// clickable header sorting: default is "most updates first"
+				sortKey: "pending",
+				sortDir: "desc",
 			}
 		},
 
@@ -29,7 +32,8 @@ export async function createComponent(api) {
 			// (machine, provider), the table shows the sum and the per-provider
 			// pending counts
 			// Default order: the machine with the most pending upgrades on top,
-			// ties broken by name so the list is stable between reloads.
+			// ties broken by name so the list is stable between reloads. The
+			// header cells flip key and direction (see setSort).
 			rows() {
 				const needle = (this.filter || "").trim().toLowerCase()
 				const rows = needle
@@ -37,10 +41,28 @@ export async function createComponent(api) {
 							(m.name || "").toLowerCase().includes(needle)
 						)
 					: this.machines
-				return [...rows].sort(
-					(a, b) =>
-						(b.pending - a.pending) || (a.name || "").localeCompare(b.name || "")
-				)
+				const key = this.sortKey
+				const dir = this.sortDir === "asc" ? 1 : -1
+				return [...rows].sort((a, b) => {
+					// dir = 1 for ascending, -1 for descending; comparing a
+					// against b and multiplying by dir keeps every column on
+					// the same rule
+					let result
+					if (key === "name") {
+						result = dir * (a.name || "").localeCompare(b.name || "")
+					} else if (key === "lastScan") {
+						const left = a.lastScanAt ? a.lastScanAt.getTime() : 0
+						const right = b.lastScanAt ? b.lastScanAt.getTime() : 0
+						// desc = newest first, asc = oldest (never scanned) first
+						result = dir * (left - right)
+					} else {
+						result = dir * (a.pending - b.pending)
+					}
+					return result || (a.name || "").localeCompare(b.name || "")
+				})
+			},
+			sortableColumns() {
+				return ["name", "pending", "lastScan"]
 			},
 			totalPending() {
 				return this.machines.reduce((sum, m) => sum + m.pending, 0)
@@ -60,6 +82,8 @@ export async function createComponent(api) {
 				this.truncated = false
 				try {
 					const byAsset = new Map()
+					// an empty ordering keeps the backend default (by machine)
+					const orderingHint = this.serverOrdering()
 					let offset = 0
 					let pages = 0
 					for (;;) {
@@ -70,7 +94,7 @@ export async function createComponent(api) {
 						const res = await this.$api.generic.get("/pkgmgr/machines/", {
 							limit: 500,
 							offset,
-							ordering: "-pending_upgrade_count",
+							ordering: orderingHint,
 						})
 						if (gen !== this.loadGen) return
 						const results = res?.results ?? res ?? []
@@ -120,6 +144,38 @@ export async function createComponent(api) {
 
 			providerLabel(manager) {
 				return this.$t(`pkgmgr.manager_${manager}`)
+			},
+
+			// header click: same column toggles the direction, a new column
+			// starts with its natural order (worst/biggest/oldest first)
+			setSort(key) {
+				if (!this.sortableColumns.includes(key)) return
+				if (this.sortKey === key) {
+					this.sortDir = this.sortDir === "asc" ? "desc" : "asc"
+					return
+				}
+				this.sortKey = key
+				this.sortDir = key === "name" ? "asc" : "desc"
+			},
+
+			sortIcon(key) {
+				if (this.sortKey !== key) return "↕"
+				return this.sortDir === "asc" ? "↑" : "↓"
+			},
+
+			ariaSort(key) {
+				if (this.sortKey !== key) return "none"
+				return this.sortDir === "asc" ? "ascending" : "descending"
+			},
+
+			// The API orders the pages it returns, so the first page already
+			// carries the rows the user asked to see first; the client sorts
+			// again for display.
+			serverOrdering() {
+				const direction = this.sortDir === "asc" ? "" : "-"
+				if (this.sortKey === "lastScan") return `${direction}last_scan`
+				if (this.sortKey === "name") return ""
+				return `${direction}pending_upgrade_count`
 			},
 		},
 
@@ -184,10 +240,37 @@ export async function createComponent(api) {
 								<table class="table table-sm table-hover mb-0">
 									<thead>
 										<tr>
-											<th scope="col">{{ $t('pkgmgr.asset') }}</th>
+											<th scope="col" :aria-sort="ariaSort('name')">
+												<button
+													type="button"
+													class="btn btn-link p-0 text-decoration-none text-reset"
+													@click="setSort('name')"
+												>
+													{{ $t('pkgmgr.asset') }}
+													<span class="text-muted small">{{ sortIcon('name') }}</span>
+												</button>
+											</th>
 											<th scope="col">{{ $t('pkgmgr.manager') }}</th>
-											<th scope="col" class="text-end">{{ $t('pkgmgr.pending_upgrades') }}</th>
-											<th scope="col">{{ $t('pkgmgr.last_scan') }}</th>
+											<th scope="col" class="text-end" :aria-sort="ariaSort('pending')">
+												<button
+													type="button"
+													class="btn btn-link p-0 text-decoration-none text-reset"
+													@click="setSort('pending')"
+												>
+													{{ $t('pkgmgr.pending_upgrades') }}
+													<span class="text-muted small">{{ sortIcon('pending') }}</span>
+												</button>
+											</th>
+											<th scope="col" :aria-sort="ariaSort('lastScan')">
+												<button
+													type="button"
+													class="btn btn-link p-0 text-decoration-none text-reset"
+													@click="setSort('lastScan')"
+												>
+													{{ $t('pkgmgr.last_scan') }}
+													<span class="text-muted small">{{ sortIcon('lastScan') }}</span>
+												</button>
+											</th>
 										</tr>
 									</thead>
 									<tbody>
@@ -199,8 +282,12 @@ export async function createComponent(api) {
 													:key="provider.manager"
 													class="badge me-1"
 													:class="provider.count ? 'bg-primary' : 'bg-secondary'"
+													:title="$t('pkgmgr.machines_provider_pending', {
+														manager: providerLabel(provider.manager),
+														count: provider.count,
+													})"
 												>
-													{{ providerLabel(provider.manager) }} {{ provider.count }}
+													{{ providerLabel(provider.manager) }}
 												</span>
 												<span v-if="!row.providers.length" class="text-muted small">
 													{{ $t('pkgmgr.state_unavailable') }}

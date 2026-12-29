@@ -961,12 +961,12 @@ class PkgmgrDashboardView(APIView):
                 .order_by()
                 .values("manager", "package_identifier", "name")
                 .annotate(count=Count("asset", distinct=True))
-                .order_by("-count", "package_identifier", "name")[:10]
+                .order_by("-count", "package_identifier", "name")[:20]
             )
 
         # Compute the global ranking independently from every scoped
         # upgradable row.  Combining only per-provider top tens can omit a
-        # package ranked below #10 in each provider but first fleet-wide.
+        # package ranked below the per-provider cut-off but first fleet-wide.
         # Identity is the provider's package identifier alone: a display name
         # is not stable, because vendors embed the build in it (winget reports
         # "IrfanView 4.70 (64-bit)" and "IrfanView 4.72 (64-bit)" for the same
@@ -977,7 +977,7 @@ class PkgmgrDashboardView(APIView):
             .order_by()
             .values("package_identifier")
             .annotate(count=Count("asset", distinct=True))
-            .order_by("-count", "package_identifier")[:10]
+            .order_by("-count", "package_identifier")[:20]
         )
         for row in top_packages:
             # A global row can span providers; retain the old response key
