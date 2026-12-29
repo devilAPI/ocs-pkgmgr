@@ -37,6 +37,12 @@ export async function createComponent(api) {
 				],
 				indexAvailable: false,
 				results: [],
+				// per-repository index state from the search response: a
+				// repository whose packages cannot be indexed must be
+				// visible here instead of silently missing from the results
+				repositories: [],
+				// set when the current deploy came from a custom repository
+				deployRepository: "",
 				freeTextId: "",
 				freeTextManager: "winget",
 				jobModalKey: 0,
@@ -48,6 +54,23 @@ export async function createComponent(api) {
 		},
 
 		computed: {
+			// Repositories of the selected manager whose packages are *not*
+			// part of the result set (not searchable, or not indexed yet).
+			repoSearchNotices() {
+				return (this.repositories || [])
+					.filter(
+						(repo) =>
+							repo &&
+							(repo.searchable === false ||
+								repo.indexed === false ||
+								repo.stale === true)
+					)
+					.map((repo) => ({
+						id: repo.id,
+						name: repo.name || "",
+						reason: repo.reason || "",
+					}))
+			},
 			managerList() {
 				return this.managers && this.managers.length
 					? this.managers
@@ -70,6 +93,7 @@ export async function createComponent(api) {
 					if (gen !== this.searchGen) return
 					this.results = res?.results ?? []
 					this.indexAvailable = res?.index_available ?? false
+					this.repositories = res?.repositories ?? []
 				} catch (e) {
 					if (gen !== this.searchGen) return
 					this.errormsg = formatApiError(e)
@@ -84,11 +108,22 @@ export async function createComponent(api) {
 				this.startDeploy(this.freeTextId.trim(), "", "", this.freeTextManager)
 			},
 
-			startDeploy(packageId, name, publisher, manager) {
+			// Where a hit comes from: repository name for index hits, empty
+			// for the built-in catalog/upstream sources (no badge).
+			sourceLabel(row) {
+				if (!row) return ""
+				return row.Source || row.RepositoryName || ""
+			},
+
+			startDeploy(packageId, name, publisher, manager, repositoryName) {
 				this.deployPackageId = packageId
 				this.deployName = name
 				this.deployPublisher = publisher
 				this.deployManager = manager || this.manager || ""
+				// A repository hit is only deployable if the target machines
+				// already know that repository: the package id is resolved by
+				// the client's package manager, not by the console.
+				this.deployRepository = repositoryName || ""
 				this.jobModalKey++
 				this.$nextTick(() => this.$refs.jobModal.open())
 			},
@@ -123,6 +158,14 @@ export async function createComponent(api) {
 							</button>
 						</div>
 						<p class="text-muted small">{{ $t('pkgmgr.search_index_hint') }}</p>
+						<div v-if="repoSearchNotices.length" class="alert alert-warning py-2 mb-2" role="status">
+							<div class="small fw-semibold">{{ $t('pkgmgr.search_repo_notice_title') }}</div>
+							<ul class="mb-0 small">
+								<li v-for="notice in repoSearchNotices" :key="notice.id">
+									{{ notice.name }}: {{ notice.reason }}
+								</li>
+							</ul>
+						</div>
 						<Loader v-if="loading" />
 						<table v-else-if="results.length" class="table table-striped">
 							<thead>
@@ -130,6 +173,7 @@ export async function createComponent(api) {
 									<th>{{ $t('pkgmgr.package') }}</th>
 									<th>{{ $t('pkgmgr.name') }}</th>
 									<th>{{ $t('pkgmgr.publisher') }}</th>
+									<th>{{ $t('pkgmgr.search_source') }}</th>
 									<th></th>
 								</tr>
 							</thead>
@@ -139,17 +183,16 @@ export async function createComponent(api) {
 									<td>{{ r.Name }}</td>
 									<td>{{ r.Publisher }}</td>
 									<td>
+										<span
+											v-if="sourceLabel(r)"
+											class="badge bg-info text-dark"
+											:title="$t('pkgmgr.search_repo_deploy_hint', { repo: sourceLabel(r) })"
+										>{{ sourceLabel(r) }}</span>
+									</td>
+									<td>
 										<button
-											v-if="r.Publisher === 'pkgmgr-repository'"
-											class="btn btn-sm btn-outline-primary"
-											@click="$router.push({ path: '/pkgmgr', query: { tab: 'repositories' } })"
-										>
-											{{ $t('pkgmgr.repo_rollout') }}
-										</button>
-										<button
-											v-else
 											class="btn btn-sm btn-primary"
-											@click="startDeploy(r.PackageIdentifier, r.Name, r.Publisher)"
+											@click="startDeploy(r.PackageIdentifier, r.Name, r.Publisher, '', sourceLabel(r))"
 										>
 											{{ $t('pkgmgr.deploy') }}
 										</button>
@@ -157,6 +200,9 @@ export async function createComponent(api) {
 								</tr>
 							</tbody>
 						</table>
+						<div v-if="deployRepository" class="alert alert-info py-2 mb-0 mt-2" role="status">
+							{{ $t('pkgmgr.search_repo_deploy_hint', { repo: deployRepository }) }}
+						</div>
 					</div>
 				</div>
 

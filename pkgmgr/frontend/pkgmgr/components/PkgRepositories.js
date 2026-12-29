@@ -49,6 +49,10 @@ export async function createComponent(api) {
 				rolloutBusy: false,
 				rolloutMsg: null,
 				rolloutOk: false,
+				// repository search-index actions (Search & deploy)
+				indexBusyId: null,
+				indexMsg: null,
+				indexOk: false,
 				// rollout modal state
 				rolloutRepo: null,
 				rolloutAll: false,
@@ -86,6 +90,9 @@ export async function createComponent(api) {
 			},
 			rolloutTargetLimitExceeded() {
 				return !this.rolloutAll && this.rolloutEffectiveTargetIds.length > MAX_TARGETS
+			},
+			indexBusy() {
+				return this.indexBusyId !== null
 			},
 		},
 
@@ -311,6 +318,98 @@ export async function createComponent(api) {
 				await this.load({ soft: true })
 			},
 
+			// ---- search index (Search & deploy) -----------------------
+			// The backend exposes the state of each repository's searchable
+			// index as repository_index; a repository without a readable
+			// index must say so here instead of silently missing hits.
+			repoIndex(repo) {
+				const info = repo ? repo.repository_index : null
+				return info && typeof info === "object" ? info : null
+			},
+
+			repoIndexState(repo) {
+				if (!repo) return "unknown"
+				if (!repo.enabled) return "disabled"
+				const info = this.repoIndex(repo)
+				if (!info) return "unknown"
+				if (info.searchable === false) return "unsupported"
+				if (!info.indexed) return "pending"
+				if (info.stale) return "stale"
+				return "searchable"
+			},
+
+			repoIndexLabel(repo) {
+				return this.$t(`pkgmgr.repo_index_${this.repoIndexState(repo)}`)
+			},
+
+			repoIndexClass(repo) {
+				const state = this.repoIndexState(repo)
+				if (state === "searchable") return "bg-success"
+				if (state === "stale") return "bg-warning text-dark"
+				if (state === "pending") return "bg-secondary"
+				return "bg-light text-dark border"
+			},
+
+			repoIndexDetail(repo) {
+				const info = this.repoIndex(repo)
+				if (!info) return ""
+				if (info.reason) return info.reason
+				if (info.indexed) {
+					return this.$t("pkgmgr.repo_index_entries", {
+						count: info.entry_count ?? 0,
+					})
+				}
+				return ""
+			},
+
+			async refreshIndex() {
+				await this.runIndexRefresh(null)
+			},
+
+			async refreshRepoIndex(repo) {
+				await this.runIndexRefresh(repo)
+			},
+
+			// One repository or all of them: the endpoint isolates failures,
+			// so a broken mirror only shows up in its own result row.
+			async runIndexRefresh(repo) {
+				if (this.indexBusyId !== null) return
+				this.indexMsg = null
+				this.indexOk = false
+				this.actionError = null
+				this.indexBusyId = repo ? repo.id : 0
+				let res = null
+				try {
+					res = await this.$api.generic.post("/pkgmgr/repositories/refresh/", {
+						repo_ids: repo ? [repo.id] : [],
+						force: true,
+					})
+				} catch (e) {
+					this.indexOk = false
+					this.indexMsg = this.$t("pkgmgr.repo_index_refresh_failed", {
+						error: formatApiError(e),
+					})
+					this.indexBusyId = null
+					return
+				}
+				this.indexBusyId = null
+				const row = repo
+					? (res?.results || []).find((entry) => entry.repo_id === repo.id)
+					: null
+				if (repo && row) {
+					this.indexOk = row.ok === true
+					this.indexMsg = `${repo.name}: ${row.message || row.status}`
+				} else {
+					this.indexOk = res?.ok === true
+					this.indexMsg = this.$t("pkgmgr.repo_index_refresh_done", {
+						refreshed: res?.refreshed ?? 0,
+						failed: res?.failed ?? 0,
+						skipped: res?.skipped ?? 0,
+					})
+				}
+				await this.load({ soft: true })
+			},
+
 			formatDate(value) {
 				if (!value) return "-"
 				return new Date(value).toLocaleString(this.$i18n.locale)
@@ -339,7 +438,16 @@ export async function createComponent(api) {
 					<button class="btn btn-outline-primary" @click="openReregisterAll">
 						{{ $t('pkgmgr.repo_reregister_all') }}
 					</button>
+					<button class="btn btn-outline-secondary" :disabled="indexBusy || !repos.length" @click="refreshIndex">
+						{{ $t('pkgmgr.repo_index_refresh_all') }}
+					</button>
 				</div>
+
+				<Alert
+					v-if="indexMsg"
+					:variant="indexOk ? 'success' : 'warning'"
+					:message="indexMsg"
+				/>
 
 				<div class="card mb-3">
 					<div class="card-header">{{ $t('pkgmgr.repo_list') }}</div>
@@ -351,6 +459,7 @@ export async function createComponent(api) {
 									<th>{{ $t('pkgmgr.repo_name') }}</th>
 									<th>{{ $t('pkgmgr.manager') }}</th>
 									<th>{{ $t('pkgmgr.repo_url') }}</th>
+									<th>{{ $t('pkgmgr.repo_index') }}</th>
 									<th>{{ $t('pkgmgr.repo_last_rollout') }}</th>
 									<th>{{ $t('pkgmgr.actions') }}</th>
 								</tr>
@@ -360,10 +469,23 @@ export async function createComponent(api) {
 									<td>{{ r.name }}</td>
 									<td>{{ r.manager }}</td>
 									<td class="text-break">{{ r.url }}</td>
+									<td>
+										<span class="badge" :class="repoIndexClass(r)">{{ repoIndexLabel(r) }}</span>
+										<div v-if="repoIndexDetail(r)" class="text-muted small">
+											{{ repoIndexDetail(r) }}
+										</div>
+									</td>
 									<td>{{ formatDate(r.last_rollout) }}</td>
 									<td>
 										<button class="btn btn-sm btn-primary" @click="openRollout(r)">
 											{{ $t('pkgmgr.repo_rollout') }}
+										</button>
+										<button
+											class="btn btn-sm btn-outline-secondary ms-1"
+											:disabled="indexBusy || repoIndexState(r) === 'unsupported' || repoIndexState(r) === 'disabled' || repoIndexState(r) === 'unknown'"
+											@click="refreshRepoIndex(r)"
+										>
+											{{ $t('pkgmgr.repo_index_refresh') }}
 										</button>
 										<button
 											class="btn btn-sm btn-outline-danger ms-1"

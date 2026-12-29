@@ -2213,6 +2213,210 @@ test("settings renders the blacklist editor with its hint", async () => {
 })
 
 // ---------------------------------------------------------------------------
+// Repository-sourced search hits (custom repositories in Search & deploy)
+// ---------------------------------------------------------------------------
+
+test("search labels repository hits and explains repositories it cannot index", async () => {
+	const generic = makeGeneric({
+		get: async () => ({
+			results: [
+				{
+					PackageIdentifier: "hello-repo-only",
+					Name: "hello-repo-only",
+					Version: "9.9",
+					Publisher: "internal-deb",
+					Source: "internal-deb",
+					Repository: 7,
+					RepositoryName: "internal-deb",
+				},
+				{ PackageIdentifier: "Debian", Name: "Debian", Publisher: "Debian" },
+			],
+			index_available: true,
+			repositories: [
+				{ id: 7, name: "internal-deb", searchable: true, indexed: true, stale: false },
+				{
+					id: 8,
+					name: "flatpak-copy",
+					searchable: false,
+					indexed: false,
+					reason: "OSTree summary is not a package list",
+				},
+				{
+					id: 9,
+					name: "not-yet",
+					searchable: true,
+					indexed: false,
+					reason: "no index built yet",
+				},
+			],
+		}),
+	})
+	const comp = await component("components/PkgSearch.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.manager = "apt"
+	ctx.query = "hello"
+	await ctx.search()
+
+	// The badged hit names its repository; a built-in hit has no badge.
+	assert.equal(ctx.sourceLabel(ctx.results[0]), "internal-deb")
+	assert.equal(ctx.sourceLabel(ctx.results[1]), "")
+	assert.equal(ctx.repositories.length, 3)
+
+	// Only the repositories that contribute nothing are announced.
+	assert.deepEqual(
+		ctx.repoSearchNotices.map((n) => n.name),
+		["flatpak-copy", "not-yet"]
+	)
+	assert.match(ctx.repoSearchNotices[0].reason, /OSTree/)
+
+	// Deploying a repository hit keeps the repository name for the hint and
+	// still sends the plain package id to the job modal.
+	ctx.startDeploy("hello-repo-only", "hello-repo-only", "internal-deb", "", "internal-deb")
+	assert.equal(ctx.deployPackageId, "hello-repo-only")
+	assert.equal(ctx.deployManager, "apt")
+	assert.equal(ctx.deployRepository, "internal-deb")
+	ctx.startDeploy("htop", "htop", "", "", "")
+	assert.equal(ctx.deployRepository, "", "built-in hits carry no repository hint")
+
+	const source = readFileSync(join(FRONTEND, "components/PkgSearch.js"), "utf8")
+	assert.match(source, /badge bg-info/)
+	assert.match(source, /sourceLabel\(r\)/)
+	assert.match(source, /pkgmgr\.search_repo_notice_title/)
+	assert.match(source, /pkgmgr\.search_repo_deploy_hint/)
+	assert.match(source, /pkgmgr\.search_source/)
+	// the old pseudo-hits (a repository listed as a deployable package) are gone
+	assert.doesNotMatch(source, /pkgmgr-repository/)
+})
+
+test("repositories tab shows index state and refreshes one or all indexes", async () => {
+	const repos = [
+		{
+			id: 1,
+			name: "internal-deb",
+			manager: "apt",
+			url: "https://repo.example/deb",
+			enabled: true,
+			repository_index: { searchable: true, indexed: true, stale: false, entry_count: 42 },
+		},
+		{
+			id: 2,
+			name: "flathub-copy",
+			manager: "flatpak",
+			url: "https://repo.example/flatpak",
+			enabled: true,
+			repository_index: {
+				searchable: false,
+				indexed: false,
+				reason: "OSTree summary is not a package list",
+			},
+		},
+		{
+			id: 3,
+			name: "not-yet",
+			manager: "dnf",
+			url: "https://repo.example/rpm",
+			enabled: true,
+			repository_index: { searchable: true, indexed: false, reason: "no index built yet" },
+		},
+		{
+			id: 4,
+			name: "old-mirror",
+			manager: "apt",
+			url: "https://repo.example/old",
+			enabled: true,
+			repository_index: { searchable: true, indexed: true, stale: true, reason: "stale" },
+		},
+		{
+			id: 5,
+			name: "disabled-repo",
+			manager: "apt",
+			url: "https://repo.example/off",
+			enabled: false,
+			repository_index: { searchable: true, indexed: true },
+		},
+	]
+	const generic = makeGeneric({
+		get: async () => ({ results: repos, next: null }),
+		post: async (url) => {
+			assert.equal(url, "/pkgmgr/repositories/refresh/")
+			return { refreshed: 1, failed: 0, skipped: 2, ok: true, results: [] }
+		},
+	})
+	const comp = await component("components/PkgRepositories.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+
+	const states = Object.fromEntries(ctx.repos.map((r) => [r.name, ctx.repoIndexState(r)]))
+	assert.deepEqual(states, {
+		"internal-deb": "searchable",
+		"flathub-copy": "unsupported",
+		"not-yet": "pending",
+		"old-mirror": "stale",
+		"disabled-repo": "disabled",
+	})
+	assert.equal(ctx.repoIndexLabel(ctx.repos[1]), "pkgmgr.repo_index_unsupported")
+	assert.match(ctx.repoIndexDetail(ctx.repos[1]), /OSTree/)
+	assert.match(ctx.repoIndexDetail(ctx.repos[0]), /repo_index_entries/)
+	assert.match(ctx.repoIndexClass(ctx.repos[0]), /bg-success/)
+
+	// per-repository refresh sends exactly that repository
+	await ctx.refreshRepoIndex(ctx.repos[0])
+	let call = generic.calls.filter((c) => c.url === "/pkgmgr/repositories/refresh/").pop()
+	assert.deepEqual(call.arg, { repo_ids: [1], force: true })
+	assert.equal(ctx.indexOk, true)
+	assert.equal(ctx.indexBusyId, null)
+
+	// all-repositories refresh sends an empty id list (=> every repository)
+	await ctx.refreshIndex()
+	call = generic.calls.filter((c) => c.url === "/pkgmgr/repositories/refresh/").pop()
+	assert.deepEqual(call.arg, { repo_ids: [], force: true })
+	assert.match(ctx.indexMsg, /repo_index_refresh_done/)
+
+	const source = readFileSync(
+		join(FRONTEND, "components/PkgRepositories.js"),
+		"utf8"
+	)
+	assert.match(source, /pkgmgr\.repo_index_refresh_all/)
+	assert.match(source, /repoIndexState\(r\)/)
+})
+
+test("repository index refresh failure is reported, not swallowed", async () => {
+	const post = deferred()
+	const generic = makeGeneric({
+		get: async () => ({
+			results: [
+				{
+					id: 1,
+					name: "internal-deb",
+					manager: "apt",
+					url: "https://repo.example/deb",
+					enabled: true,
+					repository_index: { searchable: true, indexed: true, entry_count: 3 },
+				},
+			],
+			next: null,
+		}),
+		post: () => post.promise,
+	})
+	const comp = await component("components/PkgRepositories.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+
+	const pending = ctx.refreshRepoIndex(ctx.repos[0])
+	// in-flight guard: a second click must not start a second refresh
+	await ctx.refreshRepoIndex(ctx.repos[0])
+	assert.equal(
+		generic.calls.filter((c) => c.url === "/pkgmgr/repositories/refresh/").length,
+		1
+	)
+	post.reject(httpError(400, { detail: "force must be a boolean" }))
+	await pending
+	assert.equal(ctx.indexOk, false)
+	assert.match(ctx.indexMsg, /repo_index_refresh_failed/)
+	assert.equal(ctx.indexBusyId, null)
+})
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
