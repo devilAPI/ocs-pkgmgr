@@ -7,11 +7,11 @@
 winget and Chocolatey on Windows, apt / apk / pacman / yay / flatpak / snap / nix / dnf on Linux, FreeBSD `pkg`, Homebrew on macOS/Linux and through WSL2 on Windows — one extension, every package manager.
 
 [![OCS Inventory 3.x](https://img.shields.io/badge/OCS%20Inventory-3.x-blueviolet)](https://www.ocsinventory-ng.org/)
-[![Version](https://img.shields.io/badge/version-1.5.0-blue)](#releases)
+[![Version](https://img.shields.io/badge/version-1.6.0-blue)](#releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Backend](https://img.shields.io/badge/backend-Django%20%2B%20DRF-092e20)](https://www.django.com/)
 [![Frontend](https://img.shields.io/badge/frontend-Vue%203-42b883)](https://vuejs.org/)
-[![Tests](https://img.shields.io/badge/tests-2314%20checks-brightgreen)](#testing)
+[![Tests](https://img.shields.io/badge/tests-2369%20checks-brightgreen)](#testing)
 
 *Django + DRF backend · Vue 3 console module · collectors and runners per OS · zero core modifications*
 
@@ -407,20 +407,21 @@ bash tests/test-pkgmgr-macos.sh       # brew/macOS scripts   (331 checks)
 bash tests/test-pkgmgr-repos.sh       # repo registration    (239 checks)
 bash tests/test-pkgmgr-install.sh     # install.sh           (110 checks)
 python3 tests/test-pkgmgr-rollout.py  # rollout bundle       (167 checks)
-node tests/test-frontend-fixes.mjs    # frontend regressions ( 79 checks)
+node tests/test-frontend-fixes.mjs    # frontend regressions ( 84 checks)
+(cd pkgmgr/frontend/pkgmgr && node --test tests/)  # lib unit tests (50 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win.ps1          # winget runner (394 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win-brew.ps1     # fake-WSL brew  (227 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win-choco.ps1    # fake choco.exe (130 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win-bootstrap.ps1 # Windows ACLs  ( 10 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win-encoding.ps1  # UTF-8/UTF-16  ( 15 checks)
 pwsh -NoProfile -File tests/test-pkgmgr-win-scope.ps1     # scope fallback (  5 checks)
-# backend (PostgreSQL, against a running OCS server, 236 tests):
+# backend (PostgreSQL, against a running OCS server, 258 tests):
 python -m pytest extensions/pkgmgr -q
 ```
 
-The current integrated state passes **2,314 checks** across these suites,
+The current integrated state passes **2,369 checks** across these suites,
 plus the locale-key verification (`node tests/verify_locales.mjs`) and the
-236 backend tests. All provider suites are fixture-based — no root, no VM, no
+258 backend tests. All provider suites are fixture-based — no root, no VM, no
 live package manager needed (the backend suite runs against a
 PostgreSQL-backed OCS server).
 

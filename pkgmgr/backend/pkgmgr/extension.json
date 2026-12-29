@@ -1,6 +1,6 @@
 {
     "name": "PkgMgr",
-    "version": "1.5.0",
+    "version": "1.6.0",
     "author": "OCS PkgMgr Extension Team",
     "description": "Package manager inventory, deployment, update management and automation for OCS Inventory 3.x: every supported provider (winget, Chocolatey, apt, apk, pacman/yay, flatpak, snap, nix, dnf, pkg, Homebrew) through the core v3 Template and deployment systems.",
     "django_app": "pkgmgr"

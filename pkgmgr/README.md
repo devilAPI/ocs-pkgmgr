@@ -406,11 +406,11 @@ not reuse the v2 plugin's agent scripts.
 
 ## Tests
 
-- Backend (PostgreSQL): `pytest extensions/pkgmgr` (**236 tests**) —
+- Backend (PostgreSQL): `pytest extensions/pkgmgr` (**258 tests**) —
   ingestion, target resolution, runner commands per OS, multi-OS package
   building, status aggregation, settings, cleanup, search cache/throttle,
-  bootstrap reconciliation.
-- Frontend regressions: `node tests/test-frontend-fixes.mjs` (**80**).
+  bootstrap reconciliation, streaming CSV exports, operator audit log.
+- Frontend regressions: `node tests/test-frontend-fixes.mjs` (**84**).
 - Frontend unit tests: `cd pkgmgr/frontend/pkgmgr && node --test tests/`
   (**50**: request layer retry/backoff/abort, request gate, interceptor-based
   detail tab cloning, fail-closed tab identification, console/backend version
