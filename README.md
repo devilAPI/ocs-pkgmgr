@@ -136,6 +136,25 @@ accepted scan per machine per 30 s, and it can only describe *packages* — it
 cannot create jobs, run commands or change settings. Turning the setting off
 closes the endpoint immediately.
 
+### When a scan does not post
+
+The scan scripts write a line to stdout before they do anything and every
+failure prints `pkgmgr-scan: failed: <reason>`, so a failing deployment Result
+names the cause instead of ending as *"Unknown error: No output"*. The POST
+status is the fastest triage:
+
+| Status | Message | Meaning / fix |
+| --- | --- | --- |
+| 403 | `quick scan is disabled` | Settings → **Package scan freshness** is off; turn it on (the endpoint is closed while it is off) |
+| 403 | `invalid scan token` | The package was built with an older token (token regenerated, settings row recreated); re-run `pkgmgr_setup` or re-save the setting so the actions are rebuilt |
+| 404 | `unknown machine` | The machine's agent serial and name are not in the inventory yet; let one inventory run, then retry |
+| 429 | `scan already accepted just now` | Rate limit (one accepted scan per machine per 30 s); harmless, the next run succeeds |
+| — | `collector produced no output` | No supported package manager on that machine (no winget/brew, no apt/pacman/…): the scan cannot report anything and says so |
+
+`Test-Path`/`Invoke-WebRequest` details are printed as they come from the
+server, including the JSON body of an error response, so the table above is
+visible directly in the deployment result.
+
 ### Microsoft Store source and its terms of acceptance
 
 The Windows collector inventories two winget sources: the community `winget`

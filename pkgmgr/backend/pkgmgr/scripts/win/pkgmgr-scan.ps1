@@ -62,8 +62,14 @@ if ($env:ProgramData) { $agentDirs += (Join-Path $env:ProgramData 'OCSInventory-
 $agentDirs += 'C:\ProgramData\OCSInventory-Agent'
 $agentDirs = @($agentDirs | Select-Object -Unique)
 
+# Test-Path throws under $ErrorActionPreference = 'Stop' when the path names a
+# drive that does not exist, so every probe goes through this.
+function Test-PathSafe([string]$Path) {
+    try { return (Test-Path -LiteralPath $Path) } catch { return $false }
+}
+
 function Get-JsonField([string]$Path, [string]$Name) {
-    if (-not (Test-Path -LiteralPath $Path)) { return '' }
+    if (-not (Test-PathSafe $Path)) { return '' }
     try {
         $data = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json
     }
@@ -76,8 +82,9 @@ function Get-JsonField([string]$Path, [string]$Name) {
 
 function Find-First([string]$Leaf) {
     foreach ($dir in $agentDirs) {
-        $candidate = Join-Path $dir $Leaf
-        if (Test-Path -LiteralPath $candidate) { return $candidate }
+        $candidate = ''
+        try { $candidate = Join-Path $dir $Leaf } catch { $candidate = '' }
+        if ($candidate -and (Test-PathSafe $candidate)) { return $candidate }
     }
     return ''
 }
@@ -86,7 +93,7 @@ try {
     if (-not $Token) { $Token = $env:PKGMGR_SCAN_TOKEN }
     if (-not $Token) { Write-Failure 'no scan token supplied; refusing to run' }
 
-    if (-not (Test-Path -LiteralPath $collector)) {
+    if (-not (Test-PathSafe $collector)) {
         Write-Failure ("collector not found at {0} - the pkgmgr bootstrap or an earlier quick scan must stage it" -f $collector)
     }
 
@@ -150,7 +157,32 @@ try {
         if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
             $status = [int]$_.Exception.Response.StatusCode
         }
-        Write-Failure ("POST {0} failed (status {1}): {2}" -f $endpoint, $status, $_.Exception.Message)
+        # Invoke-WebRequest throws before the body is read, which used to hide
+        # the server's own explanation ("quick scan is disabled", "invalid scan
+        # token", "unknown machine") behind a bare "403 Unzulässig".
+        $detail = ''
+        try {
+            if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $detail = [string]$_.ErrorDetails.Message }
+        }
+        catch { $detail = '' }
+        if (-not $detail) {
+            try {
+                $stream = $_.Exception.Response.GetResponseStream()
+                if ($stream) {
+                    $reader = New-Object System.IO.StreamReader($stream)
+                    $detail = $reader.ReadToEnd()
+                    $reader.Dispose()
+                }
+            }
+            catch { $detail = '' }
+        }
+        $detail = ($detail -replace '\s+', ' ').Trim()
+        if ($detail.Length -gt 300) { $detail = $detail.Substring(0, 300) }
+        if (-not $detail) { $detail = $_.Exception.Message }
+        $hint = ''
+        if ($status -eq 403) { $hint = ' (check pkgmgr Settings: quick scan enabled and the token current)' }
+        elseif ($status -eq 404) { $hint = ' (the server does not know this machine name/serial yet)' }
+        Write-Failure ("POST {0} failed (status {1}): {2}{3}" -f $endpoint, $status, $detail, $hint)
     }
 
     $body = ''

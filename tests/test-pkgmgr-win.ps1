@@ -908,6 +908,8 @@ $scanSource = Get-Content -LiteralPath $scan -Raw
 Assert-That (-not ($scanSource -match '(?m)^\s*#requires')) 'quick scan: no #requires directive (an old PowerShell would refuse the whole script)'
 Assert-That ($scanSource -match 'pkgmgr-scan: starting') 'quick scan: announces its start on stdout'
 Assert-That ($scanSource -match 'pkgmgr-scan: failed:') 'quick scan: failure paths print a reason'
+Assert-That ($scanSource -match 'ErrorDetails') 'quick scan: surfaces the server error body, not just "403 Unzulässig"'
+Assert-That ($scanSource -match 'Test-PathSafe') 'quick scan: path probes cannot throw on a missing drive'
 
 $scanDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pkgmgr-scan-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $scanDir -Force | Out-Null
