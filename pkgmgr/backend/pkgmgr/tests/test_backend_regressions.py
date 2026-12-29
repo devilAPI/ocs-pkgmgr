@@ -648,6 +648,70 @@ def test_preview_reports_targets_that_already_have_the_package(assets, user, api
     assert response.data["already_installed"] == {"count": 0, "targets": 3}
 
 
+def test_winget_id_is_checked_against_the_console_index(assets, user, api_rf, tmp_path):
+    """A typo'd winget id used to surface only as a wall of fleet failures.
+
+    The console's own search index answers "does this id exist at all?" - the
+    exact case that sent 26 machines into `winget: No package found`.
+    """
+
+    import json as json_module
+
+    from django.test import override_settings
+
+    from extensions.pkgmgr.services import package_id_known
+
+    media = tmp_path / "media"
+    (media / "pkgmgr").mkdir(parents=True)
+    (media / "pkgmgr" / "winget-index.json").write_text(
+        json_module.dumps(
+            [
+                {"PackageIdentifier": "Mozilla.Firefox", "Name": "Firefox"},
+                {"PackageIdentifier": "Mozilla.Firefox.de", "Name": "Firefox"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with override_settings(MEDIA_ROOT=str(media)):
+        assert package_id_known("Mozilla.Firefox") is True
+        # ids are case-insensitive
+        assert package_id_known("mozilla.firefox.de") is True
+        # the id that broke a real fleet is not in the index
+        assert package_id_known("Firefox.Firefox.de") is False
+        # nothing to judge without an id
+        assert package_id_known("") is None
+
+    # no index yet: "cannot tell", never "not found"
+    with override_settings(MEDIA_ROOT=str(tmp_path / "empty")):
+        assert package_id_known("Firefox.Firefox.de") is None
+    # a corrupt index is treated the same way, not as a verdict
+    (tmp_path / "empty" / "pkgmgr").mkdir(parents=True)
+    (tmp_path / "empty" / "pkgmgr" / "winget-index.json").write_text(
+        "{not json", encoding="utf-8"
+    )
+    with override_settings(MEDIA_ROOT=str(tmp_path / "empty")):
+        assert package_id_known("Firefox.Firefox.de") is None
+
+    # the preview carries the verdict for winget jobs and stays quiet otherwise
+    view = views.PkgJobViewSet()
+    response = view.preview(
+        _request(
+            api_rf,
+            {
+                "type": "install",
+                "package_id": "firefox",
+                "manager": "apt",
+                "target_type": "machine",
+                "target_ids": [assets[0].id],
+            },
+            user,
+        )
+    )
+    assert response.status_code == 200, response.data
+    assert response.data["package_id_known"] is None
+
+
 def test_preview_already_installed_is_empty_without_a_package_id(assets, user, api_rf):
     """upgrade_all has no single package, so there is nothing to count."""
 
@@ -1057,6 +1121,7 @@ def test_http_dispatch_preview_is_side_effect_free(assets, api_rf):
         "close_processes",
         "close_processes_by_os",
         "already_installed",
+        "package_id_known",
     }
     assert PkgJob.objects.count() == 0
     assert Package.objects.count() == 0

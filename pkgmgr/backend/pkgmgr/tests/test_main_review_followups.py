@@ -348,6 +348,7 @@ def test_retry_preview_is_failed_only_scoped_and_side_effect_free(
         "close_processes",
         "close_processes_by_os",
         "already_installed",
+        "package_id_known",
     }
     assert response.data["asset_ids"] == sorted([assets[0].id, assets[2].id])
     assert response.data["target_count"] == 2

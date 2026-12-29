@@ -326,6 +326,8 @@
     "install_already_present": "Install leaves {count} of {targets} target(s) untouched: they already have this package. Use Upgrade to move them to the newest version.",
     "result_deployed": "Deployed",
     "result_finished": "Finished (observed)",
-    "result_finished_hint": "When this extension last saw the result change to Success or Error. Core records only the deploy time, so this is the observation time (job refresh or the hourly sweep), not the agent clock."
+    "result_finished_hint": "When this extension last saw the result change to Success or Error. Core records only the deploy time, so this is the observation time (job refresh or the hourly sweep), not the agent clock.",
+    "result_finished_unrecorded": "not recorded",
+    "package_id_unknown": "winget does not know the id {{packageId}}: it is not in the package index this console searches. Check the spelling (localized builds carry a suffix, e.g. Mozilla.Firefox.de), otherwise every target will fail with \"no package found\"."
   }
 }

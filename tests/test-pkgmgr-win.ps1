@@ -637,6 +637,12 @@ Assert-That ($notFoundLine -match '0x8A150014' -and $notFoundLine -match '-19783
 $notInstalledLine = @($runnerSource -split "`n" | Where-Object { $_ -match '\$notInstalledCodes =' }) -join ' '
 Assert-That ($notInstalledLine -match '0x8A150014' -and $notInstalledLine -match '-1978335212') 'runner treats an UpgradeAll of a not-installed package as nothing to do'
 Assert-That ($runnerSource -match [regex]::Escape('is not installed (nothing to upgrade)')) 'runner prints a distinguishable UpgradeAll no-op message'
+# `winget install` answering NO_APPLICATIONS_FOUND means the ID is not in the
+# source (a typo, or a locale variant typed without its publisher): the runner
+# must say so instead of reporting a generic failure the operator debugs on the
+# machine.
+Assert-That ($runnerSource -match [regex]::Escape('PACKAGE-NOT-FOUND exit=')) 'runner names an unknown package id instead of a generic failure'
+Assert-That ($runnerSource -match [regex]::Escape("is not in source")) 'runner points at the id and the source, not at the machine'
 Assert-That (-not $notFoundLine.Contains('0x8A150013')) 'unrelated source errors stay fail-closed in the not-found family'
 $exitMapOk = ($runnerSource -match 'exit 2' -and $runnerSource -match 'exit 3010' -and $runnerSource -match 'exit 1' -and $runnerSource -match 'exit 0')
 Assert-That $exitMapOk 'runner has 0 / 3010 / 1 / 2 exit codes'

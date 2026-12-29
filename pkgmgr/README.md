@@ -203,6 +203,14 @@ Two timestamps are shown, and they mean different things:
 | **Deployed** | core `Result.date_created` (`auto_now_add`) | when the deployment package was generated — identical for every target of the job, by design and unchanged by the agent |
 | **Finished (observed)** | this extension (`PkgResultObservation`, migration `0013`) | when the extension last saw the result change to **Success** or **Error** |
 
+Three states are possible in the finish column: a timestamp (observed), `—`
+(still pending: the machine has not reported yet) and **not recorded** (the
+result is already terminal but predates this recording, or the backend serving
+the console is older than 1.8.0). The last one is the tell-tale when the whole
+column is dash/not-recorded: check Settings → *Version & updates*, then
+`manage.py showmigrations pkgmgr` (migration `0013`) and restart the backend
+service, since the code is loaded at process start.
+
 Core has no "finished at" column and never rewrites the timestamp when the
 agent reports back, which is why a whole fleet used to show one identical date.
 The extension therefore records the transitions it observes — on every job
@@ -218,6 +226,17 @@ had to be. Use **Upgrade** (or *Upgrade all*) to move already-installed
 packages to their newest version. The deploy dialog warns before you confirm
 ("Install leaves N of M targets untouched: they already have this package")
 when the inventory says the package is already present on targets.
+
+A *wrong* package id is now caught twice, because it used to fail on every
+machine with a generic `winget: No package found matching input criteria`:
+
+- the deploy dialog warns before you confirm when the id is not in the package
+  index this console searches (`package_id_known: false`), naming the id — e.g.
+  `Firefox.Firefox.de`, which does not exist; the German build is
+  `Mozilla.Firefox.de` and the language-neutral one is `Mozilla.Firefox`
+- the runner reports `PACKAGE-NOT-FOUND exit=…: package id '<id>' is not in
+  source 'winget'` instead of a plain failure, so the result comment points at
+  the id rather than at the machine
 
 A machine without the package is *not* an error any more: `winget list
 --id <id> --exact` answers `0x8A150014` ("No packages found") there, which the

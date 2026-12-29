@@ -326,6 +326,8 @@
     "install_already_present": "L'installation ne touche pas {count} cible(s) sur {targets} : ce paquet y est déjà présent. Utilisez Mettre à niveau pour les passer à la dernière version.",
     "result_deployed": "Déployé",
     "result_finished": "Terminé (observé)",
-    "result_finished_hint": "Moment où l'extension a vu le résultat passer à Succès ou Erreur. Le cœur n'enregistre que la date de déploiement : il s'agit donc de l'heure d'observation (rafraîchissement de la tâche ou balayage horaire), pas de l'horloge de l'agent."
+    "result_finished_hint": "Moment où l'extension a vu le résultat passer à Succès ou Erreur. Le cœur n'enregistre que la date de déploiement : il s'agit donc de l'heure d'observation (rafraîchissement de la tâche ou balayage horaire), pas de l'horloge de l'agent.",
+    "result_finished_unrecorded": "non enregistré",
+    "package_id_unknown": "winget ne connaît pas l'identifiant {{packageId}} : il est absent de l'index que cette console interroge. Vérifiez l'orthographe (les versions localisées ont un suffixe, p. ex. Mozilla.Firefox.de), sinon chaque cible échouera avec « no package found »."
   }
 }

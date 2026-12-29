@@ -2192,6 +2192,70 @@ test("results table separates the deploy time from the observed finish", async (
 	assert.match(source, /pkgmgr\.result_finished_hint/)
 })
 
+test("a terminal result without an observation is not shown as pending", async () => {
+	// The backend records the finish time (1.8.0+). A terminal result without
+	// one means "finished before this extension watched it" (or an older
+	// backend) - a dash there would read as "still pending", which is wrong.
+	const generic = makeGeneric({
+		get: async () => ({
+			results: [
+				{
+					asset: 1,
+					status: 0,
+					comment: "Success",
+					date_created: "2026-12-29T16:05:39Z",
+					status_changed_at: "2026-12-29T16:09:02Z",
+				},
+				{
+					asset: 2,
+					status: 3,
+					comment: "FAILURE exit=1",
+					date_created: "2026-12-29T16:05:39Z",
+					status_changed_at: null,
+				},
+				{
+					asset: 3,
+					status: 1,
+					comment: "",
+					date_created: "2026-12-29T16:05:39Z",
+					status_changed_at: null,
+				},
+			],
+			next: null,
+		}),
+	})
+	const comp = await component("components/PkgJobs.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.showJobResults({ id: 1 })
+	const [recorded, unrecorded, pending] = ctx.resultsRows
+	assert.notEqual(recorded.status_changed_at, "—")
+	assert.equal(unrecorded.status_changed_at, "pkgmgr.result_finished_unrecorded")
+	assert.equal(pending.status_changed_at, "—")
+})
+
+test("the preview warns when winget does not know the package id", async () => {
+	const comp = await component("components/PkgJobModal.js")
+	const ctx = instantiate(comp, {
+		props: { type: "install", packageId: "Firefox.Firefox.de" },
+	})
+	ctx.$t = (key, params) => (params ? `${key}|${params.packageId}` : key)
+
+	ctx.preview = { asset_ids: [1], target_count: 1, package_id_known: false }
+	assert.equal(
+		ctx.unknownPackageNotice,
+		"pkgmgr.package_id_unknown|Firefox.Firefox.de"
+	)
+
+	// a known id, an unknown verdict (no index) and a non-winget provider stay silent
+	for (const verdict of [true, null, undefined]) {
+		ctx.preview = { asset_ids: [1], target_count: 1, package_id_known: verdict }
+		assert.equal(ctx.unknownPackageNotice, "")
+	}
+
+	const source = readFileSync(join(FRONTEND, "components/PkgJobModal.js"), "utf8")
+	assert.match(source, /v-if="unknownPackageNotice"/)
+})
+
 test("asset slot renders per-manager states and accepts legacy/empty responses", async () => {
 	let machineResponse = [
 		{ id: 1, manager: "apt", pm_available: true, pending_upgrade_count: 1 },

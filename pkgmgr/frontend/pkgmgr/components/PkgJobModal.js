@@ -196,6 +196,12 @@ export async function createComponent(api) {
 					targets: info.targets ?? this.previewTargetCount,
 				})
 			},
+			// the console's own search index can say whether a winget id
+			// exists at all; a typo otherwise shows up as a fleet of failures
+			unknownPackageNotice() {
+				if (this.preview?.package_id_known !== false) return ""
+				return this.$t("pkgmgr.package_id_unknown", { packageId: this.packageId })
+			},
 			// normalized [{os, processes}] from the preview's
 			// close_processes_by_os (accepts an object map or an array of
 			// {os, processes} entries)
@@ -775,6 +781,9 @@ export async function createComponent(api) {
 											{{ g.os }}: {{ g.processes.join(', ') }}
 										</li>
 									</ul>
+								</div>
+								<div v-if="unknownPackageNotice" class="alert alert-danger py-2">
+									{{ unknownPackageNotice }}
 								</div>
 								<div v-if="installNoOpNotice" class="alert alert-warning py-2">
 									{{ installNoOpNotice }}

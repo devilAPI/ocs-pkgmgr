@@ -326,6 +326,8 @@
     "install_already_present": "Die Installation lässt {count} von {targets} Ziel(en) unverändert: Dort ist dieses Paket bereits vorhanden. Nutzen Sie Aktualisieren, um sie auf die neueste Version zu bringen.",
     "result_deployed": "Bereitgestellt",
     "result_finished": "Fertig (beobachtet)",
-    "result_finished_hint": "Zeitpunkt, zu dem die Erweiterung den Wechsel auf Erfolg oder Fehler gesehen hat. Der Kern speichert nur die Bereitstellungszeit, daher ist dies die Beobachtungszeit (Job-Aktualisierung oder stündlicher Lauf), nicht die Uhr des Agents."
+    "result_finished_hint": "Zeitpunkt, zu dem die Erweiterung den Wechsel auf Erfolg oder Fehler gesehen hat. Der Kern speichert nur die Bereitstellungszeit, daher ist dies die Beobachtungszeit (Job-Aktualisierung oder stündlicher Lauf), nicht die Uhr des Agents.",
+    "result_finished_unrecorded": "nicht erfasst",
+    "package_id_unknown": "winget kennt die ID {{packageId}} nicht: Sie fehlt im Paketindex, den diese Konsole durchsucht. Prüfen Sie die Schreibweise (lokalisierte Varianten haben ein Suffix, z. B. Mozilla.Firefox.de), sonst scheitert jedes Ziel mit „no package found“."
   }
 }

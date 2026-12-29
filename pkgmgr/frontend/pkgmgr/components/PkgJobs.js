@@ -187,6 +187,19 @@ export async function createComponent(api) {
 				await this.load({ soft: true })
 			},
 
+			// A terminal result without an observation was finished before this
+			// extension started recording (or the backend is older than 1.8.0) -
+			// a plain dash would read as "still pending", which is wrong.
+			finishLabel(result) {
+				if (result.status_changed_at) {
+					return new Date(result.status_changed_at).toLocaleString(this.$i18n.locale)
+				}
+				if ([0, 3].includes(result.status)) {
+					return this.$t("pkgmgr.result_finished_unrecorded")
+				}
+				return "—"
+			},
+
 			async showJobResults(row) {
 				// Results are paginated on newer backends and a plain array on
 				// older ones. Follow every page, with the same latest-request
@@ -227,9 +240,7 @@ export async function createComponent(api) {
 						date_created: new Date(r.date_created).toLocaleString(this.$i18n.locale),
 						// core stamps every target with the deploy time; the finish
 						// time is what this extension observed
-						status_changed_at: r.status_changed_at
-							? new Date(r.status_changed_at).toLocaleString(this.$i18n.locale)
-							: "—",
+						status_changed_at: this.finishLabel(r),
 					}))
 				} catch (e) {
 					if (gen !== this.resultsGen) return

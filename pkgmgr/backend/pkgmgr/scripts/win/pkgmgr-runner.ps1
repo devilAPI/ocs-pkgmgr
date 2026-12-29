@@ -1705,6 +1705,15 @@ if ($code -eq 0) {
     exit 3010
 } else {
     Write-Log "failure exit=$code" 'Error'
+    if ($notInstalledCodes -contains $code -and $Mode -ne 'UpgradeAll') {
+        # APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND from `winget install`
+        # means the ID is not in the source at all (a typo, or a localized
+        # variant such as Mozilla.Firefox.de typed without its publisher).
+        # Saying "no packages found" alone sends the operator hunting the
+        # machine instead of the id.
+        Write-ResultSummary -Summary ("PACKAGE-NOT-FOUND exit=$code : package id '$PackageId' is not in source '$Source' - check the id (e.g. 'Mozilla.Firefox' or a locale variant like 'Mozilla.Firefox.de') and run 'winget source update'. $comment") -IncludeStdErr
+        exit 1
+    }
     Write-ResultSummary -Summary "FAILURE exit=$code : $comment" -IncludeStdErr
     exit 1
 }

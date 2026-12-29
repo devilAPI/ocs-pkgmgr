@@ -623,6 +623,11 @@ def preview_for_job(job):
         # an install that changes nothing on most targets must be visible
         # before the operator confirms it
         "already_installed": already_installed_summary(job, asset_ids),
+        # "does this winget id exist at all?" - a typo used to surface only as
+        # a wall of failures on the fleet (winget: no package found)
+        "package_id_known": (
+            package_id_known(job.package_id) if job.manager == "winget" else None
+        ),
     }
 
 
@@ -1330,6 +1335,44 @@ DEFAULT_INDEX_URL = (
 
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 MAX_HTTP_BYTES = 8 * 1024 * 1024
+
+
+def winget_index_ids():
+    """Normalised ids from the cached winget index, or ``None`` when absent.
+
+    The index is the console's own search source, so it can answer "does this
+    package id exist at all?" before a fleet deployment is built. ``None``
+    means the question cannot be answered (no index yet), never "not found".
+    """
+
+    from pathlib import Path
+
+    from django.conf import settings as django_settings
+
+    path = Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "winget-index.json"
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(entries, list):
+        return None
+    return {
+        str(entry.get("PackageIdentifier") or "").casefold()
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("PackageIdentifier")
+    }
+
+
+def package_id_known(package_id):
+    """``True``/``False`` when the cached index can judge, ``None`` when it cannot."""
+
+    package_id = (package_id or "").strip()
+    if not package_id:
+        return None
+    ids = winget_index_ids()
+    if ids is None:
+        return None
+    return package_id.casefold() in ids
 
 
 def _download_file(url, dest, max_bytes=MAX_DOWNLOAD_BYTES):
