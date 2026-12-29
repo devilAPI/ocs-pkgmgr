@@ -504,9 +504,13 @@ function Invoke-WrapperCase {
         [hashtable]$Environment = @{},
         [int]$TimeoutSeconds = 30
     )
+    # These cases cover the winget and brew providers only: point the wrapper
+    # at a choco collector that was never staged, which it skips.  The choco
+    # provider has its own suite (tests/test-pkgmgr-win-choco.ps1).
     $allArguments = @(
         '-NoCache', '-CacheDir', $Case.Cache, '-LogDir', $Case.Logs,
-        '-TimeoutSeconds', "$TimeoutSeconds", '-ProviderTimeoutSeconds', '10'
+        '-TimeoutSeconds', "$TimeoutSeconds", '-ProviderTimeoutSeconds', '10',
+        '-ChocoCollectorPath', (Join-Path $Case.Dir 'choco-not-staged.ps1')
     ) + $Arguments
     return Invoke-Tool -ScriptPath $wrapper -Arguments $allArguments `
         -Environment (Get-BaseEnvironment $Case $Environment)

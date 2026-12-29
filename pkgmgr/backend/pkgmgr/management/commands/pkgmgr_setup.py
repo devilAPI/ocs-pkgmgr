@@ -289,13 +289,16 @@ class Command(BaseCommand):
                 return None
 
         # Dependencies are stored before the combined Windows wrapper.  The
-        # wrapper needs both provider collectors in the same directory.
+        # wrapper needs every provider collector (winget, choco, brew) in the
+        # same directory; a collector that is missing there is skipped, so a
+        # rolling upgrade never reports the provider as broken.
         bootstrap_specs = [
             (
                 "PkgMgr collector bootstrap [WIN]",
                 "WIN",
                 [
                     "win/winget-collector.ps1",
+                    "win/choco-collector.ps1",
                     "win/brew-collector.ps1",
                     "win/winget-runner.ps1",
                     "win/brew-runner.ps1",

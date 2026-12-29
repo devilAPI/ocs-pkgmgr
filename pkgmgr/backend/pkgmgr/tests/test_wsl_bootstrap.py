@@ -62,6 +62,7 @@ def test_bootstrap_preserves_unchanged_results_and_rearms_real_changes(bootstrap
         "winget-runner.ps1",
         "brew-runner.ps1",
         "pkgmgr-collector.ps1",
+        "choco-collector.ps1",
         "bootstrap.ps1",
     }
     secure = DeploymentAction.objects.get(

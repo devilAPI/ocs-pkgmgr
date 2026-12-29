@@ -4,15 +4,18 @@
   Inventory v3 pkgmgr extension (Windows).
 
 .DESCRIPTION
-  Invokes the existing winget collector and the new WSL2 brew collector as
-  separate, bounded PowerShell processes; parses both JSON arrays; and emits
-  ONE single-line combined JSON array for the "PkgMgr WIN" template section.
-  A failed provider never suppresses the other provider's rows.
+  Invokes the winget, Chocolatey and WSL2 brew collectors as separate,
+  bounded PowerShell processes; parses their JSON arrays; and emits ONE
+  single-line combined JSON array for the "PkgMgr WIN" template section.  A
+  failed provider never suppresses the other providers' rows.  A collector
+  that is not staged at all (an older bootstrap) is skipped instead of being
+  reported as a broken provider.
 
 INTEGRATION CONTRACT (backend integration is intentionally not done here)
   Stage all of these files together in C:\ProgramData\OCSInventory\pkgmgr:
     winget-collector.ps1   (existing, unchanged)
-    winget-runner.ps1      (existing, unchanged)
+    winget-runner.ps1      (existing; also runs -Manager choco)
+    choco-collector.ps1    (Chocolatey provider)
     brew-collector.ps1     (new WSL2 provider)
     brew-runner.ps1        (new WSL2 provider)
     pkgmgr-collector.ps1   (this wrapper)
@@ -21,7 +24,7 @@ INTEGRATION CONTRACT (backend integration is intentionally not done here)
       powershell -NoProfile -File C:\ProgramData\OCSInventory\pkgmgr\pkgmgr-collector.ps1
     The wrapper resolves both collectors from its own directory, so no
     collector path needs to be embedded in the template command.
-  - Bootstrap must STORE the three new files alongside the two existing ones.
+  - Bootstrap must STORE the new files alongside the two existing ones.
   - For WIN assets/packages with manager="brew", runner selection must
     explicitly use brew-runner.ps1; winget packages continue to use
     winget-runner.ps1. Blank-manager Windows jobs remain winget-only, and no
@@ -38,7 +41,8 @@ ROW / STATE CONTRACT
     scope, pm_available, pm_version, error, manager_available,
     manager_version, manager_error
 
-  - Winget rows come FIRST (the primary WIN provider), then brew rows.
+  - Winget rows come FIRST (the primary WIN provider), then Chocolatey rows,
+    then brew rows.
   - manager_* is authoritative per-provider state. Existing winget rows have
     only legacy pm_* fields, so the wrapper copies their own pm_* values into
     manager_*. Brew rows already carry 14 fields and keep their own manager_*.
@@ -85,6 +89,7 @@ param(
 
     [string]$WingetCollectorPath = '',
     [string]$BrewCollectorPath = '',
+    [string]$ChocoCollectorPath = '',
     [string]$LogDir = ''
 )
 
@@ -424,6 +429,9 @@ if (-not $WingetCollectorPath) {
 if (-not $BrewCollectorPath) {
     $BrewCollectorPath = Join-Path $PSScriptRoot 'brew-collector.ps1'
 }
+if (-not $ChocoCollectorPath) {
+    $ChocoCollectorPath = Join-Path $PSScriptRoot 'choco-collector.ps1'
+}
 if ($LogDir) {
     Initialize-WrapperLog -Directory $LogDir
 } else {
@@ -433,10 +441,19 @@ Write-Log "=== combined PkgMgr WIN collector start (pid $PID) ==="
 
 $combined = @()
 try {
-    # Invoke independently: one provider's failure cannot prevent the other.
+    # Invoke independently: one provider's failure cannot prevent the others.
     $winget = Invoke-CollectorProcess -Provider 'winget' -Path $WingetCollectorPath
     $brew = Invoke-CollectorProcess -Provider 'brew' -Path $BrewCollectorPath
     $combined += @(Add-ProviderRows -Result $winget -Provider 'winget')
+    # A collector that was never staged (older bootstrap) is not a provider
+    # failure: skipping it keeps a rolling upgrade from reporting choco as
+    # broken on every machine that has not received the new staging yet.
+    if ($ChocoCollectorPath -and (Test-Path -LiteralPath $ChocoCollectorPath)) {
+        $choco = Invoke-CollectorProcess -Provider 'choco' -Path $ChocoCollectorPath
+        $combined += @(Add-ProviderRows -Result $choco -Provider 'choco')
+    } else {
+        Write-Log "choco collector not staged at '$ChocoCollectorPath' - provider skipped" 'Warning'
+    }
     $combined += @(Add-ProviderRows -Result $brew -Provider 'brew')
     $json = ConvertTo-Json -InputObject @($combined) -Depth 5 -Compress
 } catch {

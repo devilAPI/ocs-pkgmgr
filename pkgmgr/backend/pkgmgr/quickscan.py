@@ -45,6 +45,7 @@ SCAN_PACKAGES = {
         "name": "PkgMgr quick scan [WIN]",
         "scripts": [
             "win/winget-collector.ps1",
+            "win/choco-collector.ps1",
             "win/brew-collector.ps1",
             "win/pkgmgr-collector.ps1",
             "win/pkgmgr-scan.ps1",

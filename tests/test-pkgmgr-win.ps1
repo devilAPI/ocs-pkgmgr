@@ -635,12 +635,21 @@ $uninstallBlockOk = ($runnerSource -match [regex]::Escape("'uninstall',")) `
     -and ($runnerSource -match [regex]::Escape("'--accept-source-agreements',")) `
     -and ($runnerSource -match [regex]::Escape('$uninstallArgs'))
 Assert-That $uninstallBlockOk 'runner builds a shared winget uninstall argument list'
-$uninstallBranch = [regex]::Match($runnerSource, "(?s)'Uninstall' \{.*?\n    \}")
+# The runner holds two action switches now (winget and Chocolatey), so pick
+# the branch that belongs to the winget path by its marker.
+function Get-RunnerBranch {
+    param([string]$Source, [string]$Label, [string]$Marker)
+    foreach ($match in [regex]::Matches($Source, "(?s)'$Label' \{.*?\n    \}")) {
+        if ($match.Value -match $Marker) { return $match }
+    }
+    return [regex]::Match('', '(?s)nomatch')
+}
+$uninstallBranch = Get-RunnerBranch -Source $runnerSource -Label 'Uninstall' -Marker ([regex]::Escape('$uninstallArgs'))
 Assert-That ($uninstallBranch.Success -and $uninstallBranch.Value -match 'Invoke-WingetCommand -WingetArgs \$uninstallArgs') 'Uninstall branch runs the shared uninstall args through the timeout wrapper'
 Assert-That ($uninstallBranch.Value -notmatch '--scope') 'Uninstall does NOT force --scope (per-user stays per-user)'
 Assert-That ($runnerSource -match [regex]::Escape('not installed - nothing to remove')) 'Uninstall pre-check logs the idempotent skip'
 # Reinstall: uninstall first, then the same install flags as the Install path
-$reinstallBranch = [regex]::Match($runnerSource, "(?s)'Reinstall' \{.*?\n    \}")
+$reinstallBranch = Get-RunnerBranch -Source $runnerSource -Label 'Reinstall' -Marker ([regex]::Escape('$packageInstalled'))
 Assert-That $reinstallBranch.Success 'runner has a Reinstall branch'
 $reinstallUninstallIdx = $reinstallBranch.Value.IndexOf('Invoke-WingetCommand -WingetArgs $uninstallArgs')
 $reinstallInstallIdx = $reinstallBranch.Value.IndexOf("(@('install', '--id',")

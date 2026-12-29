@@ -13,6 +13,19 @@
   the run (so 'upgrade --all' skips them) and removes exactly the pins it
   created afterwards, also when the action fails.  If a pin cannot be applied
   the upgrade is refused instead of upgrading an excluded package.
+
+  -Manager choco runs the Chocolatey provider instead of winget:
+    Install      choco install <id> -y --no-progress
+    Upgrade      choco upgrade <id> -y --no-progress
+    UpgradeAll   choco upgrade all -y --no-progress (blacklist -> choco pin)
+    Uninstall    choco uninstall <id> -y
+    Reinstall    choco uninstall <id> -y followed by choco install <id>
+  Chocolatey needs elevation for changes, so the package must run elevated
+  (the OCS agent runs as SYSTEM).  'choco pin add -n=<id>' / 'choco pin
+  remove -n=<id>' skip pinned packages in 'choco upgrade all'; only pins this
+  run created are removed.  Exit code 3010/1641 or output that states a reboot
+  is required yields REBOOT-REQUIRED (exit 3010) like every other provider;
+  every other non-zero code is a reported FAILURE, never a silent success.
 #>
 
 [CmdletBinding()]
@@ -35,6 +48,12 @@ param(
     [int]$LogRetentionDays = 30,
     [ValidateSet('Error', 'Warning', 'Info')]
     [string]$LogLevel = 'Info',
+    # Provider this action belongs to.  Blank-manager Windows jobs stay
+    # winget-only; brew is routed to its own runner by the backend.
+    [ValidateSet('winget', 'choco')]
+    [string]$Manager = 'winget',
+    # Explicit Chocolatey binary (tests pass a fake); empty = discover.
+    [string]$ChocoExe = '',
     [string]$LogDir = '',
     # Staged UpgradeAll policy: one blacklisted package id per line.  Those
     # packages are pinned for the duration of the action.
@@ -46,7 +65,13 @@ $script:IsWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::
 $script:LogFile = $null
 $script:LogReady = $false
 if (-not $LogDir) {
-    $LogDir = if ($env:PKG_LOG_DIR) { $env:PKG_LOG_DIR } else { Join-Path $env:ProgramData 'OCSInventory\pkgmgr\logs' }
+    $LogDir = if ($env:PKG_LOG_DIR) {
+        $env:PKG_LOG_DIR
+    } elseif ($env:ProgramData) {
+        Join-Path $env:ProgramData 'OCSInventory\pkgmgr\logs'
+    } else {
+        Join-Path ([System.IO.Path]::GetTempPath()) 'ocs-pkgmgr-logs'
+    }
 }
 
 function Write-Log {
@@ -541,7 +566,7 @@ function Clear-CollectorCache {
     $base = if ($env:ProgramData) { $env:ProgramData } else { $env:TEMP }
     if (-not $base) { $base = [System.IO.Path]::GetTempPath() }
     $cacheDir = if ($env:PKG_CACHE_DIR) { $env:PKG_CACHE_DIR } else { Join-Path $base 'OCSInventory\pkgmgr' }
-    foreach ($name in @('last-scan.json')) {
+    foreach ($name in @('last-scan.json', 'choco-last-scan.json')) {
         $path = Join-Path $cacheDir $name
         if (-not (Test-Path -LiteralPath $path)) { continue }
         try {
@@ -552,6 +577,266 @@ function Clear-CollectorCache {
             Write-Log "could not invalidate the collector cache ${path}: $($_.Exception.Message)" 'Warning'
         }
     }
+}
+
+# ------------------------------------------------------------ Chocolatey ----
+# The choco provider reuses this runner's logging, token validation, close
+# step, cache invalidation and summary vocabulary (see the header).  Its own
+# binary is discovered/probed separately: the ProgramData stub can exist
+# without a working Chocolatey installation.
+function Find-ChocoRunnerExe {
+    param([string]$Explicit)
+    if ($Explicit) {
+        if (Test-Path -LiteralPath $Explicit) { return (Get-Item -LiteralPath $Explicit).FullName }
+        return ''
+    }
+    $command = Get-Command choco.exe -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty Source
+    if ($command) { return $command }
+    # $env:ProgramData is normally always set; build the candidate list without
+    # Join-Path so an unset variable cannot abort discovery.
+    $candidates = @('C:\ProgramData\chocolatey\bin\choco.exe')
+    if ($env:ProgramData) { $candidates = @((Join-Path $env:ProgramData 'chocolatey\bin\choco.exe')) + $candidates }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return (Get-Item -LiteralPath $candidate).FullName
+        }
+    }
+    return ''
+}
+
+function Invoke-ChocoCapture {
+    param([string[]]$ChocoArgs, [int]$TimeoutSec)
+    $tempDir = $null
+    $proc = $null
+    try {
+        if (-not $script:ChocoRunnerExe) {
+            return @{ Code = -2; Output = @('chocolatey is not available') }
+        }
+        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) `
+            ('ocs-pkgmgr-choco-action-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $tempDir -Force
+        $outFile = Join-Path $tempDir 'stdout.txt'
+        $errFile = Join-Path $tempDir 'stderr.txt'
+        $null = [System.IO.File]::Open($outFile, [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+        $null = [System.IO.File]::Open($errFile, [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write, [System.IO.FileShare]::None).Dispose()
+        $proc = Start-Process -FilePath $script:ChocoRunnerExe -ArgumentList $ChocoArgs `
+            -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $null = $proc.Handle
+        if (-not $proc.WaitForExit([math]::Max(1, $TimeoutSec) * 1000)) {
+            Write-Log "choco timed out after $TimeoutSec seconds; killing process tree" 'Warning'
+            Stop-ProcessTree -Id $proc.Id
+            $null = $proc.WaitForExit(5000)
+            $lines = @((Read-BoundedLines -Path $outFile) + (Read-BoundedLines -Path $errFile))
+            return @{ Code = 124; Output = @($lines + "choco timed out after $TimeoutSec seconds") }
+        }
+        $null = $proc.WaitForExit()
+        $lines = @((Read-BoundedLines -Path $outFile) + (Read-BoundedLines -Path $errFile))
+        return @{ Code = $proc.ExitCode; Output = $lines }
+    } catch {
+        if ($proc) {
+            try { if (-not $proc.HasExited) { Stop-ProcessTree -Id $proc.Id } } catch { }
+        }
+        Write-Log "choco process capture failed: $($_.Exception.Message); no untimed fallback" 'Error'
+        return @{ Code = -2; Output = @("choco failed: $($_.Exception.Message)") }
+    } finally {
+        if ($tempDir) {
+            try { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+}
+
+function Invoke-ChocoCommand {
+    # Chocolatey needs elevation for changes; the OCS agent runs as SYSTEM.
+    # A change command is never retried with a different scope: the exit code
+    # is reported instead of being swallowed.
+    param([string[]]$ChocoArgs)
+    Write-Log ("running: " + $script:ChocoRunnerExe + " " + ($ChocoArgs -join ' '))
+    $result = Invoke-ChocoCapture -ChocoArgs $ChocoArgs -TimeoutSec $TimeoutSeconds
+    foreach ($line in $result.Output) { Write-Log "choco: $line" }
+    Write-Log "exit code: $($result.Code)"
+    return $result
+}
+
+function Test-ChocoRunner {
+    if (-not $script:ChocoRunnerExe) { return $false }
+    $result = Invoke-ChocoCapture -ChocoArgs @('--version') -TimeoutSec ([math]::Min(60, $TimeoutSeconds))
+    if ($result.Code -ne 0) { return $false }
+    foreach ($line in @($result.Output)) {
+        if ("$line".Trim() -match '^[0-9]+\.[0-9]') { return $true }
+    }
+    return $false
+}
+
+function Get-ChocoInstalledMap {
+    # One full local list instead of a per-id query: identical behaviour on
+    # Chocolatey 1.x and 2.x, where the local/remote list verbs changed.
+    $result = Invoke-ChocoCommand -ChocoArgs @('list', '-r', '--no-color')
+    if ($result.Code -ne 0) { return $null }
+    $map = @{}
+    foreach ($line in @($result.Output)) {
+        $text = "$line".Trim()
+        if (-not $text -or $text.IndexOf('|') -lt 0) { continue }
+        $parts = $text.Split('|')
+        if ($parts.Count -lt 2) { continue }
+        $id = $parts[0].Trim()
+        if (-not $id) { continue }
+        $map[$id] = "$($parts[1])".Trim()
+    }
+    return $map
+}
+
+function Get-ChocoOutdatedMap {
+    $result = Invoke-ChocoCommand -ChocoArgs @('outdated', '-r', '--no-color')
+    if ($result.Code -ne 0) { return $null }
+    $map = @{}
+    foreach ($line in @($result.Output)) {
+        $text = "$line".Trim()
+        if (-not $text -or $text.IndexOf('|') -lt 0) { continue }
+        $parts = $text.Split('|')
+        if ($parts.Count -lt 3) { continue }
+        $id = $parts[0].Trim()
+        if (-not $id) { continue }
+        $pinned = $false
+        if ($parts.Count -ge 4) { $pinned = ("$($parts[3])".Trim() -eq 'true') }
+        $map[$id] = [pscustomobject]@{
+            current = "$($parts[1])".Trim()
+            available = "$($parts[2])".Trim()
+            pinned = $pinned
+        }
+    }
+    return $map
+}
+
+function Get-ChocoPinnedIds {
+    $result = Invoke-ChocoCapture -ChocoArgs @('pin', 'list', '-r', '--no-color') -TimeoutSec ([math]::Min(120, $TimeoutSeconds))
+    if ($result.Code -ne 0) {
+        Write-Log "choco pin list failed (exit $($result.Code)) - treating pins as unknown" 'Warning'
+        return $null
+    }
+    $ids = @()
+    foreach ($line in @($result.Output)) {
+        $text = "$line".Trim()
+        if (-not $text -or $text.IndexOf('|') -lt 0) { continue }
+        $id = $text.Split('|')[0].Trim()
+        if ($id) { $ids += $id }
+    }
+    return $ids
+}
+
+function Add-ChocoExclusions {
+    # 'choco upgrade all' skips pinned packages, so pinning is Chocolatey's own
+    # exclusion mechanism.  Only pins this run creates are recorded for removal;
+    # an operator pin is never touched.
+    param([string[]]$Blacklist)
+    $script:ChocoPinsAdded = @()
+    if (-not $Blacklist -or $Blacklist.Count -eq 0) { return $true }
+    $pinLines = Get-ChocoPinnedIds
+    if ($null -eq $pinLines) {
+        Write-Log 'blacklist: cannot read the current choco pins - refusing the upgrade' 'Error'
+        return $false
+    }
+    foreach ($id in $Blacklist) {
+        if ($pinLines -contains $id) {
+            Write-Log "blacklist: $id is already pinned - leaving that pin in place"
+            continue
+        }
+        $result = Invoke-ChocoCommand -ChocoArgs @('pin', 'add', "-n=$id")
+        if ($result.Code -ne 0) {
+            Write-Log "blacklist: pinning $id failed (exit $($result.Code)) - refusing the upgrade" 'Error'
+            Remove-ChocoExclusions | Out-Null
+            return $false
+        }
+        Write-Log "blacklist: pinned $id for this action"
+        $script:ChocoPinsAdded += $id
+    }
+    return $true
+}
+
+function Remove-ChocoExclusions {
+    if (-not $script:ChocoPinsAdded -or $script:ChocoPinsAdded.Count -eq 0) { return }
+    foreach ($id in @($script:ChocoPinsAdded)) {
+        $result = Invoke-ChocoCommand -ChocoArgs @('pin', 'remove', "-n=$id")
+        if ($result.Code -eq 0) {
+            Write-Log "blacklist: unpinned $id"
+        } else {
+            Write-Log "blacklist: warning - could not unpin $id (exit $($result.Code)); run 'choco pin remove -n=$id' manually" 'Warning'
+        }
+    }
+    $script:ChocoPinsAdded = @()
+}
+
+function Test-ChocoPackageSegment {
+    param([object]$Value)
+    if ($null -eq $Value -or $Value -isnot [string]) { return $false }
+    $text = [string]$Value
+    if ($text.Length -lt 1 -or $text.Length -gt 255 -or $text -eq '.' -or $text -eq '..') { return $false }
+    if ($text.StartsWith('-') -or $text.StartsWith('~') -or
+        $text.StartsWith('/') -or $text.StartsWith('@')) { return $false }
+    return $text -match '^[A-Za-z0-9._+:~@-]+\z'
+}
+
+function Test-ChocoRebootRequired {
+    # 3010 = ERROR_SUCCESS_REBOOT_REQUIRED, 1641 = ERROR_SUCCESS_REBOOT_INITIATED.
+    # Otherwise only output that STATES a reboot is required counts.
+    param([int]$Code, [string[]]$Output)
+    if ($Code -eq 3010 -or $Code -eq 1641) { return $true }
+    if ($Code -ne 0) { return $false }
+    foreach ($line in @($Output)) {
+        if ("$line" -match '(?i)(reboot|restart)\s+(is\s+)?required|you may (want|need) to reboot') {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Invoke-ChocoAction {
+    # Returns the last choco result; every non-zero code stays visible in the
+    # log and in the final summary.
+    param([string]$ChocoMode, [string]$Id)
+    $result = $null
+    switch ($ChocoMode) {
+        'Install' {
+            $result = Invoke-ChocoCommand -ChocoArgs @('install', $Id, '-y', '--no-progress')
+        }
+        'Upgrade' {
+            $result = Invoke-ChocoCommand -ChocoArgs @('upgrade', $Id, '-y', '--no-progress')
+        }
+        'UpgradeAll' {
+            $script:ChocoPinsAdded = @()
+            $pinsReady = Add-ChocoExclusions -Blacklist $script:UpgradeBlacklist
+            try {
+                if (-not $pinsReady) {
+                    Write-Log 'blacklisted packages cannot be protected - refusing the upgrade' 'Error'
+                    Write-ResultSummary -Summary "FAILURE exit=1 : blacklisted packages cannot be protected: $(Get-LogTail)" -IncludeStdErr
+                    exit 1
+                }
+                $result = Invoke-ChocoCommand -ChocoArgs @('upgrade', 'all', '-y', '--no-progress')
+            } finally {
+                Remove-ChocoExclusions
+            }
+        }
+        'Uninstall' {
+            $result = Invoke-ChocoCommand -ChocoArgs @('uninstall', $Id, '-y')
+        }
+        'Reinstall' {
+            if ($script:ChocoInstalled) {
+                $removeResult = Invoke-ChocoCommand -ChocoArgs @('uninstall', $Id, '-y')
+                if ($removeResult.Code -ne 0 -and $removeResult.Code -ne 3010 -and $removeResult.Code -ne 1641) {
+                    Write-Log "uninstall step of reinstall failed (exit $($removeResult.Code))" 'Error'
+                    Write-ResultSummary -Summary "FAILURE exit=$($removeResult.Code) : $(Get-LogTail)" -IncludeStdErr
+                    exit 1
+                }
+                if ($removeResult.Code -ne 0) {
+                    Write-Log 'uninstall step signalled a reboot - continuing with the install step' 'Warning'
+                }
+            }
+            $result = Invoke-ChocoCommand -ChocoArgs @('install', $Id, '-y', '--no-progress')
+        }
+    }
+    return $result
 }
 
 function Get-UpgradeBlacklist {
@@ -1072,6 +1357,125 @@ if ($tokenError) {
     Write-Log "FAILURE: $tokenError" 'Error'
     Write-ResultSummary -Summary "FAILURE exit=2: $tokenError" -IncludeStdErr
     exit 2
+}
+
+# ------------------------------------------------------ Chocolatey provider --
+# Everything below this block is winget-specific, so the choco provider runs
+# its own, explicitly separated flow: the same logging, token validation,
+# close step, blacklist contract and summary vocabulary, no winget calls.
+if ($Manager -eq 'choco') {
+    $script:ChocoRunnerExe = Find-ChocoRunnerExe -Explicit $ChocoExe
+    Write-Log "choco resolved to: '$($script:ChocoRunnerExe)'"
+    if (-not (Test-ChocoRunner)) {
+        Write-Log 'chocolatey not available on this machine' 'Error'
+        Write-ResultSummary -Summary 'CHOCO-UNAVAILABLE: chocolatey is not installed on this machine (or its --version probe fails)' -IncludeStdErr
+        exit 2
+    }
+
+    if ($CloseProcesses) {
+        try {
+            Stop-ListedProcesses -ProcessNames $CloseProcesses.Split(',') -GraceSeconds $CloseGracePeriodSeconds
+        } catch {
+            Write-Log "process pre-step failed: $($_.Exception.Message)" 'Error'
+            Write-ResultSummary -Summary "FAILURE exit=1 : $($_.Exception.Message)" -IncludeStdErr
+            exit 1
+        }
+    }
+
+    # UpgradeAll blacklist: read before anything is pinned or upgraded.  A
+    # policy file that cannot be read fails closed.
+    $script:UpgradeBlacklist = @()
+    $script:ChocoPinsAdded = @()
+    if ($UpgradePolicyFile) {
+        if ($Mode -ne 'UpgradeAll') {
+            Write-Log "ignoring -UpgradePolicyFile for mode $Mode (UpgradeAll only)"
+        } else {
+            try {
+                $script:UpgradeBlacklist = @(Get-UpgradeBlacklist -Path $UpgradePolicyFile)
+            } catch {
+                $message = "policy: $($_.Exception.Message)"
+                Write-Log $message 'Error'
+                Write-ResultSummary -Summary "FAILURE exit=1 : $message" -IncludeStdErr
+                exit 1
+            }
+            Write-Log "policy: $($script:UpgradeBlacklist.Count) blacklisted package id(s) from $UpgradePolicyFile"
+        }
+    }
+
+    $script:ChocoInstalled = $false
+    if ($Mode -eq 'UpgradeAll') {
+        $outdatedAll = Get-ChocoOutdatedMap
+        if ($null -eq $outdatedAll) {
+            Write-ResultSummary -Summary "FAILURE exit=1 : 'choco outdated' failed; cannot determine pending upgrades: $(Get-LogTail)" -IncludeStdErr
+            exit 1
+        }
+        if ($outdatedAll.Count -eq 0) {
+            Write-Log 'nothing outdated - machine already up to date'
+            Write-Output 'ALREADY-UP-TO-DATE'
+            exit 0
+        }
+        Write-Log "pending choco upgrades: $($outdatedAll.Count)"
+    } elseif ($PackageId) {
+        if ($Mode -eq 'Upgrade') {
+            $outdatedOne = Get-ChocoOutdatedMap
+            if ($null -eq $outdatedOne) {
+                Write-ResultSummary -Summary "FAILURE exit=1 : 'choco outdated' failed; cannot determine pending upgrades: $(Get-LogTail)" -IncludeStdErr
+                exit 1
+            }
+            if (-not $outdatedOne.ContainsKey($PackageId)) {
+                Write-Log "package '$PackageId' has no pending choco upgrade - nothing to do"
+                Write-Output "ALREADY-SATISFIED: $PackageId"
+                exit 0
+            }
+            Write-Log "pending choco upgrade: $PackageId -> $($outdatedOne[$PackageId].available)"
+        } else {
+            # Install/Uninstall/Reinstall: an unreadable list is not proof of
+            # absence and must not trigger an install or a removal.
+            $installedMap = Get-ChocoInstalledMap
+            if ($null -eq $installedMap) {
+                Write-ResultSummary -Summary "FAILURE exit=1 : 'choco list' failed; installed state unknown: $(Get-LogTail)" -IncludeStdErr
+                exit 1
+            }
+            $script:ChocoInstalled = $installedMap.ContainsKey($PackageId)
+            if ($Mode -eq 'Install' -and $script:ChocoInstalled) {
+                Write-Log "package '$PackageId' already installed ($($installedMap[$PackageId])) - nothing to do"
+                Write-Output "ALREADY-INSTALLED: $PackageId"
+                exit 0
+            }
+            if ($Mode -eq 'Uninstall' -and -not $script:ChocoInstalled) {
+                Write-Log "package '$PackageId' not installed - nothing to remove"
+                Write-Output "ALREADY-ABSENT: $PackageId"
+                exit 0
+            }
+            if ($Mode -eq 'Reinstall' -and -not $script:ChocoInstalled) {
+                Write-Log "package '$PackageId' not installed - reinstall runs as a plain install"
+            }
+        }
+    }
+
+    $result = Invoke-ChocoAction -ChocoMode $Mode -Id $PackageId
+    if ($null -eq $result) {
+        $result = @{ Code = -2; Output = @('the choco action did not run') }
+    }
+    $code = [int]$result.Code
+    $comment = Get-LogTail
+    if (Test-ChocoRebootRequired -Code $code -Output $result.Output) {
+        Write-Log 'success, reboot required' 'Warning'
+        Clear-CollectorCache -Reason "$Mode $PackageId (reboot pending)"
+        Write-ResultSummary -Summary "REBOOT-REQUIRED: choco reported a reboot requirement: $comment" -IncludeStdErr
+        exit 3010
+    }
+    if ($code -eq 0) {
+        Write-Log 'success'
+        Clear-CollectorCache -Reason "$Mode $PackageId"
+        Write-Output "SUCCESS: $comment"
+        exit 0
+    }
+    # Never swallow a non-zero exit code: it is logged, summarised and returned
+    # as the runner's failure exit status.
+    Write-Log "failure exit=$code" 'Error'
+    Write-ResultSummary -Summary "FAILURE exit=$code : $comment" -IncludeStdErr
+    exit 1
 }
 
 $script:WingetExe = Find-WingetExe
