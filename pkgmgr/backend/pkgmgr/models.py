@@ -4,10 +4,13 @@ from django.db import IntegrityError, models
 # fixed display/tab order of all supported providers
 MANAGER_ORDER = (
     "winget",
+    "choco",
     "apt",
+    "apk",
     "pacman",
     "flatpak",
     "snap",
+    "nix",
     "dnf",
     "pkg",
     "brew",
@@ -19,13 +22,16 @@ class PkgPackage(models.Model):
 
     MANAGER_CHOICES = (
         ("winget", "Windows Package Manager"),
+        ("choco", "Chocolatey"),
         ("apt", "APT (Debian)"),
+        ("apk", "apk (Alpine)"),
         ("pacman", "pacman / yay (Arch)"),
         ("flatpak", "Flatpak"),
         ("snap", "Snap"),
-        ("dnf", "DNF (Fedora, beta)"),
-        ("pkg", "pkg (FreeBSD, beta)"),
-        ("brew", "Homebrew (macOS, beta)"),
+        ("nix", "Nix"),
+        ("dnf", "DNF (Fedora)"),
+        ("pkg", "pkg (FreeBSD)"),
+        ("brew", "Homebrew (macOS)"),
     )
     manager = models.CharField(max_length=16, choices=MANAGER_CHOICES, blank=True, default="")
     package_id = models.CharField(max_length=255)
@@ -204,7 +210,9 @@ class PkgRepository(models.Model):
     MANAGER_CHOICES = (
         ("apt", "APT (Debian)"),
         ("pacman", "pacman (Arch)"),
-        ("dnf", "DNF (Fedora, beta)"),
+        # nix has no repository/registry concept to roll out (channels and
+        # flakes are configured per machine), so it is deliberately absent
+        ("dnf", "DNF (Fedora)"),
         ("flatpak", "Flatpak"),
         ("winget", "winget (Windows)"),
     )

@@ -7,9 +7,10 @@ Multi-OS design (differs from the single-OS winget extension):
 - resolved targets are grouped by OS (Windows / Linux) using the reported
   package-manager state first and the inventory `osname` as fallback;
 - one deployment package is created per OS present in the target set
-  (WIN: powershell winget runner; LIN: bash runner handling apt, pacman,
-  flatpak, snap, dnf, pkg), each with its own STORE + EXEC actions and one
-  Result row per target asset;
+  (WIN: powershell runner handling winget and Chocolatey, plus the explicit
+  WSL2 brew runner; LIN: bash runner handling apt, apk, pacman, flatpak, snap,
+  nix, dnf, pkg), each with its own STORE + EXEC actions and one Result row per
+  target asset;
 - the job links all its packages via a M2M; status aggregation reads the
   Results of every linked package.
 
@@ -347,7 +348,7 @@ def group_assets_by_os(asset_ids):
             # Homebrew on Windows is provided explicitly through WSL2.  The
             # collector reports it only when the per-user distro is usable;
             # blank-manager Windows jobs remain winget-only.
-            if asset_managers - {"winget", "brew"}:
+            if asset_managers - {"winget", "choco", "brew"}:
                 raise UnknownOSError(
                     f"unsupported provider/OS combination for Windows asset {asset_id}"
                 )
@@ -387,11 +388,13 @@ def _ensure_manager_os_compatible(manager, os_key):
 
     if not manager:
         return
-    if manager == "winget" and os_key != OS_WIN:
+    # winget and Chocolatey are Windows-only: each has a Windows runner and
+    # must never be routed to the Linux or macOS scripts.
+    if manager in ("winget", "choco") and os_key != OS_WIN:
         raise ValueError(f"{manager} on {os_key} is an unsupported provider/OS combination")
     # brew is supported on Linux/macOS and on Windows through the explicit
     # WSL2 runner.  Other providers remain Linux-only.
-    if manager not in ("winget", "brew") and os_key != OS_LIN:
+    if manager not in ("winget", "choco", "brew") and os_key != OS_LIN:
         raise ValueError(f"{manager} on {os_key} is an unsupported provider/OS combination")
 
 
@@ -584,8 +587,10 @@ def _runner_command(job, os_key, close, settings_obj):
         "reinstall": "Reinstall",
     }[job.type]
     if os_key == OS_WIN:
-        if job.manager not in ("", "winget", "brew"):
-            raise ValueError("Windows jobs require winget or explicit WSL2 brew")
+        if job.manager not in ("", "winget", "choco", "brew"):
+            raise ValueError(
+                "Windows jobs require winget, chocolatey or explicit WSL2 brew"
+            )
         # Blank-manager Windows jobs intentionally retain the original
         # winget-only behavior.  Brew must be explicit so its per-user WSL2
         # runner is never selected accidentally for a winget package.
@@ -599,6 +604,10 @@ def _runner_command(job, os_key, close, settings_obj):
             "-Mode",
             mode,
         ]
+        # Chocolatey runs through the same Windows runner, so the provider must
+        # be named explicitly; a blank manager stays winget-only.
+        if job.manager == "choco":
+            parts.extend(["-Manager", "choco"])
         stop_flag = "-CloseProcesses"
     else:
         runner = MAC_RUNNER_PATH if os_key == OS_MAC else LIN_RUNNER_PATH
@@ -1292,7 +1301,13 @@ def refresh_brew_index():
 
 # ---------------------------------------------------------------- repositories
 # custom repository rollout: one deployment package per repository, carrying
-# the definition JSON + the per-OS register script, one Result per target
+# the definition JSON + the per-OS register script, one Result per target.
+# nix and apk are deliberately absent: channels/flakes are configured per
+# machine (and pinning them needs a root-owned channels/registry decision),
+# and /etc/apk/repositories is a plain per-machine file that the apk index
+# cache must be refreshed for - neither is a repository object this extension
+# can roll out safely.  Chocolatey sources would need 'choco source add' plus
+# an admin-owned configuration, so it is out of scope too.
 REPO_OS = {
     "winget": "WIN",
     "apt": "LIN",
@@ -1552,10 +1567,17 @@ def upstream_search(manager, query):
 
     apt: packages.debian.org binary-package name results (bounded HTML);
     pacman: AUR RPC; flatpak: Flathub search; snap: Snap Store find API.
-    dnf remains a beta source-project (Pagure) search and pkg a beta FreeBSD
-    ports search; those source/port names are not represented as resolved
-    binary versions. brew uses the cached formulae.brew.sh index (see
-    refresh_brew_index).
+    dnf searches source projects (Pagure) and pkg the FreeBSD ports tree;
+    those source/port names are not represented as resolved binary versions.
+    brew uses the cached formulae.brew.sh index (see refresh_brew_index).
+    choco queries the community OData v2 feed (latest versions only).
+    apk has no supported upstream search: packages.alpinelinux.org is a web
+    UI over APKINDEX tarballs, not a query API, so the apk catalog is filled
+    from inventory only - deploy an apk package by naming it.
+    nix has no supported upstream search: nixpkgs has no stable public search
+    API (search.nixos.org is an undocumented Elasticsearch backend with no
+    rate-limit contract), so the nix catalog is filled from inventory only -
+    deploy a nix package by naming its attribute (nixpkgs#<attr>).
 
     Returns entries in the same shape as the local winget index:
     {PackageIdentifier, Name, Version, Publisher}.
@@ -1705,10 +1727,43 @@ def upstream_search(manager, query):
                 }
             )
         return results
+    if manager == "choco":
+        # Chocolatey's public OData v2 feed.  The filter restricts the result
+        # to latest versions, so one package appears once; $top caps the page
+        # and the shared search cache/throttle bound the request rate.
+        url = (
+            "https://community.chocolatey.org/api/v2/Search()?"
+            "%24filter=IsLatestVersion&%24search="
+            + urllib.parse.quote("'" + query + "'")
+            + "&%24top=20&%24skip=0"
+        )
+        data = _http_get_json(url, headers={"Accept": "application/json"})
+        results = []
+        for entry in (data or {}).get("d", {}).get("results") or []:
+            name = entry.get("Id") or entry.get("Title") or ""
+            if not name or len(results) >= 50:
+                continue
+            results.append(
+                {
+                    "PackageIdentifier": name,
+                    "Name": entry.get("Title") or name,
+                    "Version": entry.get("Version") or "",
+                    "Publisher": "Chocolatey",
+                }
+            )
+        return results
     if manager == "brew":
         # Homebrew has no keyword search API; the formulae.brew.sh index
         # is cached server-side (see refresh_brew_index) and searched in
         # the view. Nothing to do live here.
+        return []
+    if manager == "nix":
+        # Deliberately no upstream search: nixpkgs exposes no stable public
+        # search API.  A nix package is deployed by naming its attribute.
+        return []
+    if manager == "apk":
+        # Deliberately no upstream search: the Alpine index is APKINDEX
+        # tarballs behind a web UI, not a query API.
         return []
     return []
 

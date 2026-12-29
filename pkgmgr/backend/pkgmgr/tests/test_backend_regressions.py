@@ -28,6 +28,7 @@ from extensions.pkgmgr.models import (
     PkgJob,
     PkgMachineState,
     PkgPackage,
+    PkgRepository,
     PkgSettings,
 )
 from extensions.pkgmgr.serializers import (
@@ -1568,3 +1569,283 @@ def test_job_build_error_report_includes_the_reason(assets, user, api_rf, monkey
     assert "package creation failed:" in detail
     assert "MEDIA_ROOT=/srv/media" in detail
     assert "see server logs" not in detail
+
+
+# --------------------------------------------------------------- nix provider
+def test_provider_choices_are_ga_and_include_nix():
+    """The provider vocabulary is the single source of truth.
+
+    nix is a first-class provider (position: after snap, before the providers
+    that used to be labelled beta), and no label advertises a beta status any
+    more: dnf, pkg and brew are GA.  A label change is a schema-visible
+    migration (0011), so the assertion also protects the migration's content.
+    """
+
+    from extensions.pkgmgr.models import MANAGER_ORDER
+
+    assert MANAGER_ORDER == (
+        "winget",
+        "choco",
+        "apt",
+        "apk",
+        "pacman",
+        "flatpak",
+        "snap",
+        "nix",
+        "dnf",
+        "pkg",
+        "brew",
+    )
+    labels = dict(PkgPackage.MANAGER_CHOICES)
+    assert list(labels) == list(MANAGER_ORDER)
+    assert labels["choco"] == "Chocolatey"
+    assert labels["apk"] == "apk (Alpine)"
+    assert labels["nix"] == "Nix"
+    assert labels["dnf"] == "DNF (Fedora)"
+    assert labels["pkg"] == "pkg (FreeBSD)"
+    assert labels["brew"] == "Homebrew (macOS)"
+    assert not any("beta" in str(label) for label in labels.values())
+
+    repository_labels = dict(PkgRepository.MANAGER_CHOICES)
+    # nix has no repository object to roll out; dnf keeps its entry and lost
+    # the beta wording too.
+    assert "nix" not in repository_labels
+    assert repository_labels["dnf"] == "DNF (Fedora)"
+    assert not any("beta" in str(label) for label in repository_labels.values())
+
+
+def test_nix_is_an_accepted_manager_everywhere_it_is_enumerated(assets, api_rf, user):
+    """Settings validation, job creation and the providers endpoint know nix."""
+
+    settings_serializer = PkgSettingsSerializer(
+        PkgSettings.load(), data={"disabled_managers": ["nix"]}, partial=True
+    )
+    assert settings_serializer.is_valid(), settings_serializer.errors
+    settings_serializer.save()
+    assert PkgSettings.load().disabled_managers == ["nix"]
+    PkgSettings.objects.filter(pk=1).update(disabled_managers=[])
+
+    bad = PkgSettingsSerializer(
+        PkgSettings.load(), data={"disabled_managers": ["zypper"]}, partial=True
+    )
+    assert not bad.is_valid()
+
+    PkgPackage.objects.create(manager="nix", package_id="firefox")
+    job = services.create_job(
+        "install", "firefox", "machine", [assets[0].id], manager="nix"
+    )
+    assert job.manager == "nix"
+    with pytest.raises(ValueError):
+        services.create_job(
+            "install", "firefox", "machine", [assets[0].id], manager="zypper"
+        )
+
+    view = views.PkgmgrProvidersView()
+    response = view.get(_get_request(view, api_rf, "/pkgmgr/providers/", user))
+    assert response.status_code == 200
+    assert "nix" in response.data["managers"]
+    assert "nix" not in response.data["repository_managers"]
+    # fixed provider order reaches the console unchanged
+    assert response.data["managers"] == list(
+        [m for m in response.data["managers"] if m]
+    )
+
+
+def test_nix_job_on_linux_runner_carries_the_manager_hint(assets):
+    """A nix job stages the Linux runner with -Manager nix (no silent fallback)."""
+
+    PkgPackage.objects.create(manager="nix", package_id="firefox")
+    job = services.create_job(
+        "install", "firefox", "machine", [assets[0].id], manager="nix"
+    )
+    command = services.runner_command(job, "LIN")
+    assert "-Manager nix" in command
+    assert len(command) <= 200
+    # nix is Linux-only: the macOS runner is brew-only and Windows has no nix
+    # runner at all, so the provider/OS pair is rejected instead of silently
+    # producing a brew-runner or winget-runner command.
+    assert services._ensure_manager_os_compatible("nix", "LIN") is None
+    with pytest.raises(ValueError):
+        services._ensure_manager_os_compatible("nix", "MAC")
+    with pytest.raises(ValueError):
+        services._ensure_manager_os_compatible("nix", "WIN")
+
+
+def test_ingested_nix_rows_feed_state_installed_rows_and_pending_counts(assets):
+    """A nix collector payload behaves exactly like any other provider's."""
+
+    rows = [
+        _row(
+            manager="nix",
+            pid="hello",
+            name="hello",
+            version="2.12.1",
+            available_version="2.12.2",
+            is_upgradable=True,
+            source="nixpkgs",
+            manager_available="True",
+            manager_version="2.18.1",
+            manager_error="",
+        ),
+        _row(
+            manager="nix",
+            pid="ripgrep",
+            name="ripgrep",
+            version="14.1.0",
+            source="flake",
+            manager_available="True",
+            manager_version="2.18.1",
+            manager_error="",
+        ),
+    ]
+    result = ingest_asset(assets[0], rows=rows)
+    state = result.by_manager["nix"]
+    assert state.pm_available is True
+    assert state.pm_version == "2.18.1"
+    assert state.pending_upgrade_count == 1
+
+    installed = PkgInstalled.objects.filter(asset=assets[0], manager="nix")
+    assert installed.count() == 2
+    hello = installed.get(package_identifier="hello")
+    assert hello.installed_version == "2.12.1"
+    assert hello.available_version == "2.12.2"
+    assert hello.is_upgradable is True
+    assert hello.source == "nixpkgs"
+    assert PkgPackage.objects.filter(manager="nix", package_id="hello").exists()
+
+
+def test_dashboard_by_manager_and_coverage_include_a_nix_slice(
+    assets, user, api_rf, monkeypatch
+):
+    PkgMachineState.objects.create(
+        asset=assets[0], manager="nix", pm_available=True, pending_upgrade_count=2
+    )
+    PkgMachineState.objects.create(
+        asset=assets[1], manager="apt", pm_available=True
+    )
+    PkgMachineState.objects.create(
+        asset=assets[2], manager="nix", pm_available=False, last_error="nix missing"
+    )
+    package = PkgPackage.objects.create(manager="nix", package_id="hello")
+    for pid in ("hello", "ripgrep"):
+        PkgInstalled.objects.create(
+            asset=assets[0],
+            package=package,
+            package_identifier=pid,
+            manager="nix",
+            installed_version="1.0",
+            available_version="2.0",
+            is_upgradable=True,
+        )
+    monkeypatch.setattr(views, "visible_asset_ids_for", lambda request: None)
+    view = views.PkgmgrDashboardView()
+    request = _get_request(view, api_rf, "/pkgmgr/dashboard/", user)
+    response = view.get(request)
+
+    by_manager = response.data["by_manager"]
+    assert by_manager["nix"] == 1, "only the machine where nix is available counts"
+    assert by_manager["apt"] == 1
+    assert set(by_manager) == {"nix", "apt"}
+    coverage = response.data["coverage"]
+    assert coverage["machines_reporting"] == 3
+    assert coverage["machines_with_manager"] == 2
+    assert coverage["machines_with_updates"] == 1
+    assert coverage["pending_upgrades"] == 2
+
+
+def test_choco_and_apk_are_first_class_providers(assets, api_rf, user):
+    """Chocolatey (Windows) and apk (Alpine) behave like every other provider."""
+
+    # Both are accepted by settings validation and the providers endpoint.
+    PkgSettings.objects.filter(pk=1).update(disabled_managers=[])
+    view = views.PkgmgrProvidersView()
+    response = view.get(_get_request(view, api_rf, "/pkgmgr/providers/", user))
+    assert response.data["managers"][:4] == ["winget", "choco", "apt", "apk"]
+    # neither has a repository object to roll out
+    assert "choco" not in response.data["repository_managers"]
+    assert "apk" not in response.data["repository_managers"]
+
+    serializer = PkgSettingsSerializer(
+        PkgSettings.load(), data={"disabled_managers": ["choco", "apk"]}, partial=True
+    )
+    assert serializer.is_valid(), serializer.errors
+    serializer.save()
+    assert sorted(PkgSettings.load().disabled_managers) == ["apk", "choco"]
+    PkgSettings.objects.filter(pk=1).update(disabled_managers=[])
+
+
+def test_choco_runs_through_the_windows_runner_with_a_manager_hint(assets):
+    """A choco job names -Manager choco; it is Windows-only."""
+
+    windows = InventoryBase.objects.create(
+        name="WIN-CHOCO", uuid="uuid-win-choco", osname="Microsoft Windows 11 Pro"
+    )
+    PkgPackage.objects.create(manager="choco", package_id="7zip")
+    job = services.create_job(
+        "install", "7zip", "machine", [windows.id], manager="choco"
+    )
+    command = services.runner_command(job, "WIN")
+    assert "winget-runner.ps1" in command
+    assert "-Manager choco" in command
+    assert len(command) <= 200
+    # winget stays the blank-manager default: no extra flag
+    job.manager = "winget"
+    job.save()
+    assert "-Manager" not in services.runner_command(job, "WIN")
+    # Chocolatey is Windows-only
+    with pytest.raises(ValueError):
+        services._ensure_manager_os_compatible("choco", "LIN")
+    with pytest.raises(ValueError):
+        services._ensure_manager_os_compatible("choco", "MAC")
+    assert services._ensure_manager_os_compatible("choco", "WIN") is None
+
+
+def test_apk_job_uses_the_linux_runner(assets):
+    PkgPackage.objects.create(manager="apk", package_id="musl")
+    job = services.create_job(
+        "install", "musl", "machine", [assets[0].id], manager="apk"
+    )
+    command = services.runner_command(job, "LIN")
+    assert "-Manager apk" in command
+    with pytest.raises(ValueError):
+        services._ensure_manager_os_compatible("apk", "WIN")
+
+
+def test_ingested_choco_and_apk_rows_feed_the_dashboard(assets, user, api_rf, monkeypatch):
+    """Both new providers are visible in the by_manager pie and coverage."""
+
+    choco_rows = [
+        _row(
+            manager="choco",
+            pid="7zip",
+            version="23.1.0",
+            available_version="24.0.0",
+            is_upgradable=True,
+            source="chocolatey",
+            manager_available="True",
+            manager_version="2.2.2",
+            manager_error="",
+        )
+    ]
+    apk_rows = [
+        _row(
+            manager="apk",
+            pid="musl",
+            version="1.2.4-r0",
+            source="apk",
+            manager_available="True",
+            manager_version="2.14.0",
+            manager_error="",
+        )
+    ]
+    ingest_asset(assets[0], rows=choco_rows)
+    ingest_asset(assets[1], rows=apk_rows)
+
+    monkeypatch.setattr(views, "visible_asset_ids_for", lambda request: None)
+    view = views.PkgmgrDashboardView()
+    response = view.get(_get_request(view, api_rf, "/pkgmgr/dashboard/", user))
+    by_manager = response.data["by_manager"]
+    assert by_manager["choco"] == 1
+    assert by_manager["apk"] == 1
+    assert response.data["coverage"]["pending_upgrades"] == 1
+    assert PkgInstalled.objects.filter(manager="choco", is_upgradable=True).count() == 1
