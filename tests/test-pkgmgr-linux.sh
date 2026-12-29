@@ -1845,6 +1845,36 @@ printf 'somethings\n' >"$SB/policy.txt"
 run_runner -Mode UpgradeAll -Manager pkg -UpgradePolicyFile "$SB/policy.txt"
 if [ $RC -eq 0 ] || ! called 'pkg upgrade -y'; then ok 'blacklist: pkg never upgrades when the exclusion cannot be enforced'; else bad "blacklist pkg: $OUT (rc=$RC)"; fi
 
+# ----------------------------------------------- quick scan script contract
+# The scan script must always say something: the deployment engine reports a
+# silent command as "Unknown error: No output", which hid the real cause (a
+# machine without any supported package manager produced exactly that).
+SCAN_SCRIPT="$ROOT/pkgmgr/backend/pkgmgr/scripts/linux/pkgmgr-scan.sh"
+if [ -f "$SCAN_SCRIPT" ]; then
+  out=$(bash "$SCAN_SCRIPT" 2>&1); rc=$?
+  case "$out" in
+    *"pkgmgr-scan: starting"*) ok 'quick scan: announces its start on stdout' ;;
+    *) bad "quick scan start line: $out" ;;
+  esac
+  if [ $rc -ne 0 ]; then ok 'quick scan: no token fails instead of running blind'; else bad 'quick scan: no token exited 0'; fi
+  case "$out" in
+    *"pkgmgr-scan: failed:"*) ok 'quick scan: a failure names its reason' ;;
+    *) bad "quick scan failure text: $out" ;;
+  esac
+
+  LONE="$WORK/scan-lone"
+  mkdir -p "$LONE"
+  cp "$SCAN_SCRIPT" "$LONE/pkgmgr-scan.sh"
+  out=$(bash "$LONE/pkgmgr-scan.sh" --token deadbeef 2>&1); rc=$?
+  case "$out" in
+    *"collector not found"*) ok 'quick scan: a missing collector is reported, never silent' ;;
+    *) bad "quick scan missing collector: $out" ;;
+  esac
+  if [ $rc -ne 0 ]; then ok 'quick scan: missing collector fails'; else bad 'quick scan: missing collector exited 0'; fi
+else
+  bad 'quick scan script is missing from the tree'
+fi
+
 # -------------------------------------------------------------------- summary
 echo
 echo "$PASS passed, $FAIL failed"

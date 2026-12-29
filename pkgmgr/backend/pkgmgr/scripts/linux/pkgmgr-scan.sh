@@ -32,9 +32,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$TOKEN" ] || { echo "pkgmgr-scan: no scan token supplied; refusing to run"; exit 1; }
+# Always announce the start: a silent command is reported by the deployment
+# engine as "Unknown error: No output", which hid the real cause.
+echo "pkgmgr-scan: starting on $(uname -n 2>/dev/null || echo 'unknown host')"
+[ -n "$TOKEN" ] || { echo "pkgmgr-scan: failed: no scan token supplied; refusing to run"; exit 1; }
 [ -x "$COLLECTOR" ] || [ -f "$COLLECTOR" ] || {
-  echo "pkgmgr-scan: collector not found at $COLLECTOR - run the pkgmgr bootstrap package first"
+  echo "pkgmgr-scan: failed: collector not found at $COLLECTOR - the pkgmgr bootstrap or an earlier quick scan must stage it"
   exit 1
 }
 
@@ -43,7 +46,7 @@ if [ -z "$SERVER_URL" ] && [ -f "$AGENT_DIR/config.json" ]; then
   SERVER_URL=$(sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$AGENT_DIR/config.json" | head -n1)
 fi
 if [ -z "$SERVER_URL" ]; then
-  echo "pkgmgr-scan: no OCS server URL found in $AGENT_DIR/config.json"
+  echo "pkgmgr-scan: failed: no OCS server URL found in $AGENT_DIR/config.json"
   exit 1
 fi
 ENDPOINT="${SERVER_URL%/}/pkgmgr/scan/"
@@ -53,7 +56,7 @@ if [ -f "$AGENT_DIR/serialNumber.json" ]; then
   SERIAL=$(sed -n 's/.*"serial"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$AGENT_DIR/serialNumber.json" | head -n1)
 fi
 MACHINE_NAME=$(uname -n)
-[ -n "$MACHINE_NAME" ] || { echo "pkgmgr-scan: cannot determine this machine name"; exit 1; }
+[ -n "$MACHINE_NAME" ] || { echo "pkgmgr-scan: failed: cannot determine this machine name"; exit 1; }
 
 WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/pkgmgr-scan.XXXXXX") || exit 1
 cleanup() { rm -rf "$WORKDIR"; }
@@ -61,10 +64,14 @@ trap cleanup EXIT INT TERM
 
 if ! runuser_out=$(timeout "$TIMEOUT" /bin/bash "$COLLECTOR" 2>"$WORKDIR/collector.err"); then
   head_txt=$(head -c 300 "$WORKDIR/collector.err" 2>/dev/null | tr '\n' ' ')
-  echo "pkgmgr-scan: collector failed: $head_txt"
+  echo "pkgmgr-scan: failed: collector failed: $head_txt"
   exit 1
 fi
 printf '%s' "$runuser_out" > "$WORKDIR/rows.json"
+if [ ! -s "$WORKDIR/rows.json" ]; then
+  echo "pkgmgr-scan: failed: collector produced no output (no supported package manager, or the collector failed to start)"
+  exit 1
+fi
 
 # Build the request body without shell quoting games: prefer python3, fall back
 # to jq, and finally to awk string escaping.
@@ -93,11 +100,15 @@ PY
 }
 
 if ! build_body > "$WORKDIR/body.json" || [ ! -s "$WORKDIR/body.json" ]; then
-  echo "pkgmgr-scan: cannot build the request body (needs python3 or jq)"
+  echo "pkgmgr-scan: failed: cannot build the request body (needs python3 or jq)"
   exit 1
 fi
 
 ROW_COUNT=$(grep -o '"id"' "$WORKDIR/rows.json" 2>/dev/null | wc -l | tr -d ' ')
+if [ "$ROW_COUNT" = "0" ]; then
+  echo "pkgmgr-scan: failed: collector returned no package rows for this machine"
+  exit 1
+fi
 if command -v curl >/dev/null 2>&1; then
   STATUS=$(curl -sS -o "$WORKDIR/resp.txt" -w '%{http_code}' -X POST \
     -H 'Content-Type: application/json' \
@@ -110,14 +121,14 @@ elif command -v wget >/dev/null 2>&1; then
   rc=$?
   STATUS=$([ $rc -eq 0 ] && echo 200 || echo 0)
 else
-  echo "pkgmgr-scan: neither curl nor wget is available"
+  echo "pkgmgr-scan: failed: neither curl nor wget is available"
   exit 1
 fi
 
 if [ $rc -ne 0 ] || [ "$STATUS" != "200" ]; then
   err=$(head -c 300 "$WORKDIR/resp.txt" 2>/dev/null | tr '\n' ' ')
   [ -n "$err" ] || err=$(head -c 300 "$WORKDIR/curl.err" 2>/dev/null | tr '\n' ' ')
-  echo "pkgmgr-scan: POST $ENDPOINT failed (status $STATUS): $err"
+  echo "pkgmgr-scan: failed: POST $ENDPOINT failed (status $STATUS): $err"
   exit 1
 fi
 

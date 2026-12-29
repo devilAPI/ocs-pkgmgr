@@ -15,6 +15,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $collector = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-collector.ps1'
 $runner = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-runner.ps1'
+$scan = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/pkgmgr-scan.ps1'
 
 $script:Failures = 0
 $script:Passes = 0
@@ -56,6 +57,7 @@ if (-not (Test-Path $collector)) { throw "collector not found: $collector" }
 if (-not (Test-Path $runner)) { throw "runner not found: $runner" }
 Assert-AstParses -Path $collector
 Assert-AstParses -Path $runner
+Assert-AstParses -Path $scan
 
 Write-Host "== extracting parser functions =="
 $parserSource = Get-FunctionSource -Path $collector -Names @(
@@ -895,6 +897,33 @@ exit 1
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $fwDir
 } else {
     Write-Host "  (skipped: fake-winget runtime fixture needs a POSIX host)"
+}
+
+Write-Host "== quick scan script contract =="
+# A silent command is reported by the deployment engine as "Unknown error: No
+# output", which hid the real cause (machines without winget are usually older
+# builds running an older Windows PowerShell). The scan script must therefore
+# avoid version directives that abort it and must always say something.
+$scanSource = Get-Content -LiteralPath $scan -Raw
+Assert-That (-not ($scanSource -match '(?m)^\s*#requires')) 'quick scan: no #requires directive (an old PowerShell would refuse the whole script)'
+Assert-That ($scanSource -match 'pkgmgr-scan: starting') 'quick scan: announces its start on stdout'
+Assert-That ($scanSource -match 'pkgmgr-scan: failed:') 'quick scan: failure paths print a reason'
+
+$scanDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pkgmgr-scan-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $scanDir -Force | Out-Null
+try {
+    Copy-Item -LiteralPath $scan -Destination (Join-Path $scanDir 'pkgmgr-scan.ps1')
+    # No collector next to the copy: the scan has to report that, not die silently.
+    $scanOut = & (Join-Path $PSHOME (& { if ($IsWindows) { 'powershell.exe' } else { 'pwsh' } })) -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scanDir 'pkgmgr-scan.ps1') -Token 'deadbeef' 2>&1 | Out-String
+    Assert-That ($scanOut -match 'pkgmgr-scan: starting') 'quick scan: prints the start line when run'
+    Assert-That ($scanOut -match 'failed:') 'quick scan: a failing run prints why'
+    if ($scanOut -notmatch 'failed:') { Write-Host "       $scanOut" -ForegroundColor Red }
+
+    $noTokenOut = & (Join-Path $PSHOME (& { if ($IsWindows) { 'powershell.exe' } else { 'pwsh' } })) -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scanDir 'pkgmgr-scan.ps1') 2>&1 | Out-String
+    Assert-That ($noTokenOut -match 'no scan token supplied') 'quick scan: refuses to run without a token'
+}
+finally {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $scanDir
 }
 
 if ($script:Failures -gt 0) {

@@ -1,4 +1,3 @@
-#requires -Version 5.1
 <#
 .SYNOPSIS
     pkgmgr quick scan - refresh package data without a full inventory.
@@ -19,9 +18,17 @@
     agent configuration.
 
 .NOTES
-    Exit codes: 0 ok / scan posted, 1 scan or post failed, 124 collector
-    timeout.  Always writes one summary line to stdout so the deployment engine
-    records an output instead of "No output".
+    Deliberately written for Windows PowerShell 3.0+: machines without winget
+    (no App Installer) are often older builds, and a "#requires -Version 5.1"
+    directive made PowerShell refuse the whole script with a stderr-only error,
+    which the deployment engine reports as the unhelpful "Unknown error: No
+    output".
+
+    The script writes a line to stdout before doing anything else and every
+    failure path prints a reason, so a failing scan is diagnosable from the
+    deployment result instead of looking like a silent crash.
+
+    Exit codes: 0 ok / scan posted, 1 scan or post failed.
 #>
 
 [CmdletBinding()]
@@ -33,12 +40,27 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# Always the first thing on stdout: even a failure before any work happens
+# leaves the deployment result with a readable line.
+Write-Output ("pkgmgr-scan: starting on {0} (PowerShell {1})" -f `
+    $(if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { "unknown host" }),
+    $PSVersionTable.PSVersion.ToString())
+
+function Write-Failure([string]$Message) {
+    Write-Output ("pkgmgr-scan: failed: {0}" -f $Message)
+    exit 1
+}
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $scriptDir) { $scriptDir = '.' }
 $collector = Join-Path $scriptDir 'pkgmgr-collector.ps1'
-$agentDirs = @(
-    (Join-Path $env:ProgramData 'OCSInventory-Agent'),
-    'C:\ProgramData\OCSInventory-Agent'
-) | Select-Object -Unique
+# $env:ProgramData can be empty in a restricted service context; the literal
+# default stays in the list either way.
+$agentDirs = @()
+if ($env:ProgramData) { $agentDirs += (Join-Path $env:ProgramData 'OCSInventory-Agent') }
+$agentDirs += 'C:\ProgramData\OCSInventory-Agent'
+$agentDirs = @($agentDirs | Select-Object -Unique)
 
 function Get-JsonField([string]$Path, [string]$Name) {
     if (-not (Test-Path -LiteralPath $Path)) { return '' }
@@ -60,85 +82,85 @@ function Find-First([string]$Leaf) {
     return ''
 }
 
-if (-not $Token) {
-    $Token = $env:PKGMGR_SCAN_TOKEN
-}
-if (-not $Token) {
-    Write-Output 'pkgmgr-scan: no scan token supplied; refusing to run'
-    exit 1
-}
+try {
+    if (-not $Token) { $Token = $env:PKGMGR_SCAN_TOKEN }
+    if (-not $Token) { Write-Failure 'no scan token supplied; refusing to run' }
 
-if (-not (Test-Path -LiteralPath $collector)) {
-    Write-Output "pkgmgr-scan: collector not found at $collector - run the pkgmgr bootstrap package first"
-    exit 1
-}
-
-if (-not $ServerUrl) {
-    $configPath = Find-First 'config.json'
-    if ($configPath) {
-        $ServerUrl = Get-JsonField $configPath 'url'
+    if (-not (Test-Path -LiteralPath $collector)) {
+        Write-Failure ("collector not found at {0} - the pkgmgr bootstrap or an earlier quick scan must stage it" -f $collector)
     }
-}
-if (-not $ServerUrl) {
-    Write-Output 'pkgmgr-scan: no OCS server URL found in the agent configuration'
-    exit 1
-}
-$endpoint = ($ServerUrl.TrimEnd('/')) + '/pkgmgr/scan/'
 
-$serialPath = Find-First 'serialNumber.json'
-$serial = if ($serialPath) { Get-JsonField $serialPath 'serial' } else { '' }
-$machineName = $env:COMPUTERNAME
-if (-not $machineName) { $machineName = $env:HOSTNAME }
-if (-not $machineName) {
-    Write-Output 'pkgmgr-scan: cannot determine this machine name'
-    exit 1
-}
-
-$collectorOut = ''
-try {
-    $collectorOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $collector 2>&1 |
-        Out-String -Width 4096
-}
-catch {
-    Write-Output ("pkgmgr-scan: collector failed: {0}" -f $_.Exception.Message)
-    exit 1
-}
-$collectorText = ($collectorOut | Out-String).Trim()
-$rows = $null
-try {
-    $rows = $collectorText | ConvertFrom-Json
-}
-catch {
-    $head = $collectorText
-    if ($head.Length -gt 300) { $head = $head.Substring(0, 300) }
-    Write-Output ("pkgmgr-scan: collector did not return JSON: {0}" -f $head)
-    exit 1
-}
-if ($null -eq $rows) { $rows = @() }
-$rowCount = @($rows).Count
-
-$payload = @{
-    name   = $machineName
-    serial = $serial
-    rows   = @($rows)
-} | ConvertTo-Json -Depth 6 -Compress
-
-try {
-    $response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $endpoint `
-        -ContentType 'application/json' -TimeoutSec $TimeoutSeconds `
-        -Headers @{ 'X-PkgMgr-Scan-Token' = $Token } -Body $payload
-}
-catch {
-    $status = ''
-    if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
-        $status = [int]$_.Exception.Response.StatusCode
+    if (-not $ServerUrl) {
+        $configPath = Find-First 'config.json'
+        if ($configPath) { $ServerUrl = Get-JsonField $configPath 'url' }
     }
-    Write-Output ("pkgmgr-scan: POST {0} failed (status {1}): {2}" -f $endpoint, $status, $_.Exception.Message)
+    if (-not $ServerUrl) {
+        Write-Failure ('no OCS server URL found in the agent configuration')
+    }
+    $endpoint = ($ServerUrl.TrimEnd('/')) + '/pkgmgr/scan/'
+
+    $serialPath = Find-First 'serialNumber.json'
+    $serial = if ($serialPath) { Get-JsonField $serialPath 'serial' } else { '' }
+    $machineName = $env:COMPUTERNAME
+    if (-not $machineName) { $machineName = $env:HOSTNAME }
+    if (-not $machineName) { Write-Failure 'cannot determine this machine name' }
+
+    # The collector reports unavailable package managers as rows with their
+    # error text; empty output means it could not run at all.
+    $collectorOut = ''
+    try {
+        $collectorOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $collector 2>&1 |
+            Out-String -Width 4096
+    }
+    catch {
+        Write-Failure ("collector threw: {0}" -f $_.Exception.Message)
+    }
+    $collectorText = ($collectorOut | Out-String).Trim()
+    if (-not $collectorText) {
+        Write-Failure 'collector produced no output (no supported package manager, or the collector failed to start)'
+    }
+    try {
+        $rows = $collectorText | ConvertFrom-Json
+    }
+    catch {
+        $head = $collectorText
+        if ($head.Length -gt 300) { $head = $head.Substring(0, 300) }
+        Write-Failure ("collector did not return JSON: {0}" -f $head)
+    }
+    if ($null -eq $rows) { $rows = @() }
+    $rowCount = @($rows).Count
+    if ($rowCount -eq 0) {
+        Write-Failure 'collector returned no package rows for this machine'
+    }
+
+    $payload = @{
+        name   = $machineName
+        serial = $serial
+        rows   = @($rows)
+    } | ConvertTo-Json -Depth 6 -Compress
+
+    $response = $null
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $endpoint `
+            -ContentType 'application/json' -TimeoutSec $TimeoutSeconds `
+            -Headers @{ 'X-PkgMgr-Scan-Token' = $Token } -Body $payload
+    }
+    catch {
+        $status = ''
+        if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+            $status = [int]$_.Exception.Response.StatusCode
+        }
+        Write-Failure ("POST {0} failed (status {1}): {2}" -f $endpoint, $status, $_.Exception.Message)
+    }
+
+    $body = ''
+    try { $body = $response.Content } catch { $body = '' }
+    if ($body.Length -gt 300) { $body = $body.Substring(0, 300) }
+    Write-Output ("pkgmgr-scan: posted {0} row(s) to {1} -> {2}" -f $rowCount, $endpoint, $body)
+    exit 0
+}
+catch {
+    # Last resort: never let the deployment engine see an empty result.
+    Write-Output ("pkgmgr-scan: failed: {0}" -f $_.Exception.Message)
     exit 1
 }
-
-$body = ''
-try { $body = $response.Content } catch { $body = '' }
-if ($body.Length -gt 300) { $body = $body.Substring(0, 300) }
-Write-Output ("pkgmgr-scan: posted {0} row(s) to {1} -> {2}" -f $rowCount, $endpoint, $body)
-exit 0
