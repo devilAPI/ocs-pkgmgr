@@ -1,28 +1,74 @@
-<h1 align="center">ocs-pkgmgr</h1>
+<div align="center">
 
-<h3 align="center">Unified package management for OCS Inventory v3</h3>
+# ocs-pkgmgr
 
-<p align="center">
-  <strong>One extension, every package manager.</strong><br>
-  Inventory, deploy, update and automate software across a mixed-OS fleet
-  from the native OCS v3 console — winget and Chocolatey on Windows, apt /
-  apk / pacman / yay / flatpak / snap / nix / dnf on Linux, FreeBSD `pkg` on
-  BSD, Homebrew and nix on Linux, macOS and Windows (through WSL2).
-</p>
+**Unified package management for [OCS Inventory NG 3.x](https://www.ocsinventory-ng.org/)** — inventory, deploy, update and automate software across a mixed-OS fleet, from the native console.
 
-<p align="center">
-  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/OCS%20Inventory-3.x-blue" alt="OCS v3"></a>
-  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/type-v3%20extension-informational" alt="v3 extension"></a>
-  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-2314%20checks-success" alt="tests"></a>
-  <a href="https://github.com/devilAPI/ocs-pkgmgr/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="license"></a>
-</p>
+winget and Chocolatey on Windows, apt / apk / pacman / yay / flatpak / snap / nix / dnf on Linux, FreeBSD `pkg`, Homebrew on macOS/Linux and through WSL2 on Windows — one extension, every package manager.
+
+[![OCS Inventory 3.x](https://img.shields.io/badge/OCS%20Inventory-3.x-blueviolet)](https://www.ocsinventory-ng.org/)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue)](#releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Backend](https://img.shields.io/badge/backend-Django%20%2B%20DRF-092e20)](https://www.django.com/)
+[![Frontend](https://img.shields.io/badge/frontend-Vue%203-42b883)](https://vuejs.org/)
+[![Tests](https://img.shields.io/badge/tests-2314%20checks-brightgreen)](#testing)
+
+*Django + DRF backend · Vue 3 console module · collectors and runners per OS · zero core modifications*
+
+</div>
+
+---
 
 <p align="center">
   <img src="docs/screenshots/dashboard.png" alt="PkgMgr dashboard: update-status buckets, provider split and top pending packages" width="880">
 </p>
 <p align="center"><i>Dashboard — headline numbers, machines bucketed by pending updates, split per package manager, top pending packages. The per-machine list lives in the Machines tab.</i></p>
 
-## What it does
+## Why
+
+Package state is the part of an OCS inventory that rots fastest: an agent that
+is not rebooted reports yesterday's packages, and a fleet of mixed operating
+systems has no single place where "who is missing which update" is answerable.
+The v2 world solved this with one plugin per package manager, each with its own
+agent fork. PkgMgr replaces that with one extension that reports every supported
+provider through the **stock v3 Template system**, so no agent fork and no core
+patch is involved.
+
+It exists to answer four questions from the console an operator actually uses:
+what is installed where, what is upgradable, how do I push the update to
+exactly these machines, and how do I keep that current without waiting for the
+next full inventory.
+
+OCS Inventory 3.x is a full rework — Django + DRF backend, Vue console, Dart
+agent, PostgreSQL. The v2 plugin system (hook.xml, PHP, Perl) is gone. PkgMgr
+is a **first-class v3 extension**: a self-contained folder with a Django
+backend app and a Vue frontend module, enrolled through the documented
+extension lifecycle. **No core file is modified.**
+
+- All installs and upgrades go through the v3 **deployment engine**
+  (Actions → Packages → Assignments → Results) — you keep notification,
+  download, execution and result reporting for free.
+- Inventory rides on the v3 **Template system** — the agent reports custom
+  sections without forking.
+- Scheduling uses **v3 Automated actions** — the successor of the v2
+  scheduledTasks plugin.
+
+## Extension suite
+
+PkgMgr is one of three extensions that share one design (see
+[`STYLEGUIDE.md`](STYLEGUIDE.md)):
+
+| extension | what it does |
+|---|---|
+| **PkgMgr** (this repo) | package manager inventory, deployment and update management for every supported provider |
+| [**ocs-winupdate-v3**](https://github.com/devilAPI/ocs-winupdate-v3) | Windows Update inventory (history, KB, result codes, pending reboot) and on-demand scan/install actions |
+| [**ocs-runschedules**](https://github.com/devilAPI/ocs-runschedules) | manual triggering of any core or extension automated action, with locking, audit trail and captured output |
+
+Same layout, same components, same Settings and "Version & updates" experience,
+same backend conventions. A change to a shared convention lands in all three
+repositories in the same change set.
+
+## Capabilities
 
 | Capability | Details |
 |---|---|
@@ -36,7 +82,7 @@
 | 🧹 **Retention** | Automatic cleanup of jobs, generated deployment packages and stale inventory rows |
 | 🌐 **i18n** | English, French and German |
 
-## Providers
+### Providers
 
 | Provider | OS | Status | Search source |
 |---|---|---|---|
@@ -55,8 +101,6 @@
 Every provider can be disabled in Settings — its tabs and dashboard/search choices disappear. Enabled providers keep their tabs even when they have no inventory data yet.
 
 Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* and the automatic upgrade. Where the provider has a lock, the runner applies that provider's own one (winget pin, `choco pin`, apt-mark hold, brew pin, flatpak mask, snap hold, pacman `--ignore`) for that run and releases it afterwards, so nothing stays pinned on the machine. apk, nix and FreeBSD pkg have no per-package exclusion: there the runner upgrades the non-blacklisted packages explicitly, one by one, and never touches a blacklisted id (see the footnotes).
-
-### Provider feature matrix
 
 | Feature | winget | choco | apt | apk | pacman + yay | flatpak | snap | nix | dnf | pkg | brew |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -110,15 +154,102 @@ winget maps exit 3010 / `0x8A150109`; flatpak and snap log a restart hint only.
 pkgmgr itself does not query CVE feeds — see
 [`cve-feasability.md`](cve-feasability.md).
 
-### Android
+## Architecture
 
-There is no Android provider yet, and no desktop-style package manager exists
-on Android: installs go through `PackageInstaller` (silent only for a
-device-owner app or F-Droid's privileged extension), and Play has no public
-API for "what is the latest version". What is feasible — inventory with
-provenance (`play` / `fdroid` / `sideload`) plus real drift detection against
-the public F-Droid `index-v2.json` — is planned in
-[`android-feasability.md`](android-feasability.md).
+```
+                        ┌────────────────────────── OCS v3 server ──────────────────────────┐
+  agent (Dart)          │  Django + DRF                    Vue 3 console                    │
+  ────────────          │  ┌─────────────────────┐        ┌───────────────────────────┐    │
+  Inventory ────────────┼─▶│ Template sections   │        │ PkgMgr page (8 tabs)      │    │
+  (custom sections:     │  │ PkgMgr WIN / LIN /  │        │  dashboard · machines ·   │    │
+   PACKAGE_ID, NAME,    │  │ MAC                 │        │  installed · deploy ·     │    │
+   VERSION, AVAILABLE_…,│  └─────────┬───────────┘        │  jobs · schedule ·        │    │
+   IS_UPGRADABLE, …)    │            │ ingestion          │  repositories · settings  │    │
+                        │  ┌─────────▼───────────┐        └───────────┬───────────────┘    │
+                        │  │ pkgmgr tables       │◀─── REST ─────────┘                    │
+                        │  │ installed · package │  /pkgmgr/…                             │
+                        │  │ machine state · job │                                        │
+                        │  │ repository · cache  │                                        │
+                        │  └─────────┬───────────┘                                        │
+                        │            │ builds deployment packages / actions / results     │
+                        │  ┌─────────▼───────────┐        ┌───────────────────────────┐    │
+                        │  │ core deployment     │───────▶│ runner script on machine  │    │
+  Agent ────────────────┼─▶│ engine + results    │        │ pkgmgr-runner.ps1 (WIN)   │    │
+  (executes the STORE/  │  └─────────────────────┘        │ runner.sh (LIN/MAC)       │    │
+   EXEC actions)        │  ┌─────────────────────┐        └───────────────────────────┘    │
+                        │  │ core automated      │   pkgmgrAutoUpgrade · pkgmgrQuickScan   │
+                        │  │ actions (scheduler) │   pkgmgrInventoryIngest                 │
+                        │  └─────────────────────┘                                         │
+                        └─────────────────────────────────────────────────────────────────┘
+
+collector (WIN): pkgmgr-collector.ps1 → winget-collector.ps1 · choco-collector.ps1 · brew-collector.ps1
+collector (LIN): collector.sh        → apt · apk · pacman/yay · flatpak · snap · nix · dnf · pkg
+collector (MAC): brew-collector.sh
+runner    (WIN): pkgmgr-runner.ps1 (-Manager winget|choco) · brew-runner.ps1 (WSL2)
+runner    (LIN): runner.sh          (apt · apk · pacman · flatpak · snap · nix · dnf · pkg · brew)
+runner    (MAC): brew-runner.sh
+```
+
+Every arrow crosses a documented core mechanism: Template/custom-data for
+inventory, the deployment engine for work on machines, automated actions for
+scheduling. No extension-owned daemon, no parallel execution path.
+
+## Installation
+
+### Installer (recommended)
+
+One failsafe script that discovers everything (backend root,
+venv, `EXTENSIONS_DIR` from the live settings, console folder), validates
+before it writes, backs up, and rolls back on failure:
+
+```bash
+git clone https://github.com/devilAPI/ocs-pkgmgr.git && cd ocs-pkgmgr
+sudo ./install.sh                 # or: ./install.sh --dry-run first
+```
+
+`install.sh` also upgrades in place (idempotent), supports `--uninstall`,
+`--env-file` for servers that keep their DB config in a service
+EnvironmentFile, and degrades gracefully when parts of the layout are
+non-standard (`--backend`, `--console`, `--python` to help it).
+
+### Manual installation
+
+Build the release tarball and copy the extension into your OCS server (backend
+app into the extensions dir, frontend module into the console):
+
+```bash
+git clone https://github.com/devilAPI/ocs-pkgmgr.git
+cd ocs-pkgmgr && ./release.sh          # dist/ocs-pkgmgr-extension-<version>.tar.gz
+
+# backend: extensions/pkgmgr must be the app folder with extension.json
+tar xzf dist/ocs-pkgmgr-extension-*.tar.gz -C /tmp
+cp -r /tmp/pkgmgr/backend/pkgmgr /opt/ocs-backend/extensions/pkgmgr
+
+# frontend: the console's public extensions folder
+cp -r /tmp/pkgmgr/frontend/pkgmgr /var/www/ocsfrontend/public/extensions/pkgmgr
+```
+
+Enrollment follows the documented v3 extension lifecycle, then one setup
+command provisions the inventory template sections and the automation
+scheduler row:
+
+```bash
+cd /opt/ocs-backend
+python manage.py extensions install pkgmgr    # registers + applies migrations
+python manage.py extensions enable pkgmgr
+python manage.py pkgmgr_setup                # template sections + scheduler row
+# restart the application server, reload the console
+```
+
+The console picks up the **PkgMgr** menu entry automatically. Production
+deployment details (permissions, cron housekeeping, agent fleet rollout,
+updates): [`docs/DEPLOY.md`](docs/DEPLOY.md) — full usage documentation:
+[`pkgmgr/README.md`](pkgmgr/README.md).
+
+> ⚠️ Requires OCS Inventory **3.x**. It does not work on 2.x, and v2 plugins
+> do not exist in v3 — see the compatibility statement in the README.
+
+## Usage
 
 ### What the dashboard numbers mean
 
@@ -139,6 +270,28 @@ machine that *has* it into a machine without a package manager.
 The **Package managers detected** pie counts machine/provider pairs, not
 machines: a machine with winget *and* apt appears in both slices, so its total
 can exceed the machine count on purpose.
+
+### Screenshots
+
+| Search & deploy | Drill-down: affected machines |
+|---|---|
+| <img src="docs/screenshots/search.png" width="420"> | <img src="docs/screenshots/drilldown.png" width="420"> |
+
+## Production hardening
+
+- Every value that reaches an agent-executed command line is
+  whitelist-validated at **both** the API and the command-builder layer —
+  no shell metacharacters can pass.
+- Repository definitions are validated server-side (http(s) URLs only, no
+  control characters); a client's existing configuration is **never
+  overwritten** unless an explicit override flag is set — and foreign
+  configurations are never touched at all.
+- Agent-reported data is validated at ingestion; a compromised agent cannot
+  pollute the searchable catalog.
+- Authorization follows the extension's Django model permissions. Read the
+  scope note in the README before granting them to non-admins.
+
+## Configuration
 
 ### Package data freshness (quick scan)
 
@@ -184,24 +337,74 @@ accepted scan per machine per 30 s, and it can only describe *packages* — it
 cannot create jobs, run commands or change settings. Turning the setting off
 closes the endpoint immediately.
 
-### When a scan does not post
 
-The scan scripts write a line to stdout before they do anything and every
-failure prints `pkgmgr-scan: failed: <reason>`, so a failing deployment Result
-names the cause instead of ending as *"Unknown error: No output"*. The POST
-status is the fastest triage:
 
-| Status | Message | Meaning / fix |
-| --- | --- | --- |
-| 403 | `quick scan is disabled` | Settings → **Package scan freshness** is off; turn it on (the endpoint is closed while it is off) |
-| 403 | `invalid scan token` | The package was built with an older token (token regenerated, settings row recreated); re-run `pkgmgr_setup` or re-save the setting so the actions are rebuilt |
-| 404 | `unknown machine` | The machine's agent serial and name are not in the inventory yet; let one inventory run, then retry |
-| 429 | `scan already accepted just now` | Rate limit (one accepted scan per machine per 30 s); harmless, the next run succeeds |
-| — | `collector produced no output` | No supported package manager on that machine (no winget/brew, no apt/pacman/…): the scan cannot report anything and says so |
+Both live in Settings → **Package scan freshness**; everything else that has a
+default is a stored setting on the `PkgSettings` row and needs no file edit.
 
-`Test-Path`/`Invoke-WebRequest` details are printed as they come from the
-server, including the JSON body of an error response, so the table above is
-visible directly in the deployment result.
+## API
+
+All endpoints below are mounted by core under `/api/extensions/pkgmgr/` and are
+protected by the extension's Django model permissions.
+
+| method | path | purpose |
+|---|---|---|
+| GET | `dashboard/` | dashboard aggregates (machines, buckets, provider split, top packages) |
+| GET | `dashboard/machines/` | the drill-down list behind a bucket |
+| GET | `providers/` | enabled providers and their availability, lightweight |
+| GET | `machines/` | one row per machine: providers, pending upgrades, last scan |
+| GET | `installed/` | installed packages; `?search=` `?asset=` `?manager=` `?upgradable=` |
+| GET/POST | `packages/` | package catalog |
+| GET/POST | `jobs/` | deployment jobs; `POST jobs/<id>/refresh/` polls status |
+| POST | `jobs/preview/` | resolve targets and show the exact command before creating |
+| GET/POST/DELETE | `repositories/` | custom package repositories |
+| POST | `repositories/rollout/` | roll a repository out to machines/tags |
+| POST | `repositories/refresh/` | rebuild the searchable repository indexes |
+| GET/PATCH | `settings/` | extension settings (PATCH only, `change_*` permission) |
+| GET | `automation/` | automation status, `POST automation/run/` runs it now |
+| GET | `search/` | upstream search (`?manager=&q=`), cached and throttled |
+| POST | `scan/` | quick-scan receiver (token-protected, package rows only) |
+| POST | `scan/run/` | assign quick-scan packages now |
+| POST | `ingest/` | manual ingestion trigger |
+| POST | `prune/` | retention run |
+
+Management commands: `pkgmgr_setup` (template sections, scheduler rows,
+bootstrap packages), `pkgmgr_ingest`, `pkgmgr_cleanup`, `pkgmgr_rollout`,
+`pkgmgr_refresh_index`.
+
+## Localization
+
+English, French and German, complete in all three (`locales/en|fr|de.json`,
+one `pkgmgr` namespace, 300+ keys). A test asserts the three files have
+identical key sets; a missing translation fails the suite instead of showing a
+key in the console.
+
+## Testing
+
+```bash
+bash tests/test-pkgmgr-linux.sh       # provider scripts     (607 checks)
+bash tests/test-pkgmgr-macos.sh       # brew/macOS scripts   (331 checks)
+bash tests/test-pkgmgr-repos.sh       # repo registration    (239 checks)
+bash tests/test-pkgmgr-install.sh     # install.sh           (110 checks)
+python3 tests/test-pkgmgr-rollout.py  # rollout bundle       (167 checks)
+node tests/test-frontend-fixes.mjs    # frontend regressions ( 79 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win.ps1          # winget runner (394 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-brew.ps1     # fake-WSL brew  (227 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-choco.ps1    # fake choco.exe (130 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-bootstrap.ps1 # Windows ACLs  ( 10 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-encoding.ps1  # UTF-8/UTF-16  ( 15 checks)
+pwsh -NoProfile -File tests/test-pkgmgr-win-scope.ps1     # scope fallback (  5 checks)
+# backend (PostgreSQL, against a running OCS server, 236 tests):
+python -m pytest extensions/pkgmgr -q
+```
+
+The current integrated state passes **2,314 checks** across these suites,
+plus the locale-key verification (`node tests/verify_locales.mjs`) and the
+236 backend tests. All provider suites are fixture-based — no root, no VM, no
+live package manager needed (the backend suite runs against a
+PostgreSQL-backed OCS server).
+
+## Compatibility and limits
 
 ### "Not available — secure logging unavailable; scan refused"
 
@@ -265,6 +468,18 @@ but nothing else changes. Machines whose Store apps cannot be upgraded by
 winget are unaffected either way, and Store packages that *are* upgradeable
 stay addressable through the `winget` source when they carry an actionable id.
 
+### Android
+
+There is no Android provider yet, and no desktop-style package manager exists
+on Android: installs go through `PackageInstaller` (silent only for a
+device-owner app or F-Droid's privileged extension), and Play has no public
+API for "what is the latest version". What is feasible — inventory with
+provenance (`play` / `fdroid` / `sideload`) plus real drift detection against
+the public F-Droid `index-v2.json` — is planned in
+[`android-feasability.md`](android-feasability.md).
+
+### Honest test limits
+
 Status notes: every provider listed above ships as supported — dnf, pkg and
 brew graduated from beta, and choco (Chocolatey), apk (Alpine) and nix are new.
 Honest limits: **real FreeBSD `pkg` and real macOS `brew` machines remain
@@ -280,120 +495,14 @@ On Windows, jobs without an explicit manager stay winget-only; `manager=choco`
 selects the Chocolatey runner, `manager=brew` the WSL2 brew runner, and WSL
 distros are per-user (the SYSTEM account may not access the user's distro).
 
-## Why it fits OCS v3
+## Releases
 
-OCS Inventory 3.x is a full rework — Django + DRF backend, Vue console, Dart
-agent, PostgreSQL. The v2 plugin system (hook.xml, PHP, Perl) is gone. PkgMgr
-is a **first-class v3 extension**: a self-contained folder with a Django
-backend app and a Vue frontend module, enrolled through the documented
-extension lifecycle. **No core file is modified.**
+Tagged releases with the built extension tarball and its SHA-256:
+[github.com/devilAPI/ocs-pkgmgr/releases](https://github.com/devilAPI/ocs-pkgmgr/releases).
+`install.sh` upgrades in place; the release notes state whether a migration or a
+re-run of `pkgmgr_setup` is required.
 
-- All installs and upgrades go through the v3 **deployment engine**
-  (Actions → Packages → Assignments → Results) — you keep notification,
-  download, execution and result reporting for free.
-- Inventory rides on the v3 **Template system** — the agent reports custom
-  sections without forking.
-- Scheduling uses **v3 Automated actions** — the successor of the v2
-  scheduledTasks plugin.
-
-## Screenshots
-
-| Search & deploy | Drill-down: affected machines |
-|---|---|
-| <img src="docs/screenshots/search.png" width="420"> | <img src="docs/screenshots/drilldown.png" width="420"> |
-
-## Installation
-
-The easy way — one failsafe script that discovers everything (backend root,
-venv, `EXTENSIONS_DIR` from the live settings, console folder), validates
-before it writes, backs up, and rolls back on failure:
-
-```bash
-git clone https://github.com/devilAPI/ocs-pkgmgr.git && cd ocs-pkgmgr
-sudo ./install.sh                 # or: ./install.sh --dry-run first
-```
-
-`install.sh` also upgrades in place (idempotent), supports `--uninstall`,
-`--env-file` for servers that keep their DB config in a service
-EnvironmentFile, and degrades gracefully when parts of the layout are
-non-standard (`--backend`, `--console`, `--python` to help it).
-
-The manual way — build the release tarball and copy the extension into your
-OCS server (backend app into the extensions dir, frontend module into the
-console):
-
-```bash
-git clone https://github.com/devilAPI/ocs-pkgmgr.git
-cd ocs-pkgmgr && ./release.sh          # dist/ocs-pkgmgr-extension-<version>.tar.gz
-
-# backend: extensions/pkgmgr must be the app folder with extension.json
-tar xzf dist/ocs-pkgmgr-extension-*.tar.gz -C /tmp
-cp -r /tmp/pkgmgr/backend/pkgmgr /opt/ocs-backend/extensions/pkgmgr
-
-# frontend: the console's public extensions folder
-cp -r /tmp/pkgmgr/frontend/pkgmgr /var/www/ocsfrontend/public/extensions/pkgmgr
-```
-
-Enrollment follows the documented v3 extension lifecycle, then one setup
-command provisions the inventory template sections and the automation
-scheduler row:
-
-```bash
-cd /opt/ocs-backend
-python manage.py extensions install pkgmgr    # registers + applies migrations
-python manage.py extensions enable pkgmgr
-python manage.py pkgmgr_setup                # template sections + scheduler row
-# restart the application server, reload the console
-```
-
-The console picks up the **PkgMgr** menu entry automatically. Production
-deployment details (permissions, cron housekeeping, agent fleet rollout,
-updates): [`docs/DEPLOY.md`](docs/DEPLOY.md) — full usage documentation:
-[`pkgmgr/README.md`](pkgmgr/README.md).
-
-> ⚠️ Requires OCS Inventory **3.x**. It does not work on 2.x, and v2 plugins
-> do not exist in v3 — see the compatibility statement in the README.
-
-## Security
-
-- Every value that reaches an agent-executed command line is
-  whitelist-validated at **both** the API and the command-builder layer —
-  no shell metacharacters can pass.
-- Repository definitions are validated server-side (http(s) URLs only, no
-  control characters); a client's existing configuration is **never
-  overwritten** unless an explicit override flag is set — and foreign
-  configurations are never touched at all.
-- Agent-reported data is validated at ingestion; a compromised agent cannot
-  pollute the searchable catalog.
-- Authorization follows the extension's Django model permissions. Read the
-  scope note in the README before granting them to non-admins.
-
-## Tests
-
-```bash
-bash tests/test-pkgmgr-linux.sh       # provider scripts     (607 checks)
-bash tests/test-pkgmgr-macos.sh       # brew/macOS scripts   (331 checks)
-bash tests/test-pkgmgr-repos.sh       # repo registration    (239 checks)
-bash tests/test-pkgmgr-install.sh     # install.sh           (110 checks)
-python3 tests/test-pkgmgr-rollout.py  # rollout bundle       (167 checks)
-node tests/test-frontend-fixes.mjs    # frontend regressions ( 79 checks)
-pwsh -NoProfile -File tests/test-pkgmgr-win.ps1          # winget runner (394 checks)
-pwsh -NoProfile -File tests/test-pkgmgr-win-brew.ps1     # fake-WSL brew  (227 checks)
-pwsh -NoProfile -File tests/test-pkgmgr-win-choco.ps1    # fake choco.exe (130 checks)
-pwsh -NoProfile -File tests/test-pkgmgr-win-bootstrap.ps1 # Windows ACLs  ( 10 checks)
-pwsh -NoProfile -File tests/test-pkgmgr-win-encoding.ps1  # UTF-8/UTF-16  ( 15 checks)
-pwsh -NoProfile -File tests/test-pkgmgr-win-scope.ps1     # scope fallback (  5 checks)
-# backend (PostgreSQL, against a running OCS server, 236 tests):
-python -m pytest extensions/pkgmgr -q
-```
-
-The current integrated state passes **2,314 checks** across these suites,
-plus the locale-key verification (`node tests/verify_locales.mjs`) and the
-236 backend tests. All provider suites are fixture-based — no root, no VM, no
-live package manager needed (the backend suite runs against a
-PostgreSQL-backed OCS server).
-
-## Repository layout
+## Project layout
 
 ```
 pkgmgr/                the extension (deployable as-is)
@@ -404,9 +513,17 @@ pkgmgr/                the extension (deployable as-is)
 tests/                 fixture-based test suites (bash + PowerShell)
 docs/                  design notes, agent-side behavior, deployment,
                        performance review
+STYLEGUIDE.md          the conventions shared with the other two extensions
 AGENTS.md              conventions for (AI) contributors
 release.sh             build the release tarball
 ```
+
+## Credits
+
+Built for the OCS Inventory NG 3.x extension system. Thanks to the OCS
+Inventory project for the v3 backend and console, and to the package managers
+whose CLIs this extension drives (`winget`, `choco`, `apt`, `apk`, `pacman`,
+`flatpak`, `snap`, `nix`, `dnf`, `pkg`, `brew`).
 
 ## License
 
