@@ -902,7 +902,7 @@ test("job target selector enforces the 500 manual-target ceiling", async () => {
 // Schedule, settings, and repositories
 // ---------------------------------------------------------------------------
 
-test("schedule rejects garbage and requires a nonempty scope even for machine scope", async () => {
+test("schedule requires a nonempty scope and one tag for a tag scope", async () => {
 	const generic = makeGeneric({
 		patch: async () => ({}),
 		get: async () => ({}),
@@ -911,17 +911,27 @@ test("schedule rejects garbage and requires a nonempty scope even for machine sc
 	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
 	ctx.settings.auto_upgrade_enabled = true
 	ctx.settings.auto_upgrade_scope_type = "machine"
-	ctx.scopeIdsText = ""
+	ctx.settings.auto_upgrade_scope_ids = []
 	await ctx.save()
+	// machine scope needs a scope too: an enabled schedule never targets
+	// "everything" by accident
 	assert.match(ctx.scopeError, /schedule_scope_required/)
 	assert.equal(generic.calls.filter((c) => c.method === "patch").length, 0)
 
-	for (const bad of ["1abc", "2.5", "-3", "9007199254740993"]) {
-		ctx.scopeIdsText = bad
-		await ctx.save()
-		assert.match(ctx.scopeError, /schedule_scope_ids_invalid/)
-	}
+	// the scope is chosen in the picker, so only the shape is validated
+	ctx.settings.auto_upgrade_scope_type = "tag"
+	ctx.settings.auto_upgrade_scope_ids = [7, 8]
+	await ctx.save()
+	assert.match(ctx.scopeError, /target_tag_exactly_one/)
 	assert.equal(generic.calls.filter((c) => c.method === "patch").length, 0)
+
+	// machine scope accepts several machines
+	ctx.settings.auto_upgrade_scope_type = "machine"
+	ctx.settings.auto_upgrade_scope_ids = [7, 8]
+	await ctx.save()
+	assert.equal(ctx.saved, true)
+	const patch = generic.calls.find((c) => c.method === "patch")
+	assert.deepEqual(patch.arg.auto_upgrade_scope_ids, [7, 8])
 })
 
 test("schedule uses automation endpoint, handles PATCH response, and separates reload errors", async () => {
@@ -944,8 +954,8 @@ test("schedule uses automation endpoint, handles PATCH response, and separates r
 	assert.ok(!urls.includes("/pkgmgr/dashboard/"))
 
 	ctx.settings.auto_upgrade_enabled = true
-	ctx.settings.auto_upgrade_scope_type = "tag"
-	ctx.scopeIdsText = "1, 2"
+	ctx.settings.auto_upgrade_scope_type = "machine"
+	ctx.settings.auto_upgrade_scope_ids = [1, 2]
 	await ctx.save()
 	assert.equal(ctx.saved, true)
 	assert.equal(ctx.settings.auto_upgrade_hour, "03:00")
@@ -961,7 +971,7 @@ test("schedule uses automation endpoint, handles PATCH response, and separates r
 	})
 	const other = instantiate(comp, { mocks: { $api: { generic: failing } } })
 	other.settings.auto_upgrade_enabled = false
-	other.scopeIdsText = ""
+	other.settings.auto_upgrade_scope_ids = []
 	await other.save()
 	assert.equal(other.saved, true)
 	assert.equal(other.errored, false)
@@ -1071,15 +1081,85 @@ test("repository form is restricted and rollout targets load lazily", async () =
 	await none.saveRepo()
 	assert.match(none.actionError, /repo_no_managers/)
 
+	// the rollout modal itself no longer loads or lists targets: the shared
+	// scope picker does, and it loads only what the chosen type needs
+	const before = generic.calls.length
 	await ctx.openRollout({ id: 1, name: "repo" })
-	assert.deepEqual(generic.calls.map((c) => c.url), ["/asset/bases/"])
-	assert.equal(ctx.groups, null)
+	assert.equal(generic.calls.length, before, "no target fetch from the modal")
+	assert.deepEqual(ctx.targetIds, [])
 	ctx.targetIds = [1, 2]
 	ctx.targetType = "tag"
 	ctx.onRolloutTargetTypeChange()
-	await flush()
-	assert.deepEqual(ctx.targetIds, [])
-	assert.ok(generic.calls.some((c) => c.url === "/asset/groups/"))
+	assert.deepEqual(ctx.targetIds, [], "machine and tag ids are separate namespaces")
+})
+
+test("scope picker selects machines by name, filters, and keeps tag ids single", async () => {
+	const generic = makeGeneric({
+		get: async (url) => {
+			if (url === "/asset/bases/") {
+				return {
+					results: [
+						{ id: 3, name: "PPMX" },
+						{ id: 4, name: "PPNB100" },
+						{ id: 5, name: "Hyper-V2025-1" },
+					],
+					next: null,
+				}
+			}
+			if (url === "/asset/groups/") {
+				return {
+					results: [
+						{ id: 7, name: "workstations" },
+						{ id: 8, name: "servers" },
+					],
+					next: null,
+				}
+			}
+			return { results: [], next: null }
+		},
+	})
+	const comp = await component("components/PkgScopePicker.js")
+	const emitted = []
+	const ctx = instantiate(comp, {
+		props: { type: "machine", modelValue: [] },
+		mocks: { $api: { $api: {}, generic } },
+	})
+	ctx.$emit = (name, value) => emitted.push([name, value])
+	await ctx.load()
+	// sorted by name (locale collation: M before N)
+	assert.deepEqual(ctx.options.map((o) => o.name), ["Hyper-V2025-1", "PPMX", "PPNB100"])
+	assert.deepEqual(generic.calls.map((c) => c.url), ["/asset/bases/"])
+
+	// filter by name and by id, both narrow the list
+	ctx.filter = "pp"
+	assert.deepEqual(ctx.filteredOptions.map((o) => o.name), ["PPMX", "PPNB100"])
+	ctx.filter = "4"
+	assert.deepEqual(ctx.filteredOptions.map((o) => o.name), ["PPNB100"])
+
+	// ticking a machine emits its id, ticking again removes it
+	ctx.toggle(4)
+	assert.deepEqual(emitted.at(-1), ["update:modelValue", [4]])
+	ctx.modelValue = [4]
+	ctx.toggle(4)
+	assert.deepEqual(emitted.at(-1), ["update:modelValue", []])
+
+	// select-all-shown adds every filtered option without duplicates
+	ctx.modelValue = [3]
+	ctx.filter = ""
+	ctx.selectAllShown()
+	assert.deepEqual(emitted.at(-1), ["update:modelValue", [3, 5, 4]])
+	ctx.clear()
+	assert.deepEqual(emitted.at(-1), ["update:modelValue", []])
+
+	// a tag scope is single-select, and it loads groups instead of machines
+	ctx.type = "tag"
+	await ctx.load()
+	assert.deepEqual(generic.calls.at(-1).url, "/asset/groups/")
+	ctx.maxSelected = 1
+	ctx.toggle(7)
+	ctx.toggle(8)
+	assert.deepEqual(emitted.at(-1), ["update:modelValue", [8]])
+	assert.equal(ctx.selectedIds.length, 1)
 })
 
 test("repository tag rollout enforces one ID and save/reload errors stay separate", async () => {
@@ -1096,7 +1176,7 @@ test("repository tag rollout enforces one ID and save/reload errors stay separat
 	assert.match(ctx.rolloutMsg, /target_tag_exactly_one/)
 	assert.equal(generic.calls.filter((c) => c.method === "post").length, 0)
 
-	ctx.rolloutTargetSelection = "7"
+	ctx.targetIds = [7]
 	await ctx.doRollout()
 	const rollout = generic.calls.find((c) => c.url === "/pkgmgr/repositories/rollout/")
 	assert.deepEqual(rollout.arg.target_ids, [7])
@@ -1137,21 +1217,28 @@ test("repository target truncation and the 500-target limit are visible", async 
 		get: async (url) => {
 			if (url === "/asset/bases/") {
 				return {
-					results: Array.from({ length: 500 }, (_, id) => ({ id, name: `m${id}` })),
+					results: Array.from({ length: 500 }, (_, id) => ({ id: id + 1, name: `m${id + 1}` })),
 					next: "next-page",
 				}
 			}
 			return { results: [], next: null }
 		},
 	})
-	const comp = await component("components/PkgRepositories.js")
-	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
-	await ctx.openRollout({ id: 1, name: "repo" })
-	assert.equal(ctx.targetsTruncated, true)
-	assert.equal(ctx.assets.length, 500)
+	// the picker announces a truncated list itself
+	const picker = await component("components/PkgScopePicker.js")
+	const pickerCtx = instantiate(picker, {
+		props: { type: "machine" },
+		mocks: { $api: { generic } },
+	})
+	await pickerCtx.load()
+	assert.equal(pickerCtx.truncated, true)
+	assert.equal(pickerCtx.options.length, 500)
 	assert.equal(generic.calls.length, 1)
 
-	ctx.rolloutFreeText = Array.from({ length: 501 }, (_, index) => index + 1).join(",")
+	const comp = await component("components/PkgRepositories.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.rolloutRepo = { id: 1, name: "repo" }
+	ctx.targetIds = Array.from({ length: 501 }, (_, index) => index + 1)
 	assert.equal(ctx.rolloutTargetLimitExceeded, true)
 	await ctx.doRollout()
 	assert.match(ctx.rolloutMsg, /targets_limit_exceeded/)

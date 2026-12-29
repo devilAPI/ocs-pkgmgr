@@ -1,8 +1,12 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
-	const { formatApiError, isTargetLimitError, normalizePositiveIds, parsePositiveIdList } =
+	const { formatApiError, isTargetLimitError, normalizePositiveIds } =
 		await api.importModule("/extensions/pkgmgr/lib/format.js")
+	const ScopePickerMod = await api.importModule(
+		"/extensions/pkgmgr/components/PkgScopePicker.js"
+	)
+	const PkgScopePicker = await ScopePickerMod.createComponent(api)
 
 	// Repository registration is supported only by these providers. Do not
 	// offer snap/pkg/brew (or every detected manager) in the add form.
@@ -15,7 +19,7 @@ export async function createComponent(api) {
 	return {
 		name: "PkgRepositories",
 
-		components: { Alert, Loader },
+		components: { Alert, Loader, PkgScopePicker },
 
 		props: {
 			// provided by PkgPage from GET /pkgmgr/providers/; the fixed
@@ -51,16 +55,6 @@ export async function createComponent(api) {
 				rolloutOverride: false,
 				targetType: "machine",
 				targetIds: [],
-				rolloutFreeText: "",
-				// null = not loaded yet; targets are fetched lazily per type
-				assets: null,
-				groups: null,
-				assetsTruncated: false,
-				groupsTruncated: false,
-				targetsTruncated: false,
-				targetsLoading: false,
-				targetsError: null,
-				targetsGen: 0,
 				// add form
 				form: {
 					name: "",
@@ -84,43 +78,11 @@ export async function createComponent(api) {
 				if (!Array.isArray(this.repositoryManagers)) return REPO_MANAGERS
 				return this.repositoryManagers.filter((m) => REPO_MANAGERS.includes(m))
 			},
-			rolloutTargetOptions() {
-				const list = this.targetType === "machine" ? this.assets : this.groups
-				return list || []
-			},
-			// tag is a single-group target; machine and multi_tag retain
-			// multi-ID selection for snapshots/unions.
-			rolloutTargetSelection: {
-				get() {
-					if (this.targetType === "tag") {
-						return this.targetIds.length ? this.targetIds[0] : ""
-					}
-					return this.targetIds
-				},
-				set(value) {
-					if (this.targetType === "tag") {
-						this.targetIds = value === "" || value === null || value === undefined ? [] : [value]
-					} else {
-						this.targetIds = Array.isArray(value)
-							? value
-							: value === "" || value === null || value === undefined
-								? []
-								: [value]
-					}
-				},
-			},
-			rolloutFreeTextParsed() {
-				return parsePositiveIdList(this.rolloutFreeText)
-			},
-			rolloutSelectedParsed() {
-				return normalizePositiveIds(this.targetIds)
-			},
+			// tag is a single-group target; machine and multi_tag accept any
+			// number of ids (up to the manual ceiling). The picker emits
+			// positive numbers only, so normalization is just a safety net.
 			rolloutEffectiveTargetIds() {
-				const ids = [...this.rolloutSelectedParsed.ids]
-				for (const id of this.rolloutFreeTextParsed.ids) {
-					if (!ids.includes(id)) ids.push(id)
-				}
-				return ids
+				return normalizePositiveIds(this.targetIds).ids
 			},
 			rolloutTargetLimitExceeded() {
 				return !this.rolloutAll && this.rolloutEffectiveTargetIds.length > MAX_TARGETS
@@ -131,10 +93,9 @@ export async function createComponent(api) {
 			// Clear IDs for programmatic type changes too. The select's
 			// change handler owns lazy loading and truncation state.
 			targetType(newType, oldType) {
+				// machine and tag ids belong to different namespaces
 				if (newType === oldType) return
 				this.targetIds = []
-				this.rolloutFreeText = ""
-				this.targetsError = null
 			},
 			// Keep the add-form value valid when the providers response
 			// arrives or changes (including an explicitly empty list).
@@ -273,53 +234,6 @@ export async function createComponent(api) {
 			// the rollout modal needs it. The pagination cap is always
 			// accompanied by a visible warning; free-text IDs still count
 			// toward the same 500-target request ceiling.
-			async loadRolloutTargets() {
-				if (this.rolloutAll) return
-				const type = this.targetType
-				const key = type === "machine" ? "assets" : "groups"
-				// Invalidate an older type's loop even when this list is cached.
-				const gen = ++this.targetsGen
-				if (this[key] !== null) {
-					this.targetsTruncated = key === "assets" ? this.assetsTruncated : this.groupsTruncated
-					this.targetsLoading = false
-					this.targetsError = null
-					return
-				}
-				const route = type === "machine" ? "/asset/bases/" : "/asset/groups/"
-				this.targetsLoading = true
-				this.targetsError = null
-				try {
-					let offset = 0
-					let rows = []
-					let truncated = false
-					for (;;) {
-						const res = await this.$api.generic.get(route, { limit: 500, offset })
-						if (gen !== this.targetsGen || type !== this.targetType) return
-						const results = res?.results ?? res ?? []
-						rows = rows.concat(results)
-						if (
-							rows.length > MAX_TARGETS ||
-							(res?.next &&
-								(rows.length >= MAX_TARGETS || !results.length))
-						) {
-							truncated = true
-							break
-						}
-						if (!res?.next || !results.length) break
-						offset += results.length
-					}
-					if (gen !== this.targetsGen || type !== this.targetType) return
-					this[key] = truncated ? rows.slice(0, MAX_TARGETS) : rows
-					if (key === "assets") this.assetsTruncated = truncated
-					else this.groupsTruncated = truncated
-					this.targetsTruncated = truncated
-				} catch (e) {
-					if (gen !== this.targetsGen || type !== this.targetType) return
-					this.targetsError = this.formatError(e)
-				} finally {
-					if (gen === this.targetsGen) this.targetsLoading = false
-				}
-			},
 
 			async openRollout(repo) {
 				this.rolloutRepo = repo
@@ -327,21 +241,14 @@ export async function createComponent(api) {
 				this.rolloutOverride = false
 				this.targetType = "machine"
 				this.targetIds = []
-				this.rolloutFreeText = ""
 				this.rolloutMsg = null
 				this.rolloutOk = false
-				this.targetsError = null
-				await this.loadRolloutTargets()
 			},
 
 			// Never carry selected IDs across target types: machine IDs and
 			// tag IDs belong to different namespaces.
 			onRolloutTargetTypeChange() {
 				this.targetIds = []
-				this.rolloutFreeText = ""
-				this.targetsError = null
-				this.targetsTruncated = false
-				this.loadRolloutTargets()
 			},
 
 			// the global "re-register on all clients" button
@@ -351,7 +258,6 @@ export async function createComponent(api) {
 				this.rolloutOverride = false
 				this.rolloutMsg = null
 				this.targetIds = []
-				this.rolloutFreeText = ""
 			},
 
 			async doRollout() {
@@ -361,13 +267,6 @@ export async function createComponent(api) {
 				this.rolloutOk = false
 				let targetIds = []
 				if (!this.rolloutAll) {
-					if (
-						this.rolloutFreeTextParsed.invalid.length ||
-						this.rolloutSelectedParsed.invalid.length
-					) {
-						this.rolloutMsg = this.$t("pkgmgr.target_ids_invalid")
-						return
-					}
 					targetIds = this.rolloutEffectiveTargetIds
 					if (!targetIds.length) {
 						this.rolloutMsg = this.$t("pkgmgr.error_no_targets")
@@ -547,37 +446,14 @@ export async function createComponent(api) {
 										<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
 										<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
 									</select>
-									<Loader v-if="targetsLoading" />
-									<div v-if="targetsError" class="alert alert-danger py-2">{{ targetsError }}</div>
-									<select
-										v-model="rolloutTargetSelection"
-										:multiple="targetType !== 'tag'"
-										class="form-select mb-2"
-										size="8"
-									>
-										<option v-for="t in rolloutTargetOptions" :key="t.id" :value="t.id">{{ t.name }}</option>
-									</select>
+									<PkgScopePicker
+										v-model="targetIds"
+										:type="targetType"
+										:max-selected="targetType === 'tag' ? 1 : maxTargets"
+										:disabled="rolloutBusy"
+									/>
 									<div v-if="targetType === 'tag'" class="form-text">
 										{{ $t('pkgmgr.target_tag_exactly_one') }}
-									</div>
-									<div v-if="targetsTruncated" class="alert alert-warning py-2">
-										{{ $t('pkgmgr.targets_truncated', { count: rolloutTargetOptions.length, limit: maxTargets }) }}
-									</div>
-									<div class="mb-2">
-										<label class="form-label">{{ $t('pkgmgr.target_ids_free') }}</label>
-										<input
-											v-model="rolloutFreeText"
-											type="text"
-											class="form-control"
-											:class="{ 'is-invalid': rolloutFreeTextParsed.invalid.length }"
-											placeholder="1, 2, 3"
-										/>
-										<div v-if="rolloutFreeTextParsed.invalid.length" class="invalid-feedback">
-											{{ $t('pkgmgr.target_ids_invalid') }}
-										</div>
-									</div>
-									<div v-if="rolloutTargetLimitExceeded" class="alert alert-warning py-2">
-										{{ $t('pkgmgr.targets_limit_exceeded', { limit: maxTargets }) }}
 									</div>
 								</template>
 								<p v-else class="text-muted">{{ $t('pkgmgr.repo_reregister_all_hint') }}</p>

@@ -273,7 +273,17 @@
     "search_clear": "Suche zurücksetzen",
     "search_results": "{rows} Paketzeile(n) · {machines} Rechner",
     "search_results_for": "Ergebnisse für „{term}“",
-    "search_no_match": "Kein installiertes Paket passt zu „{term}“."
+    "search_no_match": "Kein installiertes Paket passt zu „{term}“.",
+    "scope_filter_machines": "Rechner filtern …",
+    "scope_filter_tags": "Tags filtern …",
+    "scope_select_all_shown": "Alle angezeigten wählen",
+    "scope_clear": "Zurücksetzen",
+    "scope_no_match": "Nichts entspricht dem Filter.",
+    "scope_empty": "Keine Auswahl verfügbar.",
+    "scope_truncated": "Nur die ersten {limit} Einträge werden gelistet; schränke den Filter ein, um die übrigen zu erreichen.",
+    "scope_selected_count": "{count} ausgewählt",
+    "scope_none_selected": "Noch nichts ausgewählt.",
+    "scope_remove": "Aus der Auswahl entfernen"
   },
   "category.Package managers": "Paket-Manager"
 }

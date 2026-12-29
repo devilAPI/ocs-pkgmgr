@@ -273,7 +273,17 @@
     "search_clear": "Clear the search",
     "search_results": "{rows} package row(s) · {machines} machine(s)",
     "search_results_for": "Results for “{term}”",
-    "search_no_match": "No installed package matches “{term}”."
+    "search_no_match": "No installed package matches “{term}”.",
+    "scope_filter_machines": "Filter machines …",
+    "scope_filter_tags": "Filter tags …",
+    "scope_select_all_shown": "Select all shown",
+    "scope_clear": "Clear",
+    "scope_no_match": "Nothing matches the filter.",
+    "scope_empty": "Nothing to choose from.",
+    "scope_truncated": "Only the first {limit} entries are listed; narrow the filter to reach the rest.",
+    "scope_selected_count": "{count} selected",
+    "scope_none_selected": "Nothing selected yet.",
+    "scope_remove": "Remove from the selection"
   },
   "category.Package managers": "Package managers"
 }

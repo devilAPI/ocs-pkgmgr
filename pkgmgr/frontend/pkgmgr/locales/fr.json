@@ -273,7 +273,17 @@
     "search_clear": "Effacer la recherche",
     "search_results": "{rows} ligne(s) de paquets · {machines} machine(s)",
     "search_results_for": "Résultats pour « {term} »",
-    "search_no_match": "Aucun paquet installé ne correspond à « {term} »."
+    "search_no_match": "Aucun paquet installé ne correspond à « {term} ».",
+    "scope_filter_machines": "Filtrer les machines …",
+    "scope_filter_tags": "Filtrer les étiquettes …",
+    "scope_select_all_shown": "Tout sélectionner",
+    "scope_clear": "Effacer",
+    "scope_no_match": "Aucun élément ne correspond au filtre.",
+    "scope_empty": "Aucun élément disponible.",
+    "scope_truncated": "Seules les {limit} premières entrées sont listées ; affinez le filtre pour atteindre les autres.",
+    "scope_selected_count": "{count} sélectionné(s)",
+    "scope_none_selected": "Rien n'est encore sélectionné.",
+    "scope_remove": "Retirer de la sélection"
   },
   "category.Package managers": "Gestionnaires de paquets"
 }

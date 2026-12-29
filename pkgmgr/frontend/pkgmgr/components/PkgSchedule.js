@@ -1,16 +1,20 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
-	const { formatApiError, formatHour, parsePositiveIdList } = await api.importModule(
+	const { formatApiError, formatHour } = await api.importModule(
 		"/extensions/pkgmgr/lib/format.js"
 	)
+	const ScopePickerMod = await api.importModule(
+		"/extensions/pkgmgr/components/PkgScopePicker.js"
+	)
+	const PkgScopePicker = await ScopePickerMod.createComponent(api)
 
 	const weekdays = [0, 1, 2, 3, 4, 5, 6]
 
 	return {
 		name: "PkgSchedule",
 
-		components: { Alert, Loader },
+		components: { Alert, Loader, PkgScopePicker },
 
 		data() {
 			return {
@@ -42,11 +46,8 @@ export async function createComponent(api) {
 					auto_upgrade_notify_email: "",
 				},
 				automation: {},
-				groups: [],
-				// the groups hint above is fetched with limit 500 and not
-				// paginated; flag it instead of silently truncating
-				groupsTruncated: false,
-				scopeIdsText: "",
+				// machine/tag names are loaded by the scope picker itself
+
 				weekdays,
 			}
 		},
@@ -102,8 +103,8 @@ export async function createComponent(api) {
 		},
 
 		watch: {
-			// editing the field clears its validation error
-			scopeIdsText() {
+			// picking a different scope clears the validation error
+			"settings.auto_upgrade_scope_type"() {
 				this.scopeError = null
 			},
 		},
@@ -117,22 +118,20 @@ export async function createComponent(api) {
 				this.errored = false
 				try {
 					// settings + the lightweight automation endpoint (NOT
-					// the full dashboard aggregates) + the groups hint list
-					const [settings, automation, groupsRes] = await Promise.all([
+					// the full dashboard aggregates); the picker loads the
+					// machine/tag names itself
+					const [settings, automation] = await Promise.all([
 						this.$api.generic.get("/pkgmgr/settings/"),
 						this.$api.generic.get("/pkgmgr/automation/"),
-						this.$api.generic.get("/asset/groups/", {
-							limit: 500,
-						}),
 					])
 					if (gen !== this.loadGen) return
 					// merge over the defaults so missing keys never break
 					// the form
 					this.settings = { ...this.settings, ...settings }
-					this.scopeIdsText = (settings.auto_upgrade_scope_ids || []).join(", ")
+					this.settings.auto_upgrade_scope_ids = (
+						settings.auto_upgrade_scope_ids || []
+					).map(Number)
 					this.automation = automation || {}
-					this.groups = groupsRes?.results ?? groupsRes ?? []
-					this.groupsTruncated = !!groupsRes?.next
 				} catch (e) {
 					if (gen !== this.loadGen) return
 					this.errormsg = formatApiError(e)
@@ -162,13 +161,18 @@ export async function createComponent(api) {
 			async save() {
 				// in-flight guard: a double-click used to save twice
 				if (this.saving) return
-				// validate before saving: every token must be a positive
-				// integer ("1abc", "2.5", "-3" and partial garbage are
-				// rejected - parseInt alone would silently accept them),
-				// and an enabled schedule needs a nonempty scope
-				const { ids: scopeIds, invalid } = parsePositiveIdList(this.scopeIdsText)
-				if (invalid.length) {
-					this.scopeError = this.$t("pkgmgr.schedule_scope_ids_invalid")
+				// the picker only emits positive numeric ids; what is still
+				// validated here is the shape the API requires: an enabled
+				// schedule needs a nonempty scope, and a tag scope addresses
+				// exactly one group
+				const scopeIds = (this.settings.auto_upgrade_scope_ids || [])
+					.map(Number)
+					.filter((id) => Number.isFinite(id) && id > 0)
+				if (
+					this.settings.auto_upgrade_scope_type === "tag" &&
+					scopeIds.length > 1
+				) {
+					this.scopeError = this.$t("pkgmgr.target_tag_exactly_one")
 					return
 				}
 				if (this.settings.auto_upgrade_enabled && !scopeIds.length) {
@@ -204,7 +208,8 @@ export async function createComponent(api) {
 					if (res && typeof res === "object" && !Array.isArray(res)) {
 						this.settings = { ...this.settings, ...res }
 						if (Array.isArray(res.auto_upgrade_scope_ids)) {
-							this.scopeIdsText = res.auto_upgrade_scope_ids.join(", ")
+							this.settings.auto_upgrade_scope_ids =
+								res.auto_upgrade_scope_ids.map(Number)
 						}
 					}
 					this.saved = true
@@ -331,21 +336,18 @@ export async function createComponent(api) {
 									<p class="text-muted small">{{ $t('pkgmgr.settings_automation_hint') }}</p>
 									<div class="mb-2">
 										<label class="form-label">{{ $t('pkgmgr.settings_auto_scope') }}</label>
-										<select v-model="settings.auto_upgrade_scope_type" class="form-select">
+										<select v-model="settings.auto_upgrade_scope_type" class="form-select mb-2">
 											<option value="machine">{{ $t('pkgmgr.schedule_scope_machine') }}</option>
 											<option value="tag">{{ $t('pkgmgr.target_tag') }}</option>
 											<option value="multi_tag">{{ $t('pkgmgr.target_multi_tag') }}</option>
 										</select>
-										<div v-if="groups.length && settings.auto_upgrade_scope_type !== 'machine'" class="text-muted small">
-											{{ $t('pkgmgr.settings_available_groups') }}:
-											{{ groups.map(g => g.id + ' (' + g.name + ')').join(', ') }}
-											<span v-if="groupsTruncated">({{ $t('pkgmgr.list_truncated', { count: groups.length }) }})</span>
-										</div>
-									</div>
-									<div class="mb-2">
-										<label class="form-label">{{ $t('pkgmgr.settings_auto_scope_ids') }}</label>
-										<input v-model="scopeIdsText" type="text" class="form-control" :class="{ 'is-invalid': scopeError }" placeholder="1, 2" />
-										<div v-if="scopeError" class="invalid-feedback">{{ scopeError }}</div>
+										<PkgScopePicker
+											v-model="settings.auto_upgrade_scope_ids"
+											:type="settings.auto_upgrade_scope_type"
+											:max-selected="settings.auto_upgrade_scope_type === 'tag' ? 1 : 500"
+											:disabled="saving"
+										/>
+										<div v-if="scopeError" class="text-danger small mt-1">{{ scopeError }}</div>
 									</div>
 
 									<h6 class="mt-3">{{ $t('pkgmgr.schedule_notifications') }}</h6>
