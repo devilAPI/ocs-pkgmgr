@@ -1196,9 +1196,22 @@ test("global Top 10 uses one capped list for short, long, and empty responses", 
 		})),
 	}
 	assert.equal(ctx.topPackages.length, 10)
-	assert.deepEqual(ctx.topCategories, Array.from({ length: 10 }, (_, index) => `pkg-${9 - index}`))
-	assert.deepEqual(ctx.topSeries[0].data, Array.from({ length: 10 }, (_, index) => index + 3))
+	// biggest first: apexcharts draws the first horizontal category at the top,
+	// so the longest bar must be first in the list, not last
+	assert.deepEqual(ctx.topCategories, Array.from({ length: 10 }, (_, index) => `pkg-${index}`))
+	assert.deepEqual(ctx.topSeries[0].data, Array.from({ length: 10 }, (_, index) => 12 - index))
 	assert.equal(ctx.topCategories.length, ctx.topSeries[0].data.length)
+
+	// an unordered response is sorted by the console, not trusted
+	ctx.stats = {
+		top_packages: [
+			{ package_identifier: "small", count: 1 },
+			{ package_identifier: "biggest", count: 9 },
+			{ package_identifier: "middle", count: 4 },
+		],
+	}
+	assert.deepEqual(ctx.topCategories, ["biggest", "middle", "small"])
+	assert.deepEqual(ctx.topSeries[0].data, [9, 4, 1])
 
 	ctx.stats = { top_packages: [{ package_identifier: "only", count: 2 }] }
 	assert.deepEqual(ctx.topCategories, ["only"])

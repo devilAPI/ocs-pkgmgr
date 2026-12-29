@@ -224,7 +224,9 @@ export async function createComponent(api) {
 			},
 			// The backend may cap this global list below ten entries. Use one
 			// shared, defensively capped list for both categories and values
-			// so short/empty lists cannot make the chart axes diverge.
+			// so short/empty lists cannot make the chart axes diverge. The
+			// list is sorted here as well (biggest first) so the chart reads
+			// top-down even if a response arrives ordered differently.
 			topPackages() {
 				const raw = this.stats?.top_packages
 				const rows = Array.isArray(raw)
@@ -232,22 +234,24 @@ export async function createComponent(api) {
 					: Array.isArray(raw?.results)
 						? raw.results
 						: []
-				return rows.filter((row) => row && typeof row === "object").slice(0, 10)
+				return rows
+					.filter((row) => row && typeof row === "object")
+					.sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0))
+					.slice(0, 10)
 			},
 			topCategories() {
 				// apexcharts draws the first horizontal-bar category at the
-				// bottom; reverse so the biggest count is on top
-				return this.topPackages
-					.map((p) => p.name || p.package_identifier || "")
-					.reverse()
+				// TOP, so the backend's biggest-first order is used as is:
+				// the longest bar stays at the top of the chart.
+				return this.topPackages.map(
+					(p) => p.name || p.package_identifier || ""
+				)
 			},
 			topSeries() {
 				return [
 					{
 						name: this.$t("pkgmgr.pending_upgrades"),
-						data: this.topPackages
-							.map((p) => Number(p.count) || 0)
-							.reverse(),
+						data: this.topPackages.map((p) => Number(p.count) || 0),
 					},
 				]
 			},
