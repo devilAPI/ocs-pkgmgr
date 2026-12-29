@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/OCS%20Inventory-3.x-blue" alt="OCS v3"></a>
   <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/type-v3%20extension-informational" alt="v3 extension"></a>
-  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-1997%20checks-success" alt="tests"></a>
+  <a href="https://github.com/devilAPI/ocs-pkgmgr/releases"><img src="https://img.shields.io/badge/suite-2013%20checks-success" alt="tests"></a>
   <a href="https://github.com/devilAPI/ocs-pkgmgr/blob/master/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="license"></a>
 </p>
 
