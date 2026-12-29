@@ -1,0 +1,9 @@
+{
+  "name": "ocs-pkgmgr-frontend",
+  "private": true,
+  "type": "module",
+  "description": "PkgMgr OCS console extension frontend. ES modules loaded by the core extension loader; package.json only marks the module type for Node-based tests.",
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}
