@@ -258,7 +258,7 @@
     "machines_total": "Maschinen mit Paketdaten",
     "machines_filter": "Nach Maschinenname filtern",
     "machines_empty": "Noch keine Maschine hat Paketdaten gemeldet.",
-    "machines_hint": "Eine Zeile pro Maschine. Spaltenkopf anklicken zum Sortieren; die Zahl ist die Summe über alle verfügbaren Paketmanager, der Badge-Tooltip nennt den Zähler je Manager. Die Daten aktualisieren sich beim nächsten Agent-Kontakt.",
+    "machines_hint": "Klick auf einen Rechnernamen öffnet die Inventarseite und den Reiter Paketmanager. Eine Zeile pro Rechner: die Badges zeigen jeden Paketmanager mit seinen ausstehenden Aktualisierungen, die Zahl ist die Summe über alle verfügbaren Paketmanager. Die Daten aktualisieren sich beim nächsten Agent-Kontakt.",
     "group_identical": "Identische Pakete gruppieren",
     "machines_provider_pending": "{manager}: {count} ausstehende(s) Update(s)",
     "dashboard_overview": "Übersicht",
@@ -266,7 +266,8 @@
     "stat_machines_with_manager": "Mit Paketmanager",
     "stat_machines_without_manager": "Ohne Paketmanager",
     "stat_manager_coverage": "Abdeckung der Paketmanager",
-    "dashboard_overview_hint": "Zu den meldenden Rechnern zählen auch solche ohne unterstützten Paketmanager; der Prozentwert ist der Anteil der meldenden Rechner mit mindestens einem (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Ausstehende Aktualisierungen werden über alle meldenden Rechner gezählt."
+    "dashboard_overview_hint": "Zu den meldenden Rechnern zählen auch solche ohne unterstützten Paketmanager; der Prozentwert ist der Anteil der meldenden Rechner mit mindestens einem (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Ausstehende Aktualisierungen werden über alle meldenden Rechner gezählt.",
+    "machines_open": "Öffnet die Paketliste dieses Rechners"
   },
   "category.Package managers": "Paket-Manager"
 }

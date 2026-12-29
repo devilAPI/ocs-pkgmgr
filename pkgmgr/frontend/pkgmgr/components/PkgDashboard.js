@@ -12,6 +12,9 @@ export async function createComponent(api) {
 
 	// machines-by-update-status buckets; index = pie slice index. The
 	// backend counts the same buckets (no_updates, lt_5, ... gte_50).
+	// pie height: 75% of the 340px the charts used before
+	const PIE_HEIGHT = 255
+
 	const BUCKETS = [
 		{ key: "no_updates", min: 0, max: 0 },
 		{ key: "lt_5", min: 1, max: 4 },
@@ -79,7 +82,10 @@ export async function createComponent(api) {
 				automationWarning: null,
 				// pie chart options (apexcharts is registered globally by core)
 				pieOptions: {
-					chart: { type: "pie", height: 340 },
+					// 75% of the previous 340px: the pies are supporting
+					// information next to the headline numbers, and at full
+					// size they crowded the cards on smaller screens.
+					chart: { type: "pie", height: PIE_HEIGHT },
 					labels: [],
 					legend: { position: "bottom" },
 				},

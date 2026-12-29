@@ -258,7 +258,7 @@
     "machines_total": "Machines with package data",
     "machines_filter": "Filter by machine name",
     "machines_empty": "No machine has reported package data yet.",
-    "machines_hint": "One row per machine. Click a column header to sort; the number is the sum over all available package managers, and the badge tooltip shows each manager's own count. Data refreshes on the next agent contact.",
+    "machines_hint": "Click a machine name to open its inventory page and the Package managers tab. One row per machine: the badges show each package manager with its pending upgrades, the number is the sum over all available providers. Data refreshes on the next agent contact.",
     "group_identical": "Group identical packages",
     "machines_provider_pending": "{manager}: {count} pending upgrade(s)",
     "dashboard_overview": "Overview",
@@ -266,7 +266,8 @@
     "stat_machines_with_manager": "With a package manager",
     "stat_machines_without_manager": "Without a package manager",
     "stat_manager_coverage": "Provider coverage",
-    "dashboard_overview_hint": "Reporting machines include those without any supported package manager; the percentage is the share of reporting machines that have at least one (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Pending upgrades are counted over all reporting machines."
+    "dashboard_overview_hint": "Reporting machines include those without any supported package manager; the percentage is the share of reporting machines that have at least one (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Pending upgrades are counted over all reporting machines.",
+    "machines_open": "Opens the package list of this machine"
   },
   "category.Package managers": "Package managers"
 }

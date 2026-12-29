@@ -258,7 +258,7 @@
     "machines_total": "Machines avec données de paquets",
     "machines_filter": "Filtrer par nom de machine",
     "machines_empty": "Aucune machine n'a encore envoyé de données de paquets.",
-    "machines_hint": "Une ligne par machine. Cliquez sur un en-tête de colonne pour trier ; le nombre est le total sur tous les gestionnaires disponibles et l'infobulle des badges donne le détail par gestionnaire. Les données se rafraîchissent au prochain contact de l'agent.",
+    "machines_hint": "Cliquez sur le nom d'une machine pour ouvrir sa page d'inventaire et l'onglet Gestionnaires de paquets. Une ligne par machine : les badges indiquent chaque gestionnaire avec ses mises à jour en attente, le nombre est la somme sur tous les gestionnaires disponibles. Les données sont actualisées au prochain contact de l'agent.",
     "group_identical": "Regrouper les paquets identiques",
     "machines_provider_pending": "{manager} : {count} mise(s) à jour en attente",
     "dashboard_overview": "Vue d'ensemble",
@@ -266,7 +266,8 @@
     "stat_machines_with_manager": "Avec un gestionnaire de paquets",
     "stat_machines_without_manager": "Sans gestionnaire de paquets",
     "stat_manager_coverage": "Couverture des gestionnaires",
-    "dashboard_overview_hint": "Les machines remontantes incluent celles sans aucun gestionnaire de paquets pris en charge ; le pourcentage est la part des machines remontantes qui en ont au moins un (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Les mises à jour en attente sont comptées sur toutes les machines remontantes."
+    "dashboard_overview_hint": "Les machines remontantes incluent celles sans aucun gestionnaire de paquets pris en charge ; le pourcentage est la part des machines remontantes qui en ont au moins un (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Les mises à jour en attente sont comptées sur toutes les machines remontantes.",
+    "machines_open": "Ouvre la liste des paquets de cette machine"
   },
   "category.Package managers": "Gestionnaires de paquets"
 }

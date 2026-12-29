@@ -30,7 +30,7 @@
 | 🚀 **Deploy** | Install, upgrade, reinstall and uninstall any package on a machine, a tag or a union of tags — all through the native v3 deployment engine |
 | ⬆️ **Update management** | One-click *upgrade all* per machine / tag / multi-tag, idempotent by design |
 | ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope, recurrence and e-mail notification |
-| 📊 **Analytics** | Dashboard with headline numbers (machines reporting, machines with/without a package manager, provider coverage %, pending upgrades), semantic update-status buckets (no updates → 50+), per-provider split and top pending packages; the per-machine list with sorting and filtering is the Machines tab |
+| 📊 **Analytics** | Dashboard with headline numbers (machines reporting, machines with/without a package manager, provider coverage %, pending upgrades), semantic update-status buckets (no updates → 50+), per-provider split and top pending packages; the per-machine list is the Machines tab — sortable, filterable, and a click on a machine name opens its inventory page with the Package managers tab |
 | 🔎 **Search & deploy** | Real upstream search: packages.debian.org (binary packages), AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports and a cached Homebrew index — deploy straight from the results |
 | 🗂 **Repositories** | Roll out custom package repositories (apt / pacman / dnf / flatpak / winget) per machine or tag; existing client configurations are never touched unless you explicitly override |
 | 🧹 **Retention** | Automatic cleanup of jobs, generated deployment packages and stale inventory rows |

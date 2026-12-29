@@ -1182,7 +1182,11 @@ test("global Top 10 uses one capped list for short, long, and empty responses", 
 	// even card spacing: one gutter class, one chart height, no floating menu
 	assert.ok(comp.template.includes('class="row g-3"'))
 	assert.ok(comp.template.includes('class="card h-100"'))
-	assert.equal(ctx.topBarOptions.chart.height, ctx.pieOptions.chart.height)
+	// the bar chart keeps the card height, the pies were shrunk to 75% of
+	// the 340px they used before
+	assert.equal(ctx.topBarOptions.chart.height, 340)
+	assert.equal(ctx.pieOptions.chart.height, 255)
+	assert.equal(ctx.pieOptions.chart.height, Math.round(340 * 0.75))
 	assert.equal(ctx.topBarOptions.chart.toolbar.show, false)
 
 	ctx.stats = { top_packages: [{ package_identifier: "only", count: 2 }] }
@@ -1259,6 +1263,31 @@ test("machines tab aggregates one row per machine and sums available providers",
 	await empty.load()
 	assert.deepEqual(empty.rows, [])
 	assert.equal(empty.errored, false)
+})
+
+test("machines tab opens the machine's inventory page", async () => {
+	const pushed = []
+	const comp = await component("components/PkgMachines.js")
+	const ctx = instantiate(comp)
+	ctx.$router = { push: (target) => pushed.push(target) }
+	ctx.openMachine({ asset: 42, name: "PPMSTSRVTEST" })
+	assert.deepEqual(pushed.at(-1), { path: "/inventory/asset/42" })
+	// A row without an id (never happens from the API) must not navigate.
+	ctx.openMachine({ name: "no id" })
+	ctx.openMachine(null)
+	assert.equal(pushed.length, 1)
+	// A router that throws must not break the table.
+	ctx.$router = {
+		push: () => {
+			throw new Error("navigation aborted")
+		},
+	}
+	assert.doesNotThrow(() => ctx.openMachine({ asset: 7 }))
+
+	// The name is the clickable element and says what it does.
+	const source = readFileSync(join(FRONTEND, "components/PkgMachines.js"), "utf8")
+	assert.match(source, /@click="openMachine\(row\)"/)
+	assert.match(source, /pkgmgr\.machines_open/)
 })
 
 test("machines tab is registered next to the dashboard", async () => {

@@ -142,6 +142,19 @@ export async function createComponent(api) {
 				}
 			},
 
+			// The machine name opens the core inventory page of that asset
+			// (route /inventory/asset/<id>); the pkgmgr detail tab is mounted
+			// there, so a click leads to the machine's own package list.
+			openMachine(row) {
+				const asset = row?.asset
+				if (asset === null || asset === undefined) return
+				try {
+					this.$router.push({ path: `/inventory/asset/${asset}` })
+				} catch (e) {
+					// navigation must never break the list
+				}
+			},
+
 			providerLabel(manager) {
 				return this.$t(`pkgmgr.manager_${manager}`)
 			},
@@ -275,7 +288,16 @@ export async function createComponent(api) {
 									</thead>
 									<tbody>
 										<tr v-for="row in rows" :key="row.asset">
-											<td>{{ row.name }}</td>
+											<td>
+												<button
+													type="button"
+													class="btn btn-link p-0 text-decoration-none"
+													:title="$t('pkgmgr.machines_open')"
+													@click="openMachine(row)"
+												>
+													{{ row.name }}
+												</button>
+											</td>
 											<td>
 												<span
 													v-for="provider in row.providers"
