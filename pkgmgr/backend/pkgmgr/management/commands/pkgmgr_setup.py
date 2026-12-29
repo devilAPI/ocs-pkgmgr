@@ -300,7 +300,7 @@ class Command(BaseCommand):
                     "win/winget-collector.ps1",
                     "win/choco-collector.ps1",
                     "win/brew-collector.ps1",
-                    "win/winget-runner.ps1",
+                    "win/pkgmgr-runner.ps1",
                     "win/brew-runner.ps1",
                     "win/pkgmgr-collector.ps1",
                     "win/bootstrap.ps1",

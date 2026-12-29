@@ -3,7 +3,8 @@
 Creates packages through the v3 deployment engine models (the same tables
 the `/api/deployment/packages/` endpoint writes).
 
-Multi-OS design (differs from the single-OS winget extension):
+Multi-OS design (the extension started as a winget-only one, the shape below
+is what it generalised to):
 - resolved targets are grouped by OS (Windows / Linux) using the reported
   package-manager state first and the inventory `osname` as fallback;
 - one deployment package is created per OS present in the target set
@@ -137,7 +138,7 @@ def _bulk_create_results(rows):
 # SAFE_TOKEN_RE is imported from validation.py; do not define a second,
 # drifting command-line regex in this module.
 
-WIN_RUNNER_PATH = r"C:\ProgramData\OCSInventory\pkgmgr\winget-runner.ps1"
+WIN_RUNNER_PATH = r"C:\ProgramData\OCSInventory\pkgmgr\pkgmgr-runner.ps1"
 WIN_BREW_RUNNER_PATH = r"C:\ProgramData\OCSInventory\pkgmgr\brew-runner.ps1"
 WIN_STAGE_DIR = r"C:\ProgramData\OCSInventory\pkgmgr"
 LIN_RUNNER_PATH = "/usr/local/lib/ocs-pkgmgr/runner.sh"
@@ -369,7 +370,9 @@ def group_assets_by_os(asset_ids):
             for token in ("linux", "debian", "ubuntu", "arch", "freebsd", "fedora", "rhel", "centos")
         ):
             if "winget" in asset_managers:
-                raise UnknownOSError(f"conflicting winget state for Linux asset {asset_id}")
+                raise UnknownOSError(
+                    f"conflicting Windows provider state for Linux asset {asset_id}"
+                )
             groups[OS_LIN].append(asset_id)
         else:
             unknown.append(asset_id)
@@ -669,14 +672,14 @@ def runner_command(job, os_key, close_processes=None, settings_obj=None):
 
 
 OS_RUNNER_FILES = {
-    OS_WIN: "winget-runner.ps1",
+    OS_WIN: "pkgmgr-runner.ps1",
     OS_LIN: "linux/runner.sh",
     OS_MAC: "macos/brew-runner.sh",
 }
 
 
 RUNNER_FILES = {
-    OS_WIN: "win/winget-runner.ps1",
+    OS_WIN: "win/pkgmgr-runner.ps1",
     OS_LIN: "linux/runner.sh",
     OS_MAC: "macos/brew-runner.sh",
 }

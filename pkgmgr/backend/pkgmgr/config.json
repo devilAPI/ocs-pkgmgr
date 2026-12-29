@@ -1,7 +1,7 @@
 {
     "template_section_name": "PkgMgr",
     "win_collector_local_path": "C:\\ProgramData\\OCSInventory\\pkgmgr\\pkgmgr-collector.ps1",
-    "win_runner_local_path": "C:\\ProgramData\\OCSInventory\\pkgmgr\\winget-runner.ps1",
+    "win_runner_local_path": "C:\\ProgramData\\OCSInventory\\pkgmgr\\pkgmgr-runner.ps1",
     "win_brew_runner_local_path": "C:\\ProgramData\\OCSInventory\\pkgmgr\\brew-runner.ps1",
     "win_stage_dir": "C:\\ProgramData\\OCSInventory\\pkgmgr",
     "linux_collector_local_path": "/usr/local/lib/ocs-pkgmgr/collector.sh",

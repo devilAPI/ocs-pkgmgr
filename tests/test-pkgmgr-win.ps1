@@ -14,7 +14,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $collector = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-collector.ps1'
-$runner = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-runner.ps1'
+$runner = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/pkgmgr-runner.ps1'
 $scan = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/pkgmgr-scan.ps1'
 
 $script:Failures = 0
@@ -946,7 +946,7 @@ Write-Host "== inherited-ACL repair (fresh install) =="
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $winScripts = @(
     'pkgmgr/backend/pkgmgr/scripts/win/winget-collector.ps1',
-    'pkgmgr/backend/pkgmgr/scripts/win/winget-runner.ps1',
+    'pkgmgr/backend/pkgmgr/scripts/win/pkgmgr-runner.ps1',
     'pkgmgr/backend/pkgmgr/scripts/win/brew-collector.ps1',
     'pkgmgr/backend/pkgmgr/scripts/win/bootstrap.ps1'
 )
@@ -962,7 +962,7 @@ foreach ($relative in $winScripts) {
 }
 foreach ($relative in @(
     'pkgmgr/backend/pkgmgr/scripts/win/winget-collector.ps1',
-    'pkgmgr/backend/pkgmgr/scripts/win/winget-runner.ps1'
+    'pkgmgr/backend/pkgmgr/scripts/win/pkgmgr-runner.ps1'
 )) {
     $source = Get-Content -LiteralPath (Join-Path $repoRoot $relative) -Raw
     $leaf = Split-Path -Leaf $relative

@@ -182,7 +182,7 @@ class TestRunnerCommand:
         job = create_job("upgrade_all", "", "machine", [assets[0].id])
         cmd = runner_command(job, "WIN")
         assert "UpgradeAll" in cmd
-        assert "winget-runner.ps1" in cmd
+        assert "pkgmgr-runner.ps1" in cmd
         assert len(cmd) <= 200
         lin_cmd = runner_command(job, "LIN")
         assert "runner.sh -Mode UpgradeAll" in lin_cmd
@@ -322,7 +322,7 @@ class TestJobPackages:
             ).first().command
             for p in packages
         }
-        assert "winget-runner.ps1" in cmds["WIN"]
+        assert "pkgmgr-runner.ps1" in cmds["WIN"]
         assert "runner.sh" in cmds["LIN"]
 
     def test_brew_grouping_linuxbrew_vs_macos(self, db):

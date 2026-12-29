@@ -904,7 +904,7 @@ def test_brew_windows_uses_only_the_explicit_wsl_runner(db):
     command = runner_command(
         winget_job, OS_WIN, close_processes=[], settings_obj=settings
     )
-    assert "winget-runner.ps1" in command
+    assert "pkgmgr-runner.ps1" in command
     assert "brew-runner.ps1" not in command
 
 
@@ -1000,7 +1000,7 @@ def test_hourly_poll_reads_core_fields_and_skips_unchanged_prefetch(assets, monk
     def unexpected_prefetch(asset):
         raise AssertionError("unchanged asset reached field prefetch")
 
-    monkeypatch.setattr(ingestion, "get_winget_row_entries", unexpected_prefetch)
+    monkeypatch.setattr(ingestion, "get_package_row_entries", unexpected_prefetch)
     assert ingestion.ingest_all_stale() == 0
 
 
@@ -1516,9 +1516,9 @@ def test_storage_failure_names_the_media_root():
         file = _FailingFile()
 
     with pytest.raises(storage.StorageWriteError) as excinfo:
-        storage._save_stored_file(_Handle(), "winget-runner.ps1", b"x")
+        storage._save_stored_file(_Handle(), "pkgmgr-runner.ps1", b"x")
     message = str(excinfo.value)
-    assert "winget-runner.ps1" in message
+    assert "pkgmgr-runner.ps1" in message
     assert "MEDIA_ROOT=" in message
     assert "must be writable by the API service user" in message
 
@@ -1530,7 +1530,7 @@ def test_job_build_error_report_includes_the_reason(assets, user, api_rf, monkey
 
     def boom(*args, **kwargs):
         raise storage.StorageWriteError(
-            "cannot store 'winget-runner.ps1' in the core file store: "
+            "cannot store 'pkgmgr-runner.ps1' in the core file store: "
             "[Errno 13] Permission denied; MEDIA_ROOT=/srv/media must be writable"
         )
 
@@ -1663,7 +1663,7 @@ def test_nix_job_on_linux_runner_carries_the_manager_hint(assets):
     assert len(command) <= 200
     # nix is Linux-only: the macOS runner is brew-only and Windows has no nix
     # runner at all, so the provider/OS pair is rejected instead of silently
-    # producing a brew-runner or winget-runner command.
+    # producing a brew-runner or the Windows runner command.
     assert services._ensure_manager_os_compatible("nix", "LIN") is None
     with pytest.raises(ValueError):
         services._ensure_manager_os_compatible("nix", "MAC")
@@ -1785,7 +1785,7 @@ def test_choco_runs_through_the_windows_runner_with_a_manager_hint(assets):
         "install", "7zip", "machine", [windows.id], manager="choco"
     )
     command = services.runner_command(job, "WIN")
-    assert "winget-runner.ps1" in command
+    assert "pkgmgr-runner.ps1" in command
     assert "-Manager choco" in command
     assert len(command) <= 200
     # winget stays the blank-manager default: no extra flag

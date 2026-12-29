@@ -31,7 +31,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $collector = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/choco-collector.ps1'
-$runner = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/winget-runner.ps1'
+$runner = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/pkgmgr-runner.ps1'
 $wrapper = Join-Path $root 'pkgmgr/backend/pkgmgr/scripts/win/pkgmgr-collector.ps1'
 $backend = Join-Path $root 'pkgmgr/backend/pkgmgr'
 

@@ -662,7 +662,7 @@ class Command(BaseCommand):
         # 1. provider scripts from the extension
         copied = []
         for sub, names in (
-            ("win", ("winget-collector.ps1", "winget-runner.ps1")),
+            ("win", ("winget-collector.ps1", "pkgmgr-runner.ps1")),
             ("linux", ("collector.sh", "runner.sh")),
             ("macos", ("brew-collector.sh", "brew-runner.sh")),
         ):

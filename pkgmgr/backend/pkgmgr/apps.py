@@ -1,4 +1,4 @@
-"""AppConfig for the winget extension."""
+"""AppConfig for the PkgMgr extension."""
 
 import logging
 

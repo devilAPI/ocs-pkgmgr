@@ -14,7 +14,7 @@
 INTEGRATION CONTRACT (backend integration is intentionally not done here)
   Stage all of these files together in C:\ProgramData\OCSInventory\pkgmgr:
     winget-collector.ps1   (existing, unchanged)
-    winget-runner.ps1      (existing; also runs -Manager choco)
+    pkgmgr-runner.ps1      (existing; also runs -Manager choco)
     choco-collector.ps1    (Chocolatey provider)
     brew-collector.ps1     (new WSL2 provider)
     brew-runner.ps1        (new WSL2 provider)
@@ -27,7 +27,7 @@ INTEGRATION CONTRACT (backend integration is intentionally not done here)
   - Bootstrap must STORE the new files alongside the two existing ones.
   - For WIN assets/packages with manager="brew", runner selection must
     explicitly use brew-runner.ps1; winget packages continue to use
-    winget-runner.ps1. Blank-manager Windows jobs remain winget-only, and no
+    pkgmgr-runner.ps1. Blank-manager Windows jobs remain winget-only, and no
     combined runner is provided.
   - services.py/pkgmgr_setup.py/config.json/template changes are deliberately
     left to the main integration after review.

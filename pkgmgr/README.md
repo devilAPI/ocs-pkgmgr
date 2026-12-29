@@ -6,8 +6,8 @@ extension, multiple **providers**:
 
 | Provider | OS | Status | Runner |
 |---|---|---|---|
-| winget | Windows | stable | PowerShell (`winget-collector.ps1` / `winget-runner.ps1`, combined by the `pkgmgr-collector.ps1` wrapper) |
-| choco | Windows | stable | PowerShell (`choco-collector.ps1`, actions through `winget-runner.ps1 -Manager choco`, both combined by the `pkgmgr-collector.ps1` wrapper) |
+| winget | Windows | stable | PowerShell (`winget-collector.ps1` / `pkgmgr-runner.ps1`, combined by the `pkgmgr-collector.ps1` wrapper) |
+| choco | Windows | stable | PowerShell (`choco-collector.ps1`, actions through `pkgmgr-runner.ps1 -Manager choco`, both combined by the `pkgmgr-collector.ps1` wrapper) |
 | apt | Debian/Ubuntu | stable | bash (`collector.sh` / `runner.sh`) |
 | apk | Alpine | stable | bash (`collector.sh` / `runner.sh`) |
 | pacman + yay | Arch | stable | bash (`collector.sh` / `runner.sh`) |
@@ -114,7 +114,7 @@ The WIN template section invokes the combined wrapper
 `C:\ProgramData\OCSInventory\pkgmgr\pkgmgr-collector.ps1`. The bootstrap
 packages stage everything the wrapper and the runners need: on Windows both
 collectors (`winget-collector.ps1`, `brew-collector.ps1`), both runners
-(`winget-runner.ps1`, `brew-runner.ps1`) and the wrapper
+(`pkgmgr-runner.ps1`, `brew-runner.ps1`) and the wrapper
 (`pkgmgr-collector.ps1`); on Linux `collector.sh` + `runner.sh`; on macOS
 `brew-collector.sh` + `brew-runner.sh`.
 

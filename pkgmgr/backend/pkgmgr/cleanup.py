@@ -25,7 +25,7 @@ BOOTSTRAP_PACKAGE_NAMES = (
 )
 TERMINAL_JOB_STATES = ("done", "failed", "partial")
 SCRIPT_FILE_NAMES = (
-    "win/winget-runner.ps1",
+    "win/pkgmgr-runner.ps1",
     "win/brew-runner.ps1",
     "linux/runner.sh",
     "macos/brew-runner.sh",

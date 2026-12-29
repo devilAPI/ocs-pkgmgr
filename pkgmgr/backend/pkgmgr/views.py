@@ -72,7 +72,7 @@ from .validation import validate_process_name
 logger = logging.getLogger("extensions.pkgmgr")
 
 RUNNER_FILES = {
-    "WIN": "win/winget-runner.ps1",
+    "WIN": "win/pkgmgr-runner.ps1",
     "LIN": "linux/runner.sh",
     "MAC": "macos/brew-runner.sh",
 }

@@ -17,7 +17,7 @@ INTEGRATION CONTRACT (backend integration is intentionally not done here)
     which calls winget-collector.ps1 and this script from its own directory.
   - For a WIN asset/package whose manager is "brew", the backend must explicitly
     select C:\ProgramData\OCSInventory\pkgmgr\brew-runner.ps1, not
-    winget-runner.ps1. Blank-manager Windows jobs remain winget-only; there
+    pkgmgr-runner.ps1. Blank-manager Windows jobs remain winget-only; there
     is no combined runner.
   - Bootstrap/template/runner-selection changes belong to the main backend
     integration; this script only supplies the provider contract below.

@@ -59,7 +59,7 @@ def test_bootstrap_preserves_unchanged_results_and_rearms_real_changes(bootstrap
     assert set(original_files) == {
         "winget-collector.ps1",
         "brew-collector.ps1",
-        "winget-runner.ps1",
+        "pkgmgr-runner.ps1",
         "brew-runner.ps1",
         "pkgmgr-collector.ps1",
         "choco-collector.ps1",

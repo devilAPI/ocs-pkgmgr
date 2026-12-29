@@ -109,7 +109,7 @@ def _text(value, limit):
     return value[:limit]
 
 
-def get_winget_row_entries(asset):
+def get_package_row_entries(asset):
     """Return ``(InventorySection.id, row)`` pairs in stable id order."""
 
     entries = []
@@ -131,10 +131,10 @@ def get_winget_row_entries(asset):
     return entries
 
 
-def get_winget_rows(asset):
+def get_package_rows(asset):
     """Return stored rows as dicts (the pre-polling public helper)."""
 
-    return [row for _, row in get_winget_row_entries(asset)]
+    return [row for _, row in get_package_row_entries(asset)]
 
 
 def get_max_inventory_section_id(asset):
@@ -447,7 +447,7 @@ def ingest_asset(
 
     explicit_rows = rows is not None
     if not explicit_rows and not force:
-        # This aggregate is deliberately before get_winget_row_entries(): the
+        # This aggregate is deliberately before get_package_row_entries(): the
         # hourly path must not prefetch/serialize every field for an unchanged
         # asset merely to discover that there is nothing to write.
         if latest_inventory_id is None:
@@ -465,7 +465,7 @@ def ingest_asset(
                 section_id = inventory_id
             entries.append((section_id, row))
     else:
-        entries = get_winget_row_entries(asset)
+        entries = get_package_row_entries(asset)
 
     with transaction.atomic():
         # Serializes all state/catalog/installed changes for this asset.  The
