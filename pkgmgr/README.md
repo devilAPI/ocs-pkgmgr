@@ -62,6 +62,22 @@ rollout and Settings.
   pie and top-10 pending packages; clicking the "updates missing" slice
   drills down to the affected machines with per-machine pending-upgrade
   counts and an "Upgrade all" button.
+- **CSV export** — the Machines and Installed tables export the **complete
+  filtered result set**, not just the rows the browser loaded:
+  `GET /pkgmgr/machines/export/` and `GET /pkgmgr/installed/export/` stream
+  the same rows, in the same order, with the same filters (`?search=`,
+  `?asset=`, `?manager=`, `?upgradable=`) as their list endpoints. Both are
+  asset-scoped, permission-checked (`view_pkgmachinestate` /
+  `view_pkginstalled`), throttled (30/min per user) and mitigate spreadsheet
+  formula injection (`=`, `+`, `@` and leading tab/CR/LF are prefixed with an
+  apostrophe). The core Datatable export is switched off on the Installed
+  table for that reason.
+- **Operator audit log** — rollout, automation "Run now", quick-scan
+  request, prune and repository create/index refresh each write one record
+  to the `extensions.pkgmgr` logger naming the acting user (username) plus
+  the repository ids, scope size and result counts. Target lists, full
+  target id sets and repository URLs (which can carry credentials) are
+  never logged.
 - **Per-provider tabs** — every enabled package manager gets its own tab
   (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, Homebrew) with its
   installed-packages table, including providers with no inventory data
