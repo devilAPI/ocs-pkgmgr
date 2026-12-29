@@ -34,23 +34,39 @@ from .models import PkgMachineState, PkgSettings
 
 logger = logging.getLogger("extensions.pkgmgr")
 
-# os key -> (package name, shipped scan script, action command builder)
+# os key -> package name, shipped scripts (collectors first, wrapper last),
+# stage dir config key and the EXEC command builder.  The scan package is
+# deliberately self-contained: the agent's STORE action fails with "Specified
+# path does not exist" when the target directory is missing, and a machine that
+# never ran the collector bootstrap would otherwise fail twice (no directory, no
+# collector).
 SCAN_PACKAGES = {
-    "WIN": (
-        "PkgMgr quick scan [WIN]",
-        "win/pkgmgr-scan.ps1",
-        'powershell -NoProfile -ExecutionPolicy Bypass -File {path}',
-    ),
-    "LIN": (
-        "PkgMgr quick scan [LIN]",
-        "linux/pkgmgr-scan.sh",
-        "/bin/bash {path}",
-    ),
-}
-
-SCAN_STAGE_DIRS = {
-    "WIN": r"C:\ProgramData\OCSInventory\pkgmgr",
-    "LIN": "/usr/local/lib/ocs-pkgmgr",
+    "WIN": {
+        "name": "PkgMgr quick scan [WIN]",
+        "scripts": [
+            "win/winget-collector.ps1",
+            "win/brew-collector.ps1",
+            "win/pkgmgr-collector.ps1",
+            "win/pkgmgr-scan.ps1",
+        ],
+        "run": "win/pkgmgr-scan.ps1",
+        "stage_dir_key": "win_stage_dir",
+        "command": 'powershell -NoProfile -ExecutionPolicy Bypass -File {path} -Token {token}',
+        "mkdir": (
+            "powershell -NoProfile -Command New-Item -ItemType Directory -Force "
+            "-Path {dir}"
+        ),
+        "join": "{dir}\\{leaf}",
+    },
+    "LIN": {
+        "name": "PkgMgr quick scan [LIN]",
+        "scripts": ["linux/collector.sh", "linux/pkgmgr-scan.sh"],
+        "run": "linux/pkgmgr-scan.sh",
+        "stage_dir_key": "linux_stage_dir",
+        "command": "/bin/bash {path} --token {token}",
+        "mkdir": "/bin/mkdir -p {dir}",
+        "join": "{dir}/{leaf}",
+    },
 }
 
 # Core DeploymentAction.command is a 200-char field.  A 48-hex token plus the
@@ -124,20 +140,20 @@ def ensure_scan_packages(settings=None):
     from .storage import store_script
 
     settings = settings or PkgSettings.load()
+    config = load_config()
     token = ensure_token(settings)
     packages = {}
-    for os_key, (name, script_name, command_tpl) in SCAN_PACKAGES.items():
-        stage_dir = SCAN_STAGE_DIRS[os_key]
-        script_path = (
-            f"{stage_dir}\\{Path(script_name).name}"
-            if os_key == "WIN"
-            else f"{stage_dir}/{Path(script_name).name}"
+    for os_key, spec in SCAN_PACKAGES.items():
+        name = spec["name"]
+        stage_dir = config[spec["stage_dir_key"]]
+        script_path = spec["join"].format(
+            dir=stage_dir, leaf=Path(spec["run"]).name
         )
-        command = command_tpl.format(path=script_path) + f" -Token {token}"
-        if os_key == "LIN":
-            command = command_tpl.format(path=script_path) + f" --token {token}"
-        if len(command) > ACTION_COMMAND_LIMIT:
-            raise ValueError("quick scan EXEC exceeds the core 200-char limit")
+        command = spec["command"].format(path=script_path, token=token)
+        mkdir_command = spec["mkdir"].format(dir=stage_dir)
+        for candidate in (command, mkdir_command):
+            if len(candidate) > ACTION_COMMAND_LIMIT:
+                raise ValueError("quick scan EXEC exceeds the core 200-char limit")
 
         package = Package.objects.filter(name=name).first()
         changed = package is None
@@ -157,56 +173,75 @@ def ensure_scan_packages(settings=None):
             if updates:
                 package.save(update_fields=list(updates))
 
+        # The agent's STORE action cannot create its destination and the scan
+        # script needs the collector next to it, so the package provisions the
+        # directory, every script it needs and then runs the wrapper.
         desired = [
             {
-                "name": f"Store {Path(script_name).name}",
+                "name": f"Create stage dir {os_key}",
                 "priority": 1,
-                "action_type": "STORE",
-                "command": stage_dir,
-                "original_file_name": Path(script_name).name,
-                "script": script_name,
-            },
+                "action_type": "EXEC",
+                "command": mkdir_command,
+                "original_file_name": None,
+                "script": None,
+            }
+        ]
+        for index, script_name in enumerate(spec["scripts"], start=2):
+            desired.append(
+                {
+                    "name": f"Store {Path(script_name).name}",
+                    "priority": index,
+                    "action_type": "STORE",
+                    "command": stage_dir,
+                    "original_file_name": Path(script_name).name,
+                    "script": script_name,
+                }
+            )
+        desired.append(
             {
                 "name": "Run quick scan",
-                "priority": 2,
+                "priority": len(desired) + 1,
                 "action_type": "EXEC",
                 "command": command,
                 "original_file_name": None,
                 "script": None,
-            },
-        ]
-        for spec in desired:
+            }
+        )
+
+        used = set()
+        for spec_row in desired:
+            used.add(spec_row["name"])
             action = (
-                DeploymentAction.objects.filter(package=package, name=spec["name"])
+                DeploymentAction.objects.filter(package=package, name=spec_row["name"])
                 .order_by("id")
                 .first()
             )
             file_entry = None
-            if spec["script"]:
+            if spec_row["script"]:
                 if action is not None and _stored_digest(action.file) == (
-                    _shipped_digest(spec["script"])
+                    _shipped_digest(spec_row["script"])
                 ):
                     file_entry = action.file
                 else:
-                    file_entry = store_script(spec["script"])
+                    file_entry = store_script(spec_row["script"])
                     changed = True
             if action is None:
                 DeploymentAction.objects.create(
                     package=package,
-                    name=spec["name"],
-                    priority=spec["priority"],
-                    action_type=spec["action_type"],
-                    command=spec["command"],
+                    name=spec_row["name"],
+                    priority=spec_row["priority"],
+                    action_type=spec_row["action_type"],
+                    command=spec_row["command"],
                     file=file_entry,
-                    original_file_name=spec["original_file_name"],
+                    original_file_name=spec_row["original_file_name"],
                 )
                 changed = True
                 continue
             updates = {}
             for field in ("priority", "action_type", "command", "original_file_name"):
-                if getattr(action, field) != spec[field]:
-                    setattr(action, field, spec[field])
-                    updates[field] = spec[field]
+                if getattr(action, field) != spec_row[field]:
+                    setattr(action, field, spec_row[field])
+                    updates[field] = spec_row[field]
                     changed = True
             if action.file_id != (file_entry.id if file_entry else None):
                 action.file = file_entry
@@ -215,7 +250,6 @@ def ensure_scan_packages(settings=None):
             if updates:
                 action.save(update_fields=list(updates))
 
-        used = {"Store " + Path(script_name).name, "Run quick scan"}
         stale_actions = DeploymentAction.objects.filter(package=package).exclude(
             name__in=used
         )

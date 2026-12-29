@@ -225,7 +225,7 @@ def test_assign_scan_builds_packages_and_pending_results(scan_settings, assets):
     packages = {
         package.name: package for package in ensure_scan_packages(scan_settings).values()
     }
-    assert set(packages) == {name for name, _, _ in SCAN_PACKAGES.values()}
+    assert set(packages) == {spec["name"] for spec in SCAN_PACKAGES.values()}
     from deployment.action.models import DeploymentAction
 
     for package in packages.values():
@@ -233,11 +233,25 @@ def test_assign_scan_builds_packages_and_pending_results(scan_settings, assets):
         actions = list(
             DeploymentAction.objects.filter(package=package).order_by("priority")
         )
-        assert [action.action_type for action in actions] == ["STORE", "EXEC"]
-        store, execute = actions
-        assert store.file is not None
+        # the agent's STORE action cannot create its destination, so the
+        # package provisions the directory first, then every script the scan
+        # needs (the wrapper plus its collectors), then runs the wrapper
+        assert actions[0].action_type == "EXEC"
+        assert actions[0].file is None
+        assert "pkgmgr" in actions[0].command.lower()
+        stores = actions[1:-1]
+        assert stores
+        assert all(action.action_type == "STORE" for action in stores)
+        assert all(action.file is not None for action in stores)
+        assert all(action.command for action in stores)
+        execute = actions[-1]
+        assert execute.action_type == "EXEC"
         assert len(execute.command) <= 200
         assert TOKEN in execute.command
+        # the wrapper is staged after the collectors it calls
+        stored = [action.original_file_name for action in stores]
+        assert stored[-1].startswith("pkgmgr-scan.")
+        assert len(stored) == len(set(stored))
     pending = Result.objects.filter(package__name__startswith="PkgMgr quick scan")
     assert pending.count() == 2
     assert set(pending.values_list("status", flat=True)) == {1}
