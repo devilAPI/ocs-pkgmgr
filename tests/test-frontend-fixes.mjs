@@ -202,7 +202,6 @@ test("all frontend JavaScript parses and locale keys stay parallel", async () =>
 test("core Datatable, PATCH, and job-refresh conventions are preserved", async () => {
 	for (const relativePath of [
 		"components/PkgInstalledTable.js",
-		"components/PkgDashboard.js",
 		"components/PkgJobs.js",
 	]) {
 		assert.ok(
@@ -1131,162 +1130,26 @@ test("dashboard overview card reports machine coverage, including machines witho
 	assert.match(template, /coveragePercentText/)
 })
 
-test("dashboard drilldown uses bucket/manager endpoint", async () => {
-	const generic = makeGeneric({
-		get: async () => ({
-			results: [{ asset: 3, asset_name: "machine", pending_upgrade_count: 2 }],
-			next: null,
-		}),
-	})
+test("the dashboard has no drilldown card and points at the Machines tab", async () => {
 	const comp = await component("components/PkgDashboard.js")
-	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
-	ctx.stats = { by_manager: { apt: 1 }, machines: {} }
-	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 1 })
-	let call = generic.calls.at(-1)
-	assert.equal(call.url, "/pkgmgr/dashboard/machines/")
-	assert.equal(call.arg.bucket, "lt_5")
-	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
-	call = generic.calls.at(-1)
-	assert.equal(call.arg.manager, "apt")
-})
-
-test("global dashboard fixture keeps a multi-provider asset in exactly one bucket", async () => {
-	const generic = makeGeneric({
-		get: async (url, arg) => {
-			assert.equal(url, "/pkgmgr/dashboard/machines/")
-			if (arg.bucket === "lt_20") {
-				return {
-					results: [
-						{
-							asset: 42,
-							asset_name: "multi-provider",
-							manager: "",
-							pending_upgrade_count: 10,
-						},
-					],
-					next: null,
-				}
-			}
-			return { results: [], next: null }
-		},
-	})
-	const comp = await component("components/PkgDashboard.js")
-	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
-	// Asset 42 has apt=3 and flatpak=7. The backend's global total is 10,
-	// so it belongs to lt_20 only; asset 43 is the no_updates asset.
-	ctx.stats = {
-		machines: { no_updates: 1, lt_5: 0, lt_10: 0, lt_20: 1, lt_50: 0, gte_50: 0 },
-		by_manager: { apt: 1, flatpak: 1 },
-		managers: ["apt", "flatpak"],
+	const source = readFileSync(join(FRONTEND, "components/PkgDashboard.js"), "utf8")
+	// The per-machine list lives in the Machines tab now; a second, capped
+	// table on the dashboard duplicated it (and silently showed one row).
+	for (const gone of [
+		"showDetail",
+		"loadDrilldown",
+		"drilldownHeader",
+		"dashboard/machines/",
+		"v-slot:cell(firstActions)",
+	]) {
+		assert.ok(!source.includes(gone), `dashboard must not render ${gone}`)
 	}
-	assert.deepEqual(ctx.machinesSeries, [1, 0, 0, 1, 0, 0])
-	assert.equal(ctx.machinesSeries.reduce((sum, count) => sum + count, 0), 2)
-	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 3 })
-	let call = generic.calls.at(-1)
-	assert.equal(call.arg.bucket, "lt_20")
-	assert.equal(call.arg.manager, undefined)
-	assert.equal(ctx.drilldownManager, "")
-	assert.deepEqual(ctx.drilldown.map((row) => row.asset), [42])
-	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 1 })
-	call = generic.calls.at(-1)
-	assert.equal(call.arg.bucket, "lt_5")
-	assert.equal(call.arg.manager, undefined)
-	assert.deepEqual(ctx.drilldown, [])
-
-	// Row-shaped/legacy fixture: the frontend's compatibility path also
-	// sums 3 + 7 before bucketing, rather than counting asset 42 twice.
-	ctx.stats = {
-		managers: ["apt", "flatpak"],
-		machines: [
-			{ asset: 42, manager: "apt", pm_available: true, pending_upgrade_count: 3 },
-			{ asset: 42, manager: "flatpak", pm_available: true, pending_upgrade_count: 7 },
-			{ asset: 43, manager: "apt", pm_available: true, pending_upgrade_count: 0 },
-		],
-	}
-	assert.deepEqual(ctx.machinesSeries, [1, 0, 0, 1, 0, 0])
-})
-
-test("manager drilldown preserves Upgrade all provider and resets on global/close/load", async () => {
-	const generic = makeGeneric({ get: async () => ({ results: [], next: null }) })
-	const comp = await component("components/PkgDashboard.js")
-	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
-	ctx.stats = { by_manager: { apt: 1, flatpak: 1 }, machines: {} }
-	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
-	assert.equal(ctx.drilldownManager, "apt")
-	assert.equal(ctx.drilldownJobManager, "apt")
-	ctx.upgradeAll(42)
-	assert.equal(ctx.upgradeAllAssetId, 42)
-	assert.ok(comp.template.includes(':manager="drilldownJobManager"'))
-
-	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 1 })
-	assert.equal(ctx.drilldownManager, "")
-	assert.equal(ctx.drilldownJobManager, "")
-	assert.equal(generic.calls.at(-1).arg.manager, undefined)
-
-	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
-	ctx.closeDetail()
-	assert.equal(ctx.showDetail, false)
-	assert.equal(ctx.drilldownManager, "")
-	assert.deepEqual(ctx.drilldown, [])
-
-	ctx.drilldownManager = "apt"
-	ctx.showDetail = true
-	await ctx.load()
-	assert.equal(ctx.showDetail, false)
-	assert.equal(ctx.drilldownManager, "")
-	ctx.drilldownManager = "none"
-	assert.equal(ctx.drilldownJobManager, "")
-})
-
-test("dashboard drilldown drops stale rows when the manager changes or reload fails", async () => {
-	const pending = deferred()
-	let request = 0
-	const generic = makeGeneric({
-		get: async () => {
-			request++
-			if (request === 1) {
-				return {
-					results: [{ asset: 7, asset_name: "old-row", pending_upgrade_count: 2 }],
-					next: null,
-				}
-			}
-			return pending.promise
-		},
-	})
-	const comp = await component("components/PkgDashboard.js")
-	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
-	ctx.stats = { by_manager: { apt: 1, flatpak: 1 }, machines: {} }
-	await ctx.onManagerSliceSelected(null, null, { dataPointIndex: 0 })
-	assert.deepEqual(ctx.drilldown.map((row) => row.asset), [7])
-
-	const reloading = ctx.onManagerSliceSelected(null, null, { dataPointIndex: 1 })
-	assert.equal(ctx.drilldownManager, "flatpak")
-	assert.equal(ctx.drilldownJobManager, "flatpak")
-	assert.deepEqual(ctx.drilldown, [])
-	pending.reject(httpError(500, { detail: "reload failed" }))
-	await reloading
-	assert.match(ctx.drilldownError, /reload failed/)
-	assert.deepEqual(ctx.drilldown, [])
-	assert.equal(ctx.drilldownLoading, false)
-	assert.equal(ctx.drilldownManager, "flatpak")
-})
-
-test("dashboard drilldown caps an oversized final page with a visible warning", async () => {
-	const generic = makeGeneric({
-		get: async () => ({
-			results: Array.from({ length: 2001 }, (_, index) => ({
-				asset: index + 1,
-				pending_upgrade_count: 1,
-			})),
-			next: null,
-		}),
-	})
-	const comp = await component("components/PkgDashboard.js")
-	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
-	await ctx.onPieSliceSelected(null, null, { dataPointIndex: 1 })
-	assert.equal(ctx.drilldown.length, 2000)
-	assert.equal(ctx.drilldown.at(-1).asset, 2000)
-	assert.equal(ctx.drilldownTruncated, true)
+	assert.ok(!("Datatable" in (comp.components || {})), "no Datatable component")
+	// The pies stay, they are informational (no click-to-drilldown).
+	assert.ok(!source.includes("@dataPointSelection"), "pies are not clickable")
+	assert.match(source, /pkgmgr\.dashboard_pie_hint/)
+	// machinesSeries still binds the bucket aggregate to the pie.
+	assert.ok(typeof comp.computed.machinesSeries === "function")
 })
 
 test("global Top 10 uses one capped list for short, long, and empty responses", async () => {

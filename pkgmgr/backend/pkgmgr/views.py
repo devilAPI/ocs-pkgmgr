@@ -947,7 +947,13 @@ def _installed_extension_version():
 
 
 class PkgmgrDashboardView(APIView):
-    """Aggregate-only dashboard; machine rows live in dashboard/machines/."""
+    """Aggregate-only dashboard payload for the console dashboard.
+
+    Everything here is a fleet aggregate: the console renders the headline
+    numbers and the charts.  The per-machine list is the Machines tab
+    (`/pkgmgr/machines/`); `dashboard/machines/` remains a read API but the
+    console no longer duplicates that table.
+    """
 
     permission_classes = [DefaultModelPermissions]
     queryset = PkgMachineState.objects.all()
@@ -1059,6 +1065,14 @@ class PkgmgrDashboardView(APIView):
 
 
 class PkgmgrDashboardMachinesView(APIView):
+    """Per-machine rows for one dashboard bucket or provider (read only).
+
+    The console dashboard no longer renders this list - the Machines tab is
+    the single per-machine table, with its own sorting and filtering - but the
+    endpoint stays as a documented read API and keeps the bucket aggregates
+    verifiable against the rows they were derived from.
+    """
+
     permission_classes = [DefaultModelPermissions]
     queryset = PkgMachineState.objects.all()
 

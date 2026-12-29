@@ -8,7 +8,7 @@
     "dashboard_machines": "Machines par statut de mise à jour",
     "dashboard_top_packages": "Top 20 des paquets avec mises à jour en attente",
     "dashboard_drilldown": "Machines avec mises à jour manquantes",
-    "dashboard_pie_hint": "Cliquez sur une tranche pour voir les machines de ce groupe.",
+    "dashboard_pie_hint": "Le détail par machine se trouve dans l'onglet Machines (triable, filtrable, avec les compteurs par gestionnaire).",
     "stat_no_updates": "Aucune mise à jour",
     "stat_lt_5": "< 5 mises à jour",
     "stat_lt_10": "< 10 mises à jour",

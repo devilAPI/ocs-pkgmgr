@@ -1,7 +1,6 @@
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
-	const Datatable = api.getComponent("Datatable")
 	const { formatApiError, formatHour } = await api.importModule(
 		"/extensions/pkgmgr/lib/format.js"
 	)
@@ -10,10 +9,6 @@ export async function createComponent(api) {
 	const updateCheckMod = await api.importModule(
 		"/extensions/pkgmgr/lib/updateCheck.js"
 	)
-
-	// shared job-launch modal
-	const JobModalMod = await api.importModule("/extensions/pkgmgr/components/PkgJobModal.js")
-	const PkgJobModal = await JobModalMod.createComponent(api)
 
 	// machines-by-update-status buckets; index = pie slice index. The
 	// backend counts the same buckets (no_updates, lt_5, ... gte_50).
@@ -61,14 +56,10 @@ export async function createComponent(api) {
 		return BUCKETS.map((bucket) => counts[bucket.key])
 	}
 
-	// safety cap for the drilldown pagination loop; beyond this a visible
-	// warning is shown instead of silently dropping machines
-	const MAX_DRILLDOWN_ROWS = 2000
-
 	return {
 		name: "PkgDashboard",
 
-		components: { Alert, Loader, Datatable, PkgJobModal },
+		components: { Alert, Loader },
 
 		data() {
 			return {
@@ -86,23 +77,6 @@ export async function createComponent(api) {
 				// backend; null falls back to legacy stats.automation
 				automationStatus: null,
 				automationWarning: null,
-				showDetail: false,
-				// Active provider filter for the detail table and its job
-				// modal; empty means the global per-asset drill-down.
-				drilldownManager: "",
-				drilldown: [],
-				drilldownLoading: false,
-				drilldownGen: 0,
-				drilldownError: null,
-				drilldownTruncated: false,
-				drilldownHeader: [
-					"asset_name",
-					"pending_upgrade_count",
-					"last_scan",
-					"actions",
-				],
-				jobModalKey: 0,
-				upgradeAllAssetId: null,
 				// pie chart options (apexcharts is registered globally by core)
 				pieOptions: {
 					chart: { type: "pie", height: 340 },
@@ -182,13 +156,6 @@ export async function createComponent(api) {
 			},
 			managerLabels() {
 				return this.managerKeys.map((m) => this.$t(`pkgmgr.manager_${m}`))
-			},
-			drilldownJobManager() {
-				// none/unknown are drill-down filters, not valid provider
-				// hints for the jobs API; those launches stay auto-detected.
-				return ["", "none", "unknown"].includes(this.drilldownManager)
-					? ""
-					: this.drilldownManager
 			},
 			automation() {
 				return this.automationStatus ?? this.stats?.automation ?? {}
@@ -328,26 +295,7 @@ export async function createComponent(api) {
 		},
 
 		methods: {
-			resetDrilldown() {
-				// Invalidate an in-flight detail request as well as clearing
-				// the provider context used by the job modal.
-				this.drilldownGen++
-				this.showDetail = false
-				this.drilldownManager = ""
-				this.drilldown = []
-				this.drilldownLoading = false
-				this.drilldownError = null
-				this.drilldownTruncated = false
-				this.upgradeAllAssetId = null
-			},
-
-			closeDetail() {
-				this.resetDrilldown()
-			},
-
 			async load() {
-				// A new dashboard load starts a new detail context.
-				this.resetDrilldown()
 				const gen = ++this.loadGen
 				this.loading = true
 				this.errored = false
@@ -402,86 +350,6 @@ export async function createComponent(api) {
 				}
 			},
 
-			// Clicking a global bucket slice deliberately sends no manager
-			// filter: the backend returns one row per asset with its total
-			// across available enabled providers, matching the pie bucket.
-			onPieSliceSelected(event, chartContext, config) {
-				const bucket = BUCKETS[config.dataPointIndex]
-				if (!bucket) return
-				return this.loadDrilldown({ bucket: bucket.key })
-			},
-
-			// clicking a manager slice drills down filtered by provider
-			onManagerSliceSelected(event, chartContext, config) {
-				const manager = this.managerKeys[config.dataPointIndex]
-				if (!manager) return
-				return this.loadDrilldown({ manager })
-			},
-
-			async loadDrilldown(filters = {}) {
-				// Store the provider before the request starts. A global
-				// bucket call has no manager and therefore clears any prior
-				// manager-slice context.
-				this.drilldownManager = filters.manager || ""
-				this.upgradeAllAssetId = null
-				this.drilldown = []
-				const gen = ++this.drilldownGen
-				this.drilldownLoading = true
-				this.drilldownError = null
-				this.drilldownTruncated = false
-				this.showDetail = true
-				try {
-					let offset = 0
-					let rows = []
-					let truncated = false
-					for (;;) {
-						const res = await this.$api.generic.get("/pkgmgr/dashboard/machines/", {
-							...filters,
-							limit: 500,
-							offset,
-						})
-						if (gen !== this.drilldownGen) return
-						const results = res?.results ?? res ?? []
-						rows = rows.concat(results)
-						// Check the cap even when this is the last page: a
-						// server that ignores the requested limit must not
-						// bypass the visible truncation warning.
-						if (
-							rows.length > MAX_DRILLDOWN_ROWS ||
-							(res?.next &&
-								(rows.length >= MAX_DRILLDOWN_ROWS || !results.length))
-						) {
-							truncated = true
-							break
-						}
-						if (!res?.next || !results.length) break
-						offset += results.length
-					}
-					if (gen !== this.drilldownGen) return
-					this.drilldownTruncated = truncated
-					this.drilldown = (truncated ? rows.slice(0, MAX_DRILLDOWN_ROWS) : rows).map(
-						(m) => ({
-							...m,
-							asset_name: m.asset_name || `#${m.asset}`,
-							last_scan: m.last_scan
-								? new Date(m.last_scan).toLocaleString(this.$i18n.locale)
-								: "",
-							actions: "",
-						})
-					)
-				} catch (e) {
-					if (gen !== this.drilldownGen) return
-					this.drilldownError = formatApiError(e)
-				} finally {
-					if (gen === this.drilldownGen) this.drilldownLoading = false
-				}
-			},
-
-			upgradeAll(assetId) {
-				this.upgradeAllAssetId = assetId
-				this.jobModalKey++
-				this.$nextTick(() => this.$refs.jobModal.open())
-			},
 		},
 
 		mounted() {
@@ -567,7 +435,6 @@ export async function createComponent(api) {
 										type="pie"
 										:options="machinesPieOptions"
 										:series="machinesSeries"
-										@dataPointSelection="onPieSliceSelected"
 									/>
 									<p class="text-muted small">{{ $t('pkgmgr.dashboard_pie_hint') }}</p>
 								</div>
@@ -581,7 +448,6 @@ export async function createComponent(api) {
 										type="pie"
 										:options="managerPieOptions"
 										:series="managerSeries"
-										@dataPointSelection="onManagerSliceSelected"
 									/>
 								</div>
 							</div>
@@ -599,54 +465,7 @@ export async function createComponent(api) {
 							</div>
 						</div>
 					</div>
-
-					<div v-if="showDetail" class="card mt-3">
-						<div class="card-header d-flex justify-content-between align-items-center">
-							<span>{{ $t('pkgmgr.dashboard_drilldown') }}</span>
-							<button class="btn-close" @click="closeDetail"></button>
-						</div>
-						<div class="card-body">
-							<div v-if="drilldownError" class="alert alert-danger alert-dismissible fade show" role="alert">
-								{{ drilldownError }}
-								<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="drilldownError = null"></button>
-							</div>
-							<div v-if="drilldownTruncated" class="alert alert-warning alert-dismissible fade show" role="alert">
-								{{ $t('pkgmgr.list_truncated', { count: drilldown.length }) }}
-								<button type="button" class="btn-close" :aria-label="$t('pkgmgr.dismiss')" @click="drilldownTruncated = false"></button>
-							</div>
-							<Loader v-if="drilldownLoading" />
-							<Datatable
-								v-else
-								:rowdata="drilldown"
-								:rowheader="drilldownHeader"
-								translationkey="pkgmgr."
-								:canrefresh="false"
-								:cansearch="false"
-								:canexport="false"
-								:candelete="false"
-								:hascustomactions="true"
-								title="pkgmgr/dashboard_drilldown"
-							>
-								<template v-slot:cell(firstActions)="slotProps">
-									<button
-										class="btn btn-sm btn-primary"
-										@click="upgradeAll(slotProps.row.item.asset)"
-									>
-										{{ $t('pkgmgr.upgrade_all') }}
-									</button>
-								</template>
-							</Datatable>
-						</div>
-					</div>
 				</template>
-				<PkgJobModal
-					ref="jobModal"
-					:key="jobModalKey"
-					:type="'upgrade_all'"
-					:package-id="''"
-					:manager="drilldownJobManager"
-					:fixed-target="{ type: 'machine', ids: [upgradeAllAssetId] }"
-				/>
 			</div>
 		`,
 	}

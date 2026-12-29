@@ -8,7 +8,7 @@
     "dashboard_machines": "Machines by update status",
     "dashboard_top_packages": "Top 20 packages with pending upgrades",
     "dashboard_drilldown": "Machines with missing updates",
-    "dashboard_pie_hint": "Click a slice to see the machines in that group.",
+    "dashboard_pie_hint": "Per-machine detail lives in the Machines tab (sortable, filterable, with the per-provider counts).",
     "stat_no_updates": "No updates needed",
     "stat_lt_5": "< 5 updates",
     "stat_lt_10": "< 10 updates",

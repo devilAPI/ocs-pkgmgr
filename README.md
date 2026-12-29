@@ -20,7 +20,7 @@
 <p align="center">
   <img src="docs/screenshots/dashboard.png" alt="PkgMgr dashboard: update-status buckets, provider split and top pending packages" width="880">
 </p>
-<p align="center"><i>Dashboard — machines bucketed by pending updates, split per package manager, top pending packages, drill-down to the affected machines.</i></p>
+<p align="center"><i>Dashboard — headline numbers, machines bucketed by pending updates, split per package manager, top pending packages. The per-machine list lives in the Machines tab.</i></p>
 
 ## What it does
 
@@ -30,7 +30,7 @@
 | 🚀 **Deploy** | Install, upgrade, reinstall and uninstall any package on a machine, a tag or a union of tags — all through the native v3 deployment engine |
 | ⬆️ **Update management** | One-click *upgrade all* per machine / tag / multi-tag, idempotent by design |
 | ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope, recurrence and e-mail notification |
-| 📊 **Analytics** | Dashboard with headline numbers (machines reporting, machines with/without a package manager, provider coverage %, pending upgrades), semantic update-status buckets (no updates → 50+), per-provider split, top pending packages — click a slice to drill down to the machines |
+| 📊 **Analytics** | Dashboard with headline numbers (machines reporting, machines with/without a package manager, provider coverage %, pending upgrades), semantic update-status buckets (no updates → 50+), per-provider split and top pending packages; the per-machine list with sorting and filtering is the Machines tab |
 | 🔎 **Search & deploy** | Real upstream search: packages.debian.org (binary packages), AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports and a cached Homebrew index — deploy straight from the results |
 | 🗂 **Repositories** | Roll out custom package repositories (apt / pacman / dnf / flatpak / winget) per machine or tag; existing client configurations are never touched unless you explicitly override |
 | 🧹 **Retention** | Automatic cleanup of jobs, generated deployment packages and stale inventory rows |

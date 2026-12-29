@@ -8,7 +8,7 @@
     "dashboard_machines": "Maschinen nach Update-Status",
     "dashboard_top_packages": "Top 20 Pakete mit ausstehenden Updates",
     "dashboard_drilldown": "Maschinen mit fehlenden Updates",
-    "dashboard_pie_hint": "Klicken Sie auf ein Segment, um die Maschinen dieser Gruppe zu sehen.",
+    "dashboard_pie_hint": "Details pro Rechner stehen im Reiter Rechner (sortierbar, filterbar, mit den Zählern pro Paketmanager).",
     "stat_no_updates": "Keine Updates nötig",
     "stat_lt_5": "< 5 Updates",
     "stat_lt_10": "< 10 Updates",
