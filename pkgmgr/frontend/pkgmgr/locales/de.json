@@ -39,7 +39,6 @@
     "machine_section_title": "Pakete",
     "installed_packages": "Installierte Pakete",
     "upgradable_only": "Nur aktualisierbare",
-    "filter_asset_id": "Nach Maschinen-ID filtern",
     "target_type": "Zieltyp",
     "target_machine": "Einzelne Maschine",
     "target_tag": "Tag (Maschinengruppe)",
@@ -268,7 +267,13 @@
     "stat_manager_coverage": "Abdeckung der Paketmanager",
     "dashboard_overview_hint": "Zu den meldenden Rechnern zählen auch solche ohne unterstützten Paketmanager; der Prozentwert ist der Anteil der meldenden Rechner mit mindestens einem (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Ausstehende Aktualisierungen werden über alle meldenden Rechner gezählt.",
     "machines_open": "Öffnet die Paketliste dieses Rechners",
-    "dashboard_by_manager_hint": "Ein Eintrag pro Rechner und Paketmanager; ein Rechner mit zwei Paketmanagern zählt daher zweimal."
+    "dashboard_by_manager_hint": "Ein Eintrag pro Rechner und Paketmanager; ein Rechner mit zwei Paketmanagern zählt daher zweimal.",
+    "search_installed_placeholder": "Paket, Rechner, Version, Paketmanager suchen …",
+    "search_installed_hint": "Jedes Wort muss passen; durchsucht Paket-ID und Name, installierte und verfügbare Version, Paketmanager, Quelle und Rechnernamen.",
+    "search_clear": "Suche zurücksetzen",
+    "search_results": "{rows} Paketzeile(n) · {machines} Rechner",
+    "search_results_for": "Ergebnisse für „{term}“",
+    "search_no_match": "Kein installiertes Paket passt zu „{term}“."
   },
   "category.Package managers": "Paket-Manager"
 }

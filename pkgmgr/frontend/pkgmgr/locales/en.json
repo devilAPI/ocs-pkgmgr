@@ -39,7 +39,6 @@
     "machine_section_title": "Packages",
     "installed_packages": "Installed packages",
     "upgradable_only": "Upgradable only",
-    "filter_asset_id": "Filter by machine ID",
     "target_type": "Target type",
     "target_machine": "Single machine",
     "target_tag": "Tag (asset group)",
@@ -268,7 +267,13 @@
     "stat_manager_coverage": "Provider coverage",
     "dashboard_overview_hint": "Reporting machines include those without any supported package manager; the percentage is the share of reporting machines that have at least one (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Pending upgrades are counted over all reporting machines.",
     "machines_open": "Opens the package list of this machine",
-    "dashboard_by_manager_hint": "One entry per machine and package manager, so a machine running two providers counts twice."
+    "dashboard_by_manager_hint": "One entry per machine and package manager, so a machine running two providers counts twice.",
+    "search_installed_placeholder": "Search package, machine, version, provider …",
+    "search_installed_hint": "Every word must match; searches the package id and name, installed and available version, provider, source and machine name.",
+    "search_clear": "Clear the search",
+    "search_results": "{rows} package row(s) · {machines} machine(s)",
+    "search_results_for": "Results for “{term}”",
+    "search_no_match": "No installed package matches “{term}”."
   },
   "category.Package managers": "Package managers"
 }

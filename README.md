@@ -26,7 +26,7 @@
 
 | Capability | Details |
 |---|---|
-| 📦 **Inventory** | Installed packages and pending upgrades per machine, reported through the v3 Template system — no agent fork required |
+| 📦 **Inventory** | Installed packages and pending upgrades per machine, reported through the v3 Template system — no agent fork required; one free-text search over package id and name, installed/available version, provider, source and machine name (all words must match) |
 | 🚀 **Deploy** | Install, upgrade, reinstall and uninstall any package on a machine, a tag or a union of tags — all through the native v3 deployment engine |
 | ⬆️ **Update management** | One-click *upgrade all* per machine / tag / multi-tag, idempotent by design |
 | ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope, recurrence and e-mail notification |

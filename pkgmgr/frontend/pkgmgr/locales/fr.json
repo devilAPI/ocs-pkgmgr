@@ -39,7 +39,6 @@
     "machine_section_title": "Paquets",
     "installed_packages": "Paquets installés",
     "upgradable_only": "Mettables à jour uniquement",
-    "filter_asset_id": "Filtrer par ID de machine",
     "target_type": "Type de cible",
     "target_machine": "Machine unique",
     "target_tag": "Tag (groupe de machines)",
@@ -268,7 +267,13 @@
     "stat_manager_coverage": "Couverture des gestionnaires",
     "dashboard_overview_hint": "Les machines remontantes incluent celles sans aucun gestionnaire de paquets pris en charge ; le pourcentage est la part des machines remontantes qui en ont au moins un (winget, apt, pacman/yay, flatpak, snap, dnf, pkg, brew). Les mises à jour en attente sont comptées sur toutes les machines remontantes.",
     "machines_open": "Ouvre la liste des paquets de cette machine",
-    "dashboard_by_manager_hint": "Une entrée par machine et par gestionnaire : une machine avec deux gestionnaires compte donc deux fois."
+    "dashboard_by_manager_hint": "Une entrée par machine et par gestionnaire : une machine avec deux gestionnaires compte donc deux fois.",
+    "search_installed_placeholder": "Rechercher un paquet, une machine, une version, un gestionnaire …",
+    "search_installed_hint": "Chaque mot doit correspondre ; la recherche couvre l'identifiant et le nom du paquet, les versions installée et disponible, le gestionnaire, la source et le nom de la machine.",
+    "search_clear": "Effacer la recherche",
+    "search_results": "{rows} ligne(s) de paquets · {machines} machine(s)",
+    "search_results_for": "Résultats pour « {term} »",
+    "search_no_match": "Aucun paquet installé ne correspond à « {term} »."
   },
   "category.Package managers": "Gestionnaires de paquets"
 }

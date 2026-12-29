@@ -313,6 +313,79 @@ def test_out_of_scope_target_and_installed_read_are_denied(assets, user, api_rf,
     assert set(view.get_queryset().values_list("asset_id", flat=True)) == {assets[0].id}
 
 
+def test_installed_search_matches_package_version_provider_and_machine(
+    assets, user, api_rf, monkeypatch
+):
+    """The installed list is searchable by everything a human types.
+
+    Filtering by machine id alone was useless: users arrive with a package
+    name, a version fragment or a machine name. Every word of the query has
+    to match (somewhere), so "winget edge" finds the winget row of Edge only.
+    """
+
+    edge = PkgPackage.objects.create(
+        manager="winget", package_id="Microsoft.Edge", name="Microsoft Edge"
+    )
+    git = PkgPackage.objects.create(
+        manager="winget", package_id="Git.Git", name="Git"
+    )
+    libc = PkgPackage.objects.create(manager="apt", package_id="libc6", name="libc6")
+    rows = [
+        (assets[0], edge, "Microsoft.Edge", "Microsoft Edge", "159.0.4402.78", "winget"),
+        (assets[1], git, "Git.Git", "Git", "2.44.0", "winget"),
+        (assets[2], libc, "libc6", "libc6", "2.36-9", "apt"),
+    ]
+    for asset, package, identifier, name, version, manager in rows:
+        PkgInstalled.objects.create(
+            asset=asset,
+            package=package,
+            package_identifier=identifier,
+            name=name,
+            manager=manager,
+            installed_version=version,
+            available_version="",
+            is_upgradable=False,
+        )
+
+    monkeypatch.setattr(views, "visible_asset_ids_for", lambda request: None)
+    view = views.PkgInstalledViewSet()
+
+    def search(value):
+        view.request = _get_request(
+            view, api_rf, f"/pkgmgr/installed/?search={value}", user
+        )
+        return set(view.get_queryset().values_list("package_identifier", flat=True))
+
+    # provider id, catalog display name, version fragment, machine name
+    assert search("Microsoft.Edge") == {"Microsoft.Edge"}
+    assert search("microsoft edge") == {"Microsoft.Edge"}
+    assert search("4402") == {"Microsoft.Edge"}
+    assert search(assets[1].name) == {"Git.Git"}
+    # every word must match: this is not a plain OR of the whole string
+    assert search("winget edge") == {"Microsoft.Edge"}
+    assert search("winget libc6") == set()
+    # a term that matches nothing is empty, not an error
+    assert search("definitely-not-installed") == set()
+
+    # the machine filter accepts a name, not only a numeric id
+    view.request = _get_request(
+        view, api_rf, f"/pkgmgr/installed/?asset={assets[2].name[:5]}", user
+    )
+    assert set(view.get_queryset().values_list("package_identifier", flat=True)) == {
+        "libc6"
+    }
+    view.request = _get_request(
+        view, api_rf, f"/pkgmgr/installed/?asset={assets[1].pk}", user
+    )
+    assert set(view.get_queryset().values_list("package_identifier", flat=True)) == {
+        "Git.Git"
+    }
+
+    # a pathological query stays bounded instead of building a huge OR tree
+    many = " ".join(f"term{index}" for index in range(40))
+    assert search(many) == set()
+
+
 def test_pending_result_blocks_retry_and_only_failed_assets_are_selected(assets):
     job = PkgJob.objects.create(
         type="upgrade_all",

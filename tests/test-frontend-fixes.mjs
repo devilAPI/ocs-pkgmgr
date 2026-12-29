@@ -270,9 +270,9 @@ test("formatHour normalizes scheduler values and parsePositiveIdList is strict",
 // Installed table and request staleness
 // ---------------------------------------------------------------------------
 
-test("installed row actions target row.asset rather than assetFilter", async () => {
+test("installed row actions target row.asset, never the search term", async () => {
 	const comp = await component("components/PkgInstalledTable.js")
-	const ctx = instantiate(comp, { data: { assetFilter: "999" } })
+	const ctx = instantiate(comp, { data: { search: "999" } })
 	let opened = false
 	ctx.$refs.jobModal.open = () => {
 		opened = true
@@ -283,8 +283,120 @@ test("installed row actions target row.asset rather than assetFilter", async () 
 	)
 	await flush()
 	assert.deepEqual(ctx.fixedTarget, { type: "machine", ids: [5] })
-	assert.equal(ctx.assetFilter, "999")
+	assert.equal(ctx.search, "999")
 	assert.equal(opened, true)
+})
+
+test("installed search queries the server and finds packages, not just machines", async () => {
+	const generic = makeGeneric({
+		get: async () => ({
+			results: [
+				{
+					id: 1,
+					asset: 7,
+					asset_name: "PPMX",
+					manager: "winget",
+					package_id: "Microsoft.Edge",
+					name: "Microsoft Edge",
+					installed_version: "159.0.4402.78",
+					available_version: "",
+					is_upgradable: false,
+					scope: "machine",
+				},
+				{
+					id: 2,
+					asset: 8,
+					asset_name: "PPNB100",
+					manager: "winget",
+					package_id: "Microsoft.Edge",
+					name: "Microsoft Edge",
+					installed_version: "159.0.4402.78",
+					available_version: "",
+					is_upgradable: false,
+					scope: "machine",
+				},
+			],
+			next: null,
+		}),
+	})
+	const comp = await component("components/PkgInstalledTable.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+
+	// no term yet: no search parameter is sent
+	await ctx.load()
+	assert.equal(generic.calls.at(-1).arg.search, undefined)
+
+	// the term goes to the API (which matches id/name/version/provider/machine)
+	ctx.search = "  edge 4402 "
+	await ctx.load()
+	assert.equal(generic.calls.at(-1).arg.search, "edge 4402")
+	assert.equal(ctx.searchActive, true)
+	assert.equal(ctx.rowdata.length, 1, "grouped into one package row")
+	assert.equal(ctx.machineCount, 2, "two machines behind that row")
+	assert.equal(ctx.searchTerm, "edge 4402")
+})
+
+test("installed search debounces typing and groups locally without refetching", async () => {
+	let calls = 0
+	const generic = makeGeneric({
+		get: async () => {
+			calls += 1
+			return {
+				results: [
+					{
+						id: 1,
+						asset: 3,
+						asset_name: "PPNB100",
+						manager: "winget",
+						package_id: "Pkg.A",
+						installed_version: "1",
+						is_upgradable: false,
+					},
+					{
+						id: 2,
+						asset: 4,
+						asset_name: "PPMX",
+						manager: "winget",
+						package_id: "Pkg.B",
+						installed_version: "1",
+						is_upgradable: false,
+					},
+				],
+				next: null,
+			}
+		},
+	})
+	const comp = await component("components/PkgInstalledTable.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+	assert.equal(calls, 1)
+	assert.equal(ctx.rowdata.length, 2)
+	assert.equal(ctx.machineCount, 2)
+
+	// toggling the grouping is a local view change, not a request
+	ctx.groupByPackage = false
+	assert.equal(calls, 1, "no request for a pure display toggle")
+	assert.equal(ctx.rowdata.length, 2)
+	assert.equal(ctx.machineCount, 2)
+
+	// three keystrokes in quick succession produce one request
+	ctx.search = "a"
+	ctx.queueSearch()
+	ctx.search = "ab"
+	ctx.queueSearch()
+	ctx.search = "abc"
+	ctx.queueSearch()
+	assert.equal(calls, 1)
+	await new Promise((resolve) => setTimeout(resolve, 600))
+	assert.equal(calls, 2, "debounced to a single search")
+
+	// clearing the box drops the term and reloads
+	ctx.searchTimer = null
+	ctx.search = "abc"
+	await ctx.clearSearch()
+	assert.equal(ctx.search, "")
+	assert.equal(calls, 3)
+	assert.equal(generic.calls.at(-1).arg.search, undefined)
 })
 
 test("installed table collapses identical packages into one machine line", async () => {

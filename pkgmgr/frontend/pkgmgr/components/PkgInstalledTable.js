@@ -37,13 +37,18 @@ export async function createComponent(api) {
 				listWarning: null,
 				// true when the MAX_PAGES ceiling was hit
 				truncated: false,
-				rowdata: [],
+				// rows exactly as the API returned them; the rendered
+				// table is a computed view so grouping/search stay local
+				rawRows: [],
 				upgradableOnly: false,
 				// identical packages reported by several machines collapse
 				// into one row whose machine column lists every machine;
 				// switch off to get one row per machine again
 				groupByPackage: true,
-				assetFilter: "",
+				// one free-text box: package id/name, both versions,
+				// provider, source and machine name (server side)
+				search: "",
+				searchTimer: null,
 				jobModalKey: 0,
 				upgradePackageId: null,
 				upgradeManager: "",
@@ -54,6 +59,35 @@ export async function createComponent(api) {
 		},
 
 		computed: {
+			// the table: grouping and the display mapping happen here, so
+			// toggling the grouping never re-queries the server
+			rowdata() {
+				return this.compactRows(this.rawRows).map((row) => ({
+					...row,
+					is_upgradable: row.is_upgradable
+						? this.$t("generic.yes")
+						: this.$t("generic.no"),
+					// raw flag survives the display mapping above
+					upgradable: !!row.is_upgradable,
+					asset_name: row.asset_name || `#${row.asset}`,
+					actions: "",
+				}))
+			},
+			// distinct machines behind the visible rows
+			machineCount() {
+				const ids = new Set()
+				for (const row of this.rowdata) {
+					const list = Array.isArray(row.asset_ids) ? row.asset_ids : []
+					for (const id of list) ids.add(id)
+				}
+				return ids.size
+			},
+			searchTerm() {
+				return (this.search || "").trim()
+			},
+			searchActive() {
+				return this.searchTerm.length > 0
+			},
 			// on the "All" sub-tab the rows mix providers: show the provider
 			// column right before the repository column
 			rowheader() {
@@ -137,8 +171,10 @@ export async function createComponent(api) {
 				try {
 					const query = { limit: 500 }
 					if (this.upgradableOnly) query.upgradable = "true"
-					if (this.assetFilter) query.asset = this.assetFilter
 					if (this.manager) query.manager = this.manager
+					// the term is matched server-side across package id/name,
+					// both versions, provider, source and machine name
+					if (this.searchTerm) query.search = this.searchTerm
 					// the API paginates: follow every page so the table is
 					// not silently capped at the first 500 rows (hard
 					// ceiling below guards the browser against fleets with
@@ -160,19 +196,10 @@ export async function createComponent(api) {
 					}
 					if (gen !== this.loadGen) return
 					this.truncated = truncated
-					this.rowdata = this.compactRows(rows).map((row) => ({
-						...row,
-						is_upgradable: row.is_upgradable
-							? this.$t("generic.yes")
-							: this.$t("generic.no"),
-						// raw flag survives the display mapping above
-						upgradable: !!row.is_upgradable,
-						asset_name: row.asset_name || `#${row.asset}`,
-						actions: "",
-					}))
+					this.rawRows = rows
 				} catch (e) {
 					if (gen !== this.loadGen) return
-					if (this.rowdata.length) {
+					if (this.rawRows.length) {
 						// reload failure with existing rows: dismissible
 						// warning above the still-rendered table
 						this.listWarning = this.$t("pkgmgr.error_refresh_list", {
@@ -185,6 +212,24 @@ export async function createComponent(api) {
 				} finally {
 					if (gen === this.loadGen) this.loading = false
 				}
+			},
+
+			// typing should feel instant but must not fire a request per key:
+			// 400 ms after the last keystroke, Enter searches immediately
+			queueSearch() {
+				if (this.searchTimer) clearTimeout(this.searchTimer)
+				this.searchTimer = setTimeout(() => {
+					this.searchTimer = null
+					this.load()
+				}, 400)
+			},
+			clearSearch() {
+				this.search = ""
+				if (this.searchTimer) {
+					clearTimeout(this.searchTimer)
+					this.searchTimer = null
+				}
+				this.load()
 			},
 
 			upgrade(row) {
@@ -230,16 +275,37 @@ export async function createComponent(api) {
 			this.load()
 		},
 
+		beforeUnmount() {
+			if (this.searchTimer) clearTimeout(this.searchTimer)
+		},
+
 		template: `
 			<div>
-				<div class="row mb-3">
+				<div class="row g-2 mb-2 align-items-start">
 					<div class="col-md-6">
-						<input
-							v-model="assetFilter"
-							class="form-control"
-							:placeholder="$t('pkgmgr.filter_asset_id')"
-							@keyup.enter="load"
-						/>
+						<div class="input-group">
+							<span class="input-group-text" aria-hidden="true">⌕</span>
+							<input
+								v-model="search"
+								type="search"
+								class="form-control"
+								:id="'pkgmgr-installed-search'"
+								:placeholder="$t('pkgmgr.search_installed_placeholder')"
+								:aria-label="$t('pkgmgr.search_installed_placeholder')"
+								@input="queueSearch"
+								@keyup.enter="load"
+							/>
+							<button
+								v-if="searchActive"
+								class="btn btn-outline-secondary"
+								type="button"
+								:title="$t('pkgmgr.search_clear')"
+								@click="clearSearch"
+							>
+								×
+							</button>
+						</div>
+						<div class="text-muted small mt-1">{{ $t('pkgmgr.search_installed_hint') }}</div>
 					</div>
 					<div class="col-md-3">
 						<div class="form-check">
@@ -248,7 +314,6 @@ export async function createComponent(api) {
 								v-model="groupByPackage"
 								type="checkbox"
 								class="form-check-input"
-								@change="load"
 							/>
 							<label class="form-check-label" for="group-by-package">
 								{{ $t('pkgmgr.group_identical') }}
@@ -274,6 +339,13 @@ export async function createComponent(api) {
 					</div>
 				</div>
 
+				<div class="text-muted small mb-2">
+					<span v-if="searchActive">
+						{{ $t('pkgmgr.search_results_for', { term: searchTerm }) }} ·
+					</span>
+					{{ $t('pkgmgr.search_results', { rows: rowdata.length, machines: machineCount }) }}
+				</div>
+
 				<!-- blocking error only when there is nothing to show -->
 				<Alert v-if="errored && !rowdata.length" variant="danger" :message="errormsg" />
 				<!-- reload failure with existing rows: dismissible, table stays -->
@@ -288,6 +360,13 @@ export async function createComponent(api) {
 				</div>
 
 				<Loader v-if="loading && !rowdata.length" />
+				<div
+					v-else-if="!loading && !rowdata.length && !errored"
+					class="alert alert-info"
+					role="status"
+				>
+					{{ searchActive ? $t('pkgmgr.search_no_match', { term: searchTerm }) : $t('pkgmgr.no_packages') }}
+				</div>
 				<Datatable
 					v-if="!loading || rowdata.length"
 					:rowdata="rowdata"

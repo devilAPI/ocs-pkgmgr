@@ -245,23 +245,62 @@ class PkgMachineStateViewSet(AssetScopeMixin, viewsets.ReadOnlyModelViewSet):
 
 
 class PkgInstalledViewSet(AssetScopeMixin, viewsets.ReadOnlyModelViewSet):
+    """Installed package rows with a free-text search over everything visible.
+
+    ``?search=`` is matched against the package identity, both versions, the
+    provider, the source and the machine name, and the query is split into
+    words that are ANDed: "winget edge" finds Microsoft Edge rows reported by
+    winget, in any word order.  DRF's SearchFilter is not used because it
+    matches one string against one field list and cannot express that.
+    """
+
     permission_classes = [DefaultModelPermissions]
     serializer_class = PkgInstalledSerializer
     pagination_class = BoundedLimitOffsetPagination
     asset_scope_field = "asset"
-    filter_backends = [SearchFilter, OrderingFilter]
-    search_fields = ["package_identifier", "name", "asset__name"]
+    # ordering only: the free-text search is applied in get_queryset
+    filter_backends = [OrderingFilter]
     ordering_fields = ["package_identifier", "name", "last_seen", "installed_version"]
     queryset = PkgInstalled.objects.select_related("asset", "package").all()
+
+    # Everything a human would type to find a package row.  ``package__name``
+    # is the catalog display name ("Microsoft Edge"), ``package_identifier``
+    # the provider id ("Microsoft.Edge"), so either spelling works.
+    SEARCH_FIELDS = (
+        "package_identifier",
+        "name",
+        "package__name",
+        "installed_version",
+        "available_version",
+        "manager",
+        "source",
+        "asset__name",
+    )
+    # a pathological query must not turn into an unbounded OR/AND tree
+    MAX_SEARCH_TERMS = 6
+
+    def _search_filter(self, queryset, raw):
+        terms = [term for term in str(raw).replace(",", " ").split() if term]
+        for term in terms[: self.MAX_SEARCH_TERMS]:
+            term_filter = Q()
+            for field in self.SEARCH_FIELDS:
+                term_filter |= Q(**{f"{field}__icontains": term})
+            queryset = queryset.filter(term_filter)
+        return queryset
 
     def get_queryset(self):
         queryset = super().get_queryset()
         params = self.request.query_params
-        asset = params.get("asset")
+        asset = (params.get("asset") or "").strip()
         if asset:
-            if not asset.isdigit():
-                raise DRFValidationError({"asset": ["must be an integer asset id"]})
-            queryset = queryset.filter(asset_id=int(asset))
+            # an id, or the machine name: "PPMX" is what users have at hand
+            if asset.isdigit():
+                queryset = queryset.filter(asset_id=int(asset))
+            else:
+                queryset = queryset.filter(asset__name__icontains=asset)
+        search = (params.get("search") or "").strip()
+        if search:
+            queryset = self._search_filter(queryset, search)
         upgradable = params.get("upgradable")
         if upgradable is not None:
             if upgradable.lower() not in ("true", "false", "1", "0"):
