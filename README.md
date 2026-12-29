@@ -94,6 +94,16 @@ winget maps exit 3010 / `0x8A150109`; flatpak and snap log a restart hint only.
 pkgmgr itself does not query CVE feeds — see
 [`cve-feasability.md`](cve-feasability.md).
 
+### Android
+
+There is no Android provider yet, and no desktop-style package manager exists
+on Android: installs go through `PackageInstaller` (silent only for a
+device-owner app or F-Droid's privileged extension), and Play has no public
+API for "what is the latest version". What is feasible — inventory with
+provenance (`play` / `fdroid` / `sideload`) plus real drift detection against
+the public F-Droid `index-v2.json` — is planned in
+[`android-feasability.md`](android-feasability.md).
+
 ### What the dashboard numbers mean
 
 The overview card at the top of the dashboard counts machines, not rows:
