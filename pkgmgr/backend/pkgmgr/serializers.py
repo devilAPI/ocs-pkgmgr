@@ -220,6 +220,13 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("index refresh interval must be at least 1 hour")
         return value
 
+    def validate_quick_scan_max_age_hours(self, value):
+        if value is None or not 1 <= value <= 168:
+            raise serializers.ValidationError(
+                "quick scan age must be between 1 and 168 hours"
+            )
+        return value
+
     def validate_package_retention_days(self, value):
         if value is None or value < 1:
             raise serializers.ValidationError("package retention must be at least 1 day")
@@ -325,6 +332,8 @@ class PkgSettingsSerializer(serializers.ModelSerializer):
             "disabled_managers",
             "upgrade_blacklist",
             "last_index_refresh",
+            "quick_scan_enabled",
+            "quick_scan_max_age_hours",
         ]
 
 

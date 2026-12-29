@@ -94,6 +94,48 @@ winget maps exit 3010 / `0x8A150109`; flatpak and snap log a restart hint only.
 pkgmgr itself does not query CVE feeds — see
 [`cve-feasability.md`](cve-feasability.md).
 
+### Package data freshness (quick scan)
+
+Package rows arrive with an agent inventory, so their age is the age of the last
+inventory of that machine: the agent shows `last_scan` per provider, and a
+machine that is neither rebooted nor inventoried keeps yesterday's packages.
+OCS itself decides that rhythm — the agent runs at boot and then every
+`frequency` hours from its server-side configuration (core *agent config*,
+`Config name="agent"`), and a queued deployment can only execute on the next
+agent contact.
+
+Settings → **Package scan freshness** adds the cheaper path:
+
+- the native core schedule row `pkgmgrQuickScan` (hourly) assigns a small
+  deployment package (`PkgMgr quick scan [WIN]` / `[LIN]`) to every machine
+  whose newest `last_scan` is older than the configured age (1–168 h, default
+  6);
+- on that machine the package runs **only the collectors** — no hardware
+  inventory — and posts the rows to `POST /pkgmgr/scan/`;
+- the endpoint ingests them through the normal ingestion path, so installed
+  packages, pending upgrade counts and `last_scan` refresh exactly as after an
+  inventory.
+
+**Scan stale machines now** performs the same assignment immediately, without
+waiting for the hourly run. The packages need the collector bootstrap once
+(Settings → bootstrap, or `pkgmgr_setup --assign-to-group <id>`); the scan
+script is staged into the same directory.
+
+Tuning it: the scan package still waits for agent contact, so the real refresh
+interval is `min(quick scan age, agent frequency)`. Lower the core agent
+`frequency` when machines should report more often than the OCS default, and
+keep the package scan as the light path that does not re-run a full inventory.
+FreeBSD `pkg`, snappy `snap`, pacman and the rest are covered by the same
+script through the collector.
+
+Security model of the write endpoint (documented, not hidden): it is disabled
+unless the setting is on, authenticated with a per-install token that travels
+in the package's action command line (never in the script file), bound to a
+machine by agent serial/name, limited to 4 MiB / 5000 rows, rate-limited to one
+accepted scan per machine per 30 s, and it can only describe *packages* — it
+cannot create jobs, run commands or change settings. Turning the setting off
+closes the endpoint immediately.
+
 ### Microsoft Store source and its terms of acceptance
 
 The Windows collector inventories two winget sources: the community `winget`

@@ -264,6 +264,20 @@ class PkgSettings(models.Model):
     # mask, snap hold, pacman --ignore) for the duration of the action.
     upgrade_blacklist = models.JSONField(default=list, blank=True)
     last_index_refresh = models.DateTimeField(null=True, blank=True)
+    # --- quick package scan (no full inventory) ---------------------------
+    # Normally package rows arrive with an agent inventory, so their age is
+    # the age of the last inventory (boot plus the agent's own frequency).
+    # With quick_scan_enabled the native core Scheduler row
+    # "pkgmgrQuickScan" assigns a small package that runs only the collectors
+    # and POSTs to /pkgmgr/scan/ - no reboot and no full inventory needed.
+    # Off by default: it deploys a script and opens a token-authenticated
+    # write endpoint.
+    quick_scan_enabled = models.BooleanField(default=False)
+    # shared client secret, generated on first enable, never in the script
+    # file itself (it travels in the package's action command line)
+    quick_scan_token = models.CharField(max_length=64, blank=True, default="")
+    # assign a scan to machines whose newest last_scan is older than this
+    quick_scan_max_age_hours = models.IntegerField(default=6)
 
     def save(self, *args, **kwargs):
         self.pk = 1

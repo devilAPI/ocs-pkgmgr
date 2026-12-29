@@ -17,6 +17,8 @@ from .views import (
     PkgmgrProvidersView,
     PkgmgrRefreshIndexView,
     PkgmgrRepoRolloutView,
+    PkgmgrScanRunView,
+    PkgmgrScanView,
     PkgmgrSearchView,
 )
 
@@ -39,6 +41,8 @@ urlpatterns = [
     path("providers/", PkgmgrProvidersView.as_view(), name="pkgmgr-providers"),
     path("refresh_index/", PkgmgrRefreshIndexView.as_view(), name="winget-refresh-index"),
     path("search/", PkgmgrSearchView.as_view(), name="winget-search"),
+    path("scan/run/", PkgmgrScanRunView.as_view(), name="pkgmgr-scan-run"),
+    path("scan/", PkgmgrScanView.as_view(), name="pkgmgr-scan"),
     path("ingest/", PkgmgrIngestView.as_view(), name="winget-ingest"),
     path("prune/", PkgmgrPruneView.as_view(), name="winget-prune"),
     path("", include(router.urls)),

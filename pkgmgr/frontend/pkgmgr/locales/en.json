@@ -247,7 +247,13 @@
     "maintenance_automation_done": "Auto-upgrade run finished. {detail}",
     "state_status": "Status",
     "state_available": "Available",
-    "state_unavailable": "Not available"
+    "state_unavailable": "Not available",
+    "settings_quick_scan": "Package scan freshness",
+    "settings_quick_scan_enable": "Refresh package data without a full inventory",
+    "settings_quick_scan_age": "Scan machines whose data is older than (hours)",
+    "settings_quick_scan_hint": "The hourly OCS schedule assigns the quick scan package to those machines. They run only the package collectors and post the result to the server - no reboot and no full inventory needed.",
+    "settings_scan_now": "Scan stale machines now",
+    "settings_scan_now_result": "Assigned to {count} machine(s). The scan runs on their next agent contact."
   },
   "category.Package managers": "Package managers"
 }

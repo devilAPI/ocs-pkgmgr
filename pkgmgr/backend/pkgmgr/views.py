@@ -17,6 +17,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
 from rest_framework.pagination import LimitOffsetPagination
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -1322,3 +1323,133 @@ class PkgmgrPruneView(APIView):
             asset_ids = visible
         deleted = prune_stale(asset_ids=asset_ids)
         return Response({"deleted": deleted})
+
+
+class PkgmgrScanView(APIView):
+    """Token-authenticated write endpoint for the pkgmgr quick scan.
+
+    The packaged scan script runs the collectors on the client and posts the
+    rows here, so package data can refresh without a reboot and without a full
+    inventory.  Authentication is the shared scan token from Settings plus the
+    machine's own name/serial: an enrolled machine could forge rows for another
+    serial, which is accepted because a payload can only describe *packages*
+    (no commands, no jobs, no scheduling) and every request is bounded and
+    logged.  Disabled unless Settings -> quick scan is switched on.
+    """
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    MAX_BODY_BYTES = 4 * 1024 * 1024
+    MAX_ROWS = 5000
+    MIN_INTERVAL_SECONDS = 30
+
+    def post(self, request):
+        from django.core.cache import cache
+
+        from .quickscan import verify_scan_request
+
+        settings_obj = PkgSettings.load()
+        if not settings_obj.quick_scan_enabled:
+            return Response({"detail": "quick scan is disabled"}, status=403)
+        token = request.headers.get("X-PkgMgr-Scan-Token", "")
+        if not verify_scan_request(settings_obj, token):
+            logger.warning(
+                "pkgmgr scan: rejected request with an invalid scan token (from %s)",
+                request.META.get("REMOTE_ADDR", "?"),
+            )
+            return Response({"detail": "invalid scan token"}, status=403)
+
+        length = request.META.get("CONTENT_LENGTH") or 0
+        try:
+            length = int(length)
+        except (TypeError, ValueError):
+            length = 0
+        if length > self.MAX_BODY_BYTES:
+            return Response({"detail": "payload too large"}, status=413)
+
+        data = request.data
+        if not isinstance(data, dict):
+            return Response({"rows": ["payload must be an object"]}, status=400)
+        rows = data.get("rows")
+        if not isinstance(rows, list):
+            return Response({"rows": ["must be a list"]}, status=400)
+        if len(rows) > self.MAX_ROWS:
+            return Response({"rows": ["too many rows"]}, status=413)
+        if any(not isinstance(row, dict) for row in rows):
+            return Response({"rows": ["every row must be an object"]}, status=400)
+
+        name = str(data.get("name") or "").strip()[:64]
+        serial = str(data.get("serial") or "").strip()[:255]
+        if not name and not serial:
+            return Response({"name": ["name or serial is required"]}, status=400)
+
+        asset = None
+        if serial:
+            asset = InventoryBase.objects.filter(serial=serial).first()
+        if asset is None and name:
+            asset = InventoryBase.objects.filter(name=name).first()
+        if asset is None:
+            return Response({"detail": "unknown machine"}, status=404)
+
+        cache_key = f"pkgmgr-scan-{asset.pk}"
+        if cache.get(cache_key):
+            return Response({"detail": "scan already accepted just now"}, status=429)
+        cache.set(cache_key, 1, self.MIN_INTERVAL_SECONDS)
+
+        if not rows:
+            # An empty scan is not evidence that every provider is down.
+            return Response(
+                {"status": "ok", "asset": asset.pk, "rows": 0, "managers": []}
+            )
+
+        states = ingest_asset(asset, rows=rows, force=True)
+        managers = sorted({state.manager for state in states})
+        logger.info(
+            "pkgmgr scan: asset %s posted %s row(s) for %s",
+            asset.pk,
+            len(rows),
+            ", ".join(managers) or "no manager",
+        )
+        return Response(
+            {
+                "status": "ok",
+                "asset": asset.pk,
+                "rows": len(rows),
+                "managers": managers,
+                "pending_upgrades": sum(
+                    state.pending_upgrade_count or 0 for state in states
+                ),
+            }
+        )
+
+
+class PkgmgrScanRunView(APIView):
+    """Assign the quick scan now (Settings button / automation run)."""
+
+    permission_classes = [SettingsChangePermissions]
+    queryset = PkgSettings.objects.all()
+
+    def post(self, request):
+        from .quickscan import assign_scan, stale_asset_ids
+
+        settings_obj = PkgSettings.load()
+        visible = visible_asset_ids_for(request)
+        requested = request.data.get("asset_ids")
+        if requested is not None:
+            if not isinstance(requested, list) or any(
+                not isinstance(value, int) or isinstance(value, bool)
+                for value in requested
+            ):
+                return Response(
+                    {"asset_ids": ["must be a list of integers"]}, status=400
+                )
+            if visible is not None and set(requested) - set(visible):
+                return Response({"detail": "asset is outside your scope"}, status=403)
+            asset_ids = requested
+        else:
+            asset_ids = stale_asset_ids(settings_obj)
+            if visible is not None:
+                asset_ids = [pk for pk in asset_ids if pk in set(visible)]
+        summary = assign_scan(settings_obj, asset_ids=asset_ids)
+        return Response({"status": "ok", **summary})

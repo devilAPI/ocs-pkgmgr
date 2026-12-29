@@ -63,7 +63,13 @@ export async function createComponent(api) {
 					package_retention_days: 14,
 					disabled_managers: [],
 					upgrade_blacklist: [],
+					quick_scan_enabled: false,
+					quick_scan_max_age_hours: 6,
 				},
+				// quick scan: assign the lightweight scan now
+				scanning: false,
+				scanMsg: null,
+				scanOk: false,
 				// textarea buffer: one package id per line
 				blacklistText: "",
 			}
@@ -207,6 +213,8 @@ export async function createComponent(api) {
 						package_retention_days: this.settings.package_retention_days,
 						disabled_managers: this.settings.disabled_managers || [],
 						upgrade_blacklist: this.blacklistEntries(),
+						quick_scan_enabled: !!this.settings.quick_scan_enabled,
+						quick_scan_max_age_hours: this.settings.quick_scan_max_age_hours,
 					}
 					const res = await this.$api.generic.patch("/pkgmgr/settings/", payload)
 					// The settings PATCH returns the updated object on the
@@ -221,6 +229,26 @@ export async function createComponent(api) {
 					this.errored = true
 				} finally {
 					this.saving = false
+				}
+			},
+
+			// assign the lightweight package scan now (no full inventory):
+			// machines run only the collectors and post to /pkgmgr/scan/
+			async runScanNow() {
+				if (this.scanning) return
+				this.scanning = true
+				this.scanMsg = null
+				this.scanOk = false
+				try {
+					const res = await this.$api.generic.post("/pkgmgr/scan/run/", {})
+					this.scanOk = true
+					this.scanMsg = this.$t("pkgmgr.settings_scan_now_result", {
+						count: (res && res.assigned) || 0,
+					})
+				} catch (e) {
+					this.scanMsg = formatApiError(e)
+				} finally {
+					this.scanning = false
 				}
 			},
 
@@ -450,6 +478,45 @@ export async function createComponent(api) {
 									</div>
 								</div>
 								<div class="col-md-6">
+									<h6>{{ $t('pkgmgr.settings_quick_scan') }}</h6>
+									<div class="mb-2 form-check">
+										<input
+											id="quick-scan-enabled"
+											v-model="settings.quick_scan_enabled"
+											type="checkbox"
+											class="form-check-input"
+										/>
+										<label class="form-check-label" for="quick-scan-enabled">
+											{{ $t('pkgmgr.settings_quick_scan_enable') }}
+										</label>
+									</div>
+									<div class="mb-2">
+										<label class="form-label">{{ $t('pkgmgr.settings_quick_scan_age') }}</label>
+										<input
+											v-model.number="settings.quick_scan_max_age_hours"
+											type="number"
+											class="form-control"
+											min="1"
+											max="168"
+										/>
+										<div class="text-muted small">{{ $t('pkgmgr.settings_quick_scan_hint') }}</div>
+									</div>
+									<div class="mb-3">
+										<button
+											class="btn btn-outline-secondary btn-sm"
+											:disabled="scanning"
+											@click="runScanNow"
+										>
+											{{ $t('pkgmgr.settings_scan_now') }}
+										</button>
+										<div
+											v-if="scanMsg"
+											class="small mt-1"
+											:class="scanOk ? 'text-success' : 'text-danger'"
+										>
+											{{ scanMsg }}
+										</div>
+									</div>
 									<h6>{{ $t('pkgmgr.settings_blacklist') }}</h6>
 									<div class="mb-2">
 										<textarea

@@ -36,6 +36,11 @@ class PkgmgrConfig(AppConfig):
                 automation_task.INVENTORY_TASK_NAME,
                 automation_task.PkgmgrInventoryIngestTask,
             )
+            setattr(
+                core_tasks,
+                automation_task.QUICK_SCAN_TASK_NAME,
+                automation_task.PkgmgrQuickScanTask,
+            )
             logger.debug(
                 "pkgmgr tasks registered as %s and %s",
                 automation_task.TASK_NAME,

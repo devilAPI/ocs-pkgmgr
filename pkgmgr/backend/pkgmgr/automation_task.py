@@ -14,6 +14,7 @@ logger = logging.getLogger("extensions.pkgmgr")
 
 TASK_NAME = "pkgmgrAutoUpgrade"
 INVENTORY_TASK_NAME = "pkgmgrInventoryIngest"
+QUICK_SCAN_TASK_NAME = "pkgmgrQuickScan"
 CHUNK_SIZE = 500
 # A signed bigint key in the pkgmgr-owned automation namespace.
 AUTO_UPGRADE_LOCK_ID = 731942
@@ -21,7 +22,7 @@ AUTO_UPGRADE_LOCK_ID = 731942
 # Exact scheduler row names owned by this extension. install.sh calls the
 # helper below before removing the app so protected tasks cannot keep
 # importing a deleted extension; other extensions' rows are never matched.
-OWNED_SCHEDULER_NAMES = (TASK_NAME, INVENTORY_TASK_NAME)
+OWNED_SCHEDULER_NAMES = (TASK_NAME, INVENTORY_TASK_NAME, QUICK_SCAN_TASK_NAME)
 
 
 def disable_owned_scheduler_rows():
@@ -360,7 +361,29 @@ class PkgmgrInventoryIngestTask:
         return run_inventory_ingest()
 
 
-def _scheduler_defaults(settings, row, inventory=False):
+class PkgmgrQuickScanTask:
+    """Assign the lightweight package scan to machines with stale data."""
+
+    def execute(self):
+        from .quickscan import run_quick_scan
+
+        return run_quick_scan()
+
+
+def _scheduler_defaults(settings, row, inventory=False, quick_scan=False):
+    if quick_scan:
+        return {
+            "description": (
+                "PkgMgr: assign the lightweight package scan to machines whose "
+                "package data is older than the configured age"
+            ),
+            "active": bool(settings.quick_scan_enabled),
+            "recurrence": "hourly",
+            "hour": None,
+            "day_of_week": None,
+            "day_of_month": None,
+            "is_protected": False,
+        }
     if inventory:
         return {
             "description": "PkgMgr: hourly ingestion of changed inventory sections",
@@ -391,11 +414,17 @@ def sync_scheduler_row(settings=None):
     """Synchronize separate inventory and auto-upgrade Scheduler rows."""
 
     settings = settings or PkgSettings.load()
-    for name, inventory in ((INVENTORY_TASK_NAME, True), (TASK_NAME, False)):
+    for name, inventory, quick_scan in (
+        (INVENTORY_TASK_NAME, True, False),
+        (TASK_NAME, False, False),
+        (QUICK_SCAN_TASK_NAME, False, True),
+    ):
         row = Scheduler.objects.filter(name=name).first()
         Scheduler.objects.update_or_create(
             name=name,
-            defaults=_scheduler_defaults(settings, row, inventory=inventory),
+            defaults=_scheduler_defaults(
+                settings, row, inventory=inventory, quick_scan=quick_scan
+            ),
         )
 
 
@@ -405,10 +434,11 @@ def automation_status(request=None):
     settings = PkgSettings.load()
     rows = {
         row.name: row
-        for row in Scheduler.objects.filter(name__in=(TASK_NAME, INVENTORY_TASK_NAME))
+        for row in Scheduler.objects.filter(name__in=OWNED_SCHEDULER_NAMES)
     }
     scheduler = rows.get(TASK_NAME)
     inventory_scheduler = rows.get(INVENTORY_TASK_NAME)
+    quick_scan_scheduler = rows.get(QUICK_SCAN_TASK_NAME)
     last_jobs = PkgJob.objects.filter(automated=True).order_by("-created_at")
     if request is not None:
         from asset.inventory_base.scope import visible_asset_ids_for
@@ -437,6 +467,17 @@ def automation_status(request=None):
             "created_at": last_job.created_at,
             "targets": len(last_job.asset_ids or []),
             "summary": last_job.result_summary,
+        },
+        "quick_scan": {
+            "enabled": bool(settings.quick_scan_enabled),
+            "active": bool(quick_scan_scheduler and quick_scan_scheduler.active),
+            "recurrence": quick_scan_scheduler.recurrence
+            if quick_scan_scheduler
+            else None,
+            "max_age_hours": settings.quick_scan_max_age_hours,
+            "last_execution": quick_scan_scheduler.last_execution
+            if quick_scan_scheduler
+            else None,
         },
         "inventory_ingest": {
             "active": bool(inventory_scheduler and inventory_scheduler.active),

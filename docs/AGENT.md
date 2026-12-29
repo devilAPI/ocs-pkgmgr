@@ -241,3 +241,21 @@ deployment packages — no agent-side scheduled task is needed.
   locale-independent. The pacman AUR probe uses `yay -Si` (exact id);
   check-only `flatpak update` invocations are non-interactive and never
   read the caller's stdin.
+
+## Package freshness / quick scan
+
+- Package rows only arrive with an inventory, so `PkgMachineState.last_scan` is
+  as old as the last agent inventory (boot + core agent `frequency`). A queued
+  deployment cannot run before the next agent contact — never promise otherwise.
+- `quickscan.py` owns the light path: `ensure_scan_packages()` (one package per
+  OS with a STORE + EXEC action, token on the command line),
+  `stale_asset_ids()`, `assign_scan()`, `run_quick_scan()`.
+- Scheduler row `pkgmgrQuickScan` (hourly, active only when the setting is on)
+  is registered in `apps.py` + `automation_task.py` like the other two rows.
+- `POST /pkgmgr/scan/` (token auth, `AllowAny`) and `POST /pkgmgr/scan/run/`
+  (settings permission) are the only new entry points; both precede the router
+  include in `urls.py`.
+- Client scripts: `scripts/win/pkgmgr-scan.ps1`, `scripts/linux/pkgmgr-scan.sh`
+  — they read the server URL from the agent config, run the collector, post,
+  and always print one summary line (the deployment engine treats an empty
+  output as an error).

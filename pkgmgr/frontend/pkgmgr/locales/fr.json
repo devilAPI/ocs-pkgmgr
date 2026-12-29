@@ -247,7 +247,13 @@
     "maintenance_automation_done": "Exécution de la mise à niveau terminée. {detail}",
     "state_status": "État",
     "state_available": "Disponible",
-    "state_unavailable": "Non disponible"
+    "state_unavailable": "Non disponible",
+    "settings_quick_scan": "Fraîcheur des données de paquets",
+    "settings_quick_scan_enable": "Rafraîchir les données de paquets sans inventaire complet",
+    "settings_quick_scan_age": "Scanner les machines dont les données datent de plus de (heures)",
+    "settings_quick_scan_hint": "La planification OCS horaire affecte le paquet de scan rapide à ces machines. Elles n'exécutent que les collecteurs de paquets et envoient le résultat au serveur — sans redémarrage ni inventaire complet.",
+    "settings_scan_now": "Scanner maintenant les machines obsolètes",
+    "settings_scan_now_result": "Affecté à {count} machine(s). Le scan s'exécute au prochain contact de l'agent."
   },
   "category.Package managers": "Gestionnaires de paquets"
 }
