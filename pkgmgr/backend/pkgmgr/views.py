@@ -710,6 +710,72 @@ class PkgmgrRefreshIndexView(APIView):
         return Response(payload, status=200 if winget_ok and brew_ok else 502)
 
 
+def _truthy_flag(raw):
+    """Parse an optional boolean body flag; ``None`` means "invalid"."""
+
+    if isinstance(raw, bool):
+        return raw
+    if raw in (0, "0", "false"):
+        return False
+    if raw in (1, "1", "true"):
+        return True
+    return None
+
+
+class PkgmgrRepoIndexRefreshView(APIView):
+    """Rebuild the searchable indexes of custom repositories.
+
+    Never raises for a single broken repository: every repository reports its
+    own ``ok``/``status``/``message`` row, so one dead mirror cannot turn the
+    whole action into an error.
+    """
+
+    permission_classes = [SettingsChangePermissions]
+    queryset = PkgRepository.objects.all()
+
+    def post(self, request):
+        from .repoindex import refresh_repository_indices, refresh_summary
+
+        data = request.data if isinstance(request.data, dict) else {}
+        raw_ids = data.get("repo_ids")
+        if raw_ids is None:
+            repo_ids = None
+        else:
+            if not isinstance(raw_ids, list) or any(
+                not isinstance(value, int) or isinstance(value, bool)
+                for value in raw_ids
+            ):
+                return Response({"repo_ids": ["must be a list of integers"]}, status=400)
+            repo_ids = raw_ids
+        force = _truthy_flag(data.get("force", False))
+        if force is None:
+            return Response({"force": ["must be a boolean"]}, status=400)
+        if repo_ids is not None:
+            known = set(
+                PkgRepository.objects.filter(id__in=repo_ids).values_list(
+                    "id", flat=True
+                )
+            )
+            unknown = sorted(set(repo_ids) - known)
+            if unknown:
+                return Response({"repo_ids": ["unknown ids", unknown]}, status=400)
+        try:
+            results = refresh_repository_indices(repo_ids=repo_ids, force=force)
+        except Exception as exc:  # pragma: no cover - defensive envelope
+            logger.exception("pkgmgr: repository index refresh failed")
+            return Response(
+                {"detail": _failure_detail("repository index refresh failed", exc)},
+                status=500,
+            )
+        summary = refresh_summary(results)
+        summary["force"] = force
+        succeeded = summary["refreshed"] + summary["recent"] + summary["skipped"]
+        # Honest status: a run where every repository failed is a failure,
+        # a partial run stays 200 with the failed rows in the body.
+        status = 200 if succeeded or not summary["failed"] else 502
+        return Response(summary, status=status)
+
+
 class PkgRepositoryViewSet(viewsets.ModelViewSet):
     permission_classes = [DefaultModelPermissions]
     serializer_class = PkgRepositorySerializer
@@ -1254,6 +1320,42 @@ def _load_index(path_str, mtime):
         return None
 
 
+SEARCH_RESULT_LIMIT = 50
+
+
+def _repository_search_data(manager, query):
+    """Cached repository index hits and per-repository status; never raises.
+
+    A broken repository index must not be able to break Search & deploy, so
+    every failure of this helper degrades to "no repository hits" plus a
+    logged exception.
+    """
+    from .repoindex import repository_statuses_for, search_repository_entries
+
+    try:
+        if not query:
+            return [], repository_statuses_for(manager)
+        return search_repository_entries(
+            manager, query, limit=SEARCH_RESULT_LIMIT
+        )
+    except Exception:
+        logger.exception("pkgmgr: repository index search failed for %s", manager)
+        return [], []
+
+
+def _merge_repository_hits(results, seen, repo_entries, limit=SEARCH_RESULT_LIMIT):
+    """Append repository hits, deduped by package identifier, bounded by limit."""
+    for entry in repo_entries:
+        if len(results) >= limit:
+            break
+        identifier = str(entry.get("PackageIdentifier") or "")
+        if not identifier or identifier in seen:
+            continue
+        seen.add(identifier)
+        results.append(entry)
+    return results
+
+
 class PkgmgrSearchView(APIView):
     permission_classes = [DefaultModelPermissions]
     queryset = PkgPackage.objects.all()
@@ -1267,21 +1369,31 @@ class PkgmgrSearchView(APIView):
         disabled = set(PkgSettings.load().disabled_managers or [])
         if manager in disabled:
             return Response({"manager": ["provider is disabled"]}, status=400)
+        repo_entries, repo_statuses = _repository_search_data(manager, query)
         if manager in ("", "winget"):
             index_path = winget_index_path()
-            if not index_path.exists():
-                return Response({"results": [], "index_available": False})
-            index = _load_index(str(index_path), index_path.stat().st_mtime)
-            if index is None:
-                return Response({"results": [], "index_available": False})
-            results = [
-                entry
-                for entry in index
-                if query in entry.get("PackageIdentifier", "").lower()
-                or query in entry.get("Name", "").lower()
-                or query in entry.get("Publisher", "").lower()
-            ][:50]
-            return Response({"results": results, "index_available": True})
+            results = []
+            index_available = index_path.exists()
+            if index_available:
+                index = _load_index(str(index_path), index_path.stat().st_mtime)
+                index_available = index is not None
+                if index is not None:
+                    results = [
+                        entry
+                        for entry in index
+                        if query in entry.get("PackageIdentifier", "").lower()
+                        or query in entry.get("Name", "").lower()
+                        or query in entry.get("Publisher", "").lower()
+                    ][:SEARCH_RESULT_LIMIT]
+            seen = {entry.get("PackageIdentifier") for entry in results}
+            _merge_repository_hits(results, seen, repo_entries)
+            return Response(
+                {
+                    "results": results[:SEARCH_RESULT_LIMIT],
+                    "index_available": index_available,
+                    "repositories": repo_statuses,
+                }
+            )
         if manager not in MANAGER_ORDER:
             return Response({"manager": [f"must be one of {', '.join(MANAGER_ORDER)}"]}, status=400)
         catalog = PkgPackage.objects.filter(manager=manager)
@@ -1298,16 +1410,22 @@ class PkgmgrSearchView(APIView):
                 "Version": "",
                 "Publisher": package.publisher,
             }
-            for package in catalog.order_by("package_id")[:50]
+            for package in catalog.order_by("package_id")[:SEARCH_RESULT_LIMIT]
         ]
+        seen = {entry["PackageIdentifier"] for entry in results}
+        # The operator's own repositories come before the generic upstream
+        # catalogs: a package that only exists there is exactly what they are
+        # looking for, and it keeps the 50-result cap honest.
+        _merge_repository_hits(results, seen, repo_entries)
         upstream = []
         if len(query) >= 2 and manager != "brew":
             try:
                 upstream = cached_upstream_search(manager, query)
             except Exception:
                 logger.exception("pkgmgr: cached upstream search failed")
-        seen = {entry["PackageIdentifier"] for entry in results}
         for entry in upstream:
+            if len(results) >= SEARCH_RESULT_LIMIT:
+                break
             if entry["PackageIdentifier"] in seen:
                 continue
             results.append(entry)
@@ -1319,7 +1437,7 @@ class PkgmgrSearchView(APIView):
             if brew_available:
                 brew_index = _load_index(str(brew_path), brew_path.stat().st_mtime)
                 for entry in brew_index or []:
-                    if len(results) >= 60:
+                    if len(results) >= SEARCH_RESULT_LIMIT:
                         break
                     pid = entry.get("PackageIdentifier", "")
                     if not pid or pid in seen:
@@ -1332,23 +1450,12 @@ class PkgmgrSearchView(APIView):
                         continue
                     results.append(entry)
                     seen.add(pid)
-        repos = PkgRepository.objects.filter(manager=manager, enabled=True)
-        if query:
-            repos = repos.filter(Q(name__icontains=query) | Q(url__icontains=query))
-        repo_results = [
-            {
-                "PackageIdentifier": repo.name,
-                "Name": repo.name,
-                "Version": repo.manager,
-                "Publisher": "pkgmgr-repository",
-                "URL": repo.url,
-                "Repository": repo.id,
-            }
-            for repo in repos.order_by("name")[:10]
-        ]
         payload = {
-            "results": (repo_results + results)[:60],
+            "results": results[:SEARCH_RESULT_LIMIT],
             "index_available": True,
+            # Per-repository state so the console can explain a repository
+            # whose packages are not searchable (and never a silent hole).
+            "repositories": repo_statuses,
         }
         if manager == "brew":
             payload["brew_index_available"] = brew_available

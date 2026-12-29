@@ -15,6 +15,7 @@ from .models import (
     PkgRepository,
     PkgSettings,
 )
+from .repoindex import repository_index_status
 from .validation import (
     SAFE_TOKEN_RE,
     is_safe_process_name,
@@ -379,6 +380,11 @@ class DeploymentResultSerializer(serializers.ModelSerializer):
 
 
 class PkgRepositorySerializer(serializers.ModelSerializer):
+    # read-only view of the repository's searchable index (Search & deploy):
+    # searchable/reason/indexed/entry_count/stale, computed from the cached
+    # index metadata so the Repositories tab never shows a silent hole.
+    repository_index = serializers.SerializerMethodField()
+
     # definition fields reach clients verbatim (apt sources lines, winget
     # --arg, flatpak args). The register scripts reject control characters,
     # but the server must be the authoritative layer: no control characters
@@ -401,7 +407,29 @@ class PkgRepositorySerializer(serializers.ModelSerializer):
             "last_rollout",
             "created_at",
             "updated_at",
+            "repository_index",
         ]
+
+    def get_repository_index(self, obj):
+        try:
+            return repository_index_status(obj)
+        except Exception:  # pragma: no cover - never break the repository list
+            return {
+                "id": getattr(obj, "id", None),
+                "name": getattr(obj, "name", ""),
+                "manager": getattr(obj, "manager", ""),
+                "enabled": bool(getattr(obj, "enabled", False)),
+                "searchable": False,
+                "reason": "repository index status unavailable",
+                "indexed": False,
+                "entry_count": 0,
+                "generated_at": None,
+                "stale": False,
+                "truncated": False,
+                "source": None,
+                "last_error": "",
+                "last_attempt": None,
+            }
 
     def validate_name(self, value):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", value or ""):

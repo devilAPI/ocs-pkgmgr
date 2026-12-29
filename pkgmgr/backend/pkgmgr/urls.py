@@ -16,6 +16,7 @@ from .views import (
     PkgmgrPruneView,
     PkgmgrProvidersView,
     PkgmgrRefreshIndexView,
+    PkgmgrRepoIndexRefreshView,
     PkgmgrRepoRolloutView,
     PkgmgrScanRunView,
     PkgmgrScanView,
@@ -33,6 +34,12 @@ router.register(r"repositories", PkgRepositoryViewSet, basename="pkgrepository")
 # dashboard/automation/action endpoints.
 urlpatterns = [
     path("repositories/rollout/", PkgmgrRepoRolloutView.as_view(), name="winget-repo-rollout"),
+    # rebuild the searchable indexes of custom repositories (Search & deploy)
+    path(
+        "repositories/refresh/",
+        PkgmgrRepoIndexRefreshView.as_view(),
+        name="pkgmgr-repo-index-refresh",
+    ),
     path("settings/", PkgSettingsView.as_view(), name="winget-settings"),
     path("automation/run/", PkgmgrAutomationRunView.as_view(), name="winget-automation-run"),
     path("automation/", PkgmgrAutomationView.as_view(), name="pkgmgr-automation"),
