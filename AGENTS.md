@@ -2,7 +2,9 @@
 
 This repo contains **one** OCS Inventory v3 extension: `pkgmgr/`
 (Django backend + Vue frontend), providing multi-provider package management:
-winget / apt / pacman+yay / flatpak / snap (stable), dnf / pkg / brew (beta).
+winget + choco / apt + apk / pacman+yay / flatpak / snap / nix / dnf / pkg /
+brew — every provider is supported (dnf, pkg and brew left beta; choco, apk and
+nix are new).
 Never modify OCS core — everything is extension code.
 
 **A second agent works on a DIFFERENT extension (windows-update) in its own

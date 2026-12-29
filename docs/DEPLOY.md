@@ -131,8 +131,8 @@ tar.xz + `install-linux.sh`, all provider collector/runner scripts,
 `README-ROLLOUT.md`. Every downloaded archive is verified against the
 publisher digest from the GitHub release API before any installer script
 is generated; both generated installers re-verify before changing
-anything on the target. macOS gets provider scripts only (brew, beta,
-untested): no macOS agent archive is bundled — deliberately, even though
+anything on the target. macOS gets provider scripts only (brew, not yet
+verified on real hardware): no macOS agent archive is bundled — deliberately, even though
 upstream publishes a macOS agent asset; install the agent manually on
 macOS.
 

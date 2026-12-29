@@ -7,18 +7,24 @@ extension, multiple **providers**:
 | Provider | OS | Status | Runner |
 |---|---|---|---|
 | winget | Windows | stable | PowerShell (`winget-collector.ps1` / `winget-runner.ps1`, combined by the `pkgmgr-collector.ps1` wrapper) |
+| choco | Windows | stable | PowerShell (`choco-collector.ps1`, actions through `winget-runner.ps1 -Manager choco`, both combined by the `pkgmgr-collector.ps1` wrapper) |
 | apt | Debian/Ubuntu | stable | bash (`collector.sh` / `runner.sh`) |
+| apk | Alpine | stable | bash (`collector.sh` / `runner.sh`) |
 | pacman + yay | Arch | stable | bash (`collector.sh` / `runner.sh`) |
 | flatpak | Linux | stable | bash (`collector.sh` / `runner.sh`) |
 | snap | Linux | stable | bash (`collector.sh` / `runner.sh`) |
-| dnf | Fedora/RHEL | beta | bash (`collector.sh` / `runner.sh`) |
-| pkg | FreeBSD | beta | bash (`collector.sh` / `runner.sh`) |
-| brew (formulae + casks) | Linux, macOS, Windows (WSL2) | beta | bash (`collector.sh`/`runner.sh` on Linux, `brew-collector.sh`/`brew-runner.sh` on macOS), PowerShell (`brew-collector.ps1`/`brew-runner.ps1` on Windows through WSL2) |
+| nix | Linux, macOS | stable | bash (`collector.sh` / `runner.sh`) |
+| dnf | Fedora/RHEL | stable | bash (`collector.sh` / `runner.sh`) |
+| pkg | FreeBSD | stable | bash (`collector.sh` / `runner.sh`) |
+| brew (formulae + casks) | Linux, macOS, Windows (WSL2) | stable | bash (`collector.sh`/`runner.sh` on Linux, `brew-collector.sh`/`brew-runner.sh` on macOS), PowerShell (`brew-collector.ps1`/`brew-runner.ps1` on Windows through WSL2) |
 
-Status: winget / apt / pacman / flatpak / snap are stable; dnf / pkg are
-beta; brew is beta on Linux, macOS and Windows (through WSL2). **Real
-WSL/brew, macOS and FreeBSD machines remain untested** — those providers
-are covered by fixture-based tests only.
+Status: every provider above is supported — dnf, pkg and brew graduated from
+beta with this release; choco, apk and nix are new. **Real FreeBSD `pkg` and
+real macOS `brew` machines remain untested**, Chocolatey has only been
+verified against CLI shims (no Windows host with a real install), and apk/nix
+are verified against fixtures for their documented CLI output. Those providers
+are covered by fixture-based tests instead of live machines; Debian apt is
+live-tested end-to-end.
 
 Self-contained extension: Django `backend/` app + Vue `frontend/` module.
 **No core file is modified.** All providers share the same jobs, Schedule
@@ -33,9 +39,10 @@ rollout and Settings.
   `PkgMgr WIN` (all Windows templates — the combined `pkgmgr-collector.ps1`
   wrapper invokes both `winget-collector.ps1` and the WSL2
   `brew-collector.ps1`; a failed provider never suppresses the other's
-  rows), `PkgMgr LIN` (Debian- and RHEL-based Linux templates — the
-  collector auto-detects apt, pacman, flatpak, snap, dnf, pkg and brew on
-  the machine), `PkgMgr MAC` (macOS / brew).
+  rows: winget, Chocolatey and WSL2 brew), `PkgMgr LIN` (Debian-,
+  RHEL- and Alpine-based Linux templates — the collector auto-detects apt,
+  apk, pacman, flatpak, snap, nix, dnf, pkg and brew on the machine),
+  `PkgMgr MAC` (macOS / brew).
   The Dart agent runs them at every inventory — no agent fork needed.
 - **Deployment** — install any package id to a machine, a tag (asset
   group), or a union of multiple tags, through the v3 **deployment
@@ -176,10 +183,57 @@ per-tag restriction layer.
   scan, never an error).
 - **flatpak / snap** — system-wide remotes/installs only (`--system` /
   non-classic snap); user-scoped installations are not inventoried.
-- **dnf (beta)** — Fedora/RHEL/Alma/Rocky; `dnf list installed` +
+- **choco (Windows)** — Chocolatey. `choco list -r --no-color` for the
+  installed set, `choco outdated -r --no-color` for pending upgrades. A
+  Chocolatey-pinned package is reported as **not upgradable** with an
+  explaining per-row `error` (Chocolatey itself skips pinned packages in
+  `choco upgrade all`), never with an invented version and never as a
+  provider-wide error. Discovery probes `choco --version`, so the
+  half-installed stub in `C:\ProgramData\chocolatey\bin` reports
+  `manager_available=false` instead of breaking the scan. Inventory reads
+  need no elevation; an action needs it (the agent runs as SYSTEM). Actions:
+  `choco install <id> -y --no-progress`, `choco upgrade <id> -y
+  --no-progress`, `choco upgrade all -y --no-progress` (the UpgradeAll
+  blacklist is applied with `choco pin`, released afterwards, and a pin that
+  cannot be applied refuses the upgrade), `choco uninstall <id> -y`.
+  Exit 3010/1641, or output that states a reboot is required, yields the
+  shared `REBOOT-REQUIRED` marker; every other non-zero code is a reported
+  failure. Real Chocolatey on a Windows host is not available on the test
+  rig — the CLI contract is covered by `tests/test-pkgmgr-win-choco.ps1`
+  with a fake `choco.exe`.
+- **apk (Alpine)** — `apk info -v` (or `apk list --installed`, apk-tools
+  >= 2.11) for installed packages and `apk version -l '<'` for pending
+  upgrades against the **existing** `/var/cache/apk` index. The collector
+  never runs `apk update` (that writes the system cache and can need root),
+  so a missing or stale index is reported in `manager_error` instead of a
+  silent "everything is up to date". apk has no machine/user scope
+  distinction: `scope` stays empty. Actions: `apk add --no-interactive
+  --no-progress`, upgrade via `apk add --upgrade`, UpgradeAll via `apk
+  upgrade --available`, uninstall via `apk del`, reinstall via `apk fix`.
+  apk has no per-package exclusion flag, so the UpgradeAll blacklist is
+  honoured by upgrading exactly the non-blacklisted ids one by one and
+  refusing when nothing can be excluded safely. `nix`-style versions with a
+  `-r0` release suffix are compared correctly.
+- **nix (Linux, macOS)** — both CLI families: **flakes/profiles**
+  (`nix profile list --json`, `nix profile install/upgrade/remove`) and
+  **classic** (`nix-env -q`, `nix-env -iA`, `nix-env -u`, `nix-env -e`,
+  with `nix-env --compare-versions` for version ordering). The sub-mode is
+  detected at runtime; a `nix-env`-only machine keeps working. Installed
+  versions come from the profile/store path; the *available* version is only
+  known when nix's own dry run works (`nix profile upgrade --all --dry-run`,
+  `nix profile upgrade '.*' --dry-run`, `nix-env -u --dry-run`). When it does
+  not, rows stay `is_upgradable=false` with an explaining `manager_error`
+  instead of an invented version. Nothing here needs root: the collector and
+  runner use the invoking account's profile (`~/.nix-profile`) plus
+  `/nix/var/nix/profiles/default` (override with
+  `OCS_PKGMGR_NIX_PROFILE`). A machine without nix reports
+  `manager_available=false`. Repositories/channels are out of scope for nix,
+  and there is no upstream search (nix has no stable public query API —
+  `nix search` requires the local registry/network and is not used).
+- **dnf** — Fedora/RHEL/Alma/Rocky; `dnf list installed` +
   `dnf check-update`.
-- **pkg (beta)** — FreeBSD `pkg` with `pkg audit -F` for pending updates.
-- **brew (beta, Linux, macOS + Windows/WSL2)** — brew refuses to run as root: collector
+- **pkg** — FreeBSD `pkg` with `pkg audit -F` for pending updates.
+- **brew (Linux, macOS + Windows/WSL2)** — brew refuses to run as root: collector
   and runner delegate to a non-root user (`OCS_PKGMGR_BREW_USER`, else the
   owner of the brew binary; `sudo -u` on macOS, `runuser` on Linux). On
   **Linux (Linuxbrew)** the regular `PkgMgr LIN` section collects it
@@ -190,13 +244,13 @@ per-tag restriction layer.
   `UpgradeAll` runs `brew update` (non-fatal) + `brew upgrade --greedy`.
   A machine without brew or without a usable non-root user reports
   `pm_available=false` with the reason — inventory is unaffected.
-  On **Windows** brew runs inside the user's WSL2 distro (beta): the
+  On **Windows** brew runs inside the user's WSL2 distro: the
   combined `PkgMgr WIN` collector includes brew rows, and `manager=brew`
   explicitly selects `brew-runner.ps1` — Windows jobs without an explicit
   manager remain winget-only (there is no combined runner). WSL distros
   are per-user: inventory/deployment must run in the Windows user's
   context, because SYSTEM may not access the user's distro. Real WSL/brew
-  machines remain untested.
+  machines remain untested (fixtures only).
 - **Repository / origin reporting (`source`)** — the Linux collector sets
   `source` to the package's true origin where the manager exposes it
   cheaply (one extra invocation per scan, never per package): pacman rows
@@ -233,7 +287,7 @@ deploy time, never stored in the bundle), `SHA256SUMS` +
 `README-ROLLOUT.md`. Downloads are verified against the publisher digest
 from the GitHub release API; local archives (`--msi` / `--linux-archive`)
 need a sibling `.sha256` or an explicit `--*-sha256` digest. macOS gets
-provider scripts only (brew, beta, untested): the bundle deliberately
+provider scripts only (brew, untested on real hardware): the bundle deliberately
 includes no macOS agent archive and no Ansible playbook, even though
 upstream publishes a macOS agent asset — install the agent manually on
 macOS.
@@ -273,18 +327,21 @@ not reuse the v2 plugin's agent scripts.
   catalog plus a live upstream source — packages.debian.org **binary**
   packages (apt, not sources.debian.org source packages), AUR RPC
   (pacman), Flathub (flatpak), Snap Store (snap), src.fedoraproject.org
-  (dnf, beta), FreeBSD ports (pkg, beta) — and brew uses a cached
-  formulae.brew.sh index. Upstream results are cached in PostgreSQL
+  (dnf), FreeBSD ports (pkg), the Chocolatey OData feed (choco) — brew uses a cached
+  formulae.brew.sh index. apk and nix have no upstream search (no stable
+  public query API), so their Search & deploy results come from the ingested
+  catalog only. Upstream results are cached in PostgreSQL
   (shared across all workers, short TTL) and the per-user search throttle
   is DB-backed too; concurrent cache misses can still duplicate upstream
   I/O.
-- FreeBSD, macOS and real WSL/brew machines have not been live-tested —
-  no such machine is available on the test rig. They are covered by
-  fixture-based tests with fake managers (`tests/test-pkgmgr-linux.sh`
-  including Linuxbrew fixtures, `tests/test-pkgmgr-macos.sh`,
-  `tests/test-pkgmgr-win-brew.ps1` with a fake `wsl.exe`); treat them as
-  beta. Linux is live-tested on Debian (apt end-to-end including
-  an upgrade_all job).
+- FreeBSD, macOS, real WSL/brew and real Chocolatey machines have not been
+  live-tested — no such machine is available on the test rig. They are
+  covered by fixture-based tests with fake managers
+  (`tests/test-pkgmgr-linux.sh` including Linuxbrew, apk and nix fixtures,
+  `tests/test-pkgmgr-macos.sh`, `tests/test-pkgmgr-win-brew.ps1` with a fake
+  `wsl.exe`, `tests/test-pkgmgr-win-choco.ps1` with a fake `choco.exe`).
+  apk and nix are likewise fixture-only (no Alpine host, no NixOS host).
+  Debian apt is live-tested end-to-end, including an upgrade_all job.
 
 ## Failsafes
 

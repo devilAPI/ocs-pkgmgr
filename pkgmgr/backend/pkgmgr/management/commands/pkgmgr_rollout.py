@@ -10,15 +10,16 @@ Bundle contents (what is actually generated - no more, no less):
   never risks the official installer's automatic uninstall, provider-script
   staging, silent agent install WITH `--service`, initial inventory check
   that fails loudly)
-- all provider scripts under `stage/` (win / linux / macos-brew beta)
+- all provider scripts under `stage/` (win: winget + choco + brew, linux:
+  apt/apk/pacman/flatpak/snap/nix/dnf/pkg/brew, macos: brew)
 - `stage-linux.sh`, `SHA256SUMS`, `MANIFEST.json`, `README-ROLLOUT.md`
 - optional `ca.pem` (--certificate) staged to a persistent root-owned path
   and passed to the agent installer (--certificate on Linux, OCS_CERTIFICATE
   on Windows); certificate validation is never bypassed
 
 NOT generated (documented as such): a macOS agent archive and an Ansible
-playbook. The macOS brew provider scripts are staged as beta/untested
-only. FreeBSD/macOS agents have never been live-tested.
+playbook. The macOS brew provider scripts are staged as untested-on-real-
+hardware only. FreeBSD/macOS agents have never been live-tested.
 
     python manage.py pkgmgr_rollout --url https://ocs.example.com \
         --username agent-svc [--password-env OCS_AGENT_PW] [--tag TAG] \
@@ -121,7 +122,7 @@ Agent:   OCS Inventory Agent {agent_version}
 |---|---|
 {asset_rows}| `SHA256SUMS` | SHA256 of every archive in this bundle (bundle integrity) |
 | `MANIFEST.json` | Per-archive sha256, size and VERIFICATION STATUS |
-| `stage/` | Provider scripts: `win/` (winget), `linux/` (apt, pacman/yay, flatpak, snap, dnf, pkg), `macos/` (brew - beta, untested) |
+| `stage/` | Provider scripts: `win/` (winget, choco, brew over WSL2), `linux/` (apt, apk, pacman/yay, flatpak, snap, nix, dnf, pkg, brew), `macos/` (brew - not verified on real hardware) |
 | `stage-linux.sh` | Stages the Linux collector + runner into `/usr/local/lib/ocs-pkgmgr/` |
 | `install-linux.sh` | One-shot Linux install (only when a Linux archive is bundled) |
 {windows_row}| `README-ROLLOUT.md` | This file |
@@ -164,12 +165,12 @@ deployment time, never bundled){tag_doc_ps}{mode_doc}. Exit code 3010
 (reboot required) is treated as success-with-warning. An initial inventory
 run follows and fails loudly.
 {cert_note_win}
-## macOS (brew provider - beta, untested)
+## macOS (brew provider - not verified on real hardware)
 
 Only the provider scripts are staged (`stage/macos/*.sh` into
 `/usr/local/lib/ocs-pkgmgr/`). NO macOS agent archive is bundled and the
 macOS agent has never been live-tested - install the agent manually from
-the official release and treat this provider as beta.
+the official release; the brew provider is covered by fixture tests only.
 
 ## Security notes
 

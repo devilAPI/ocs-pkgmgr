@@ -17,9 +17,12 @@ OS templates (it never creates templates of its own):
 | `PkgMgr MAC` | macOS (MAC) | `/bin/bash /usr/local/lib/ocs-pkgmgr/brew-collector.sh` |
 
 The WIN section invokes `pkgmgr-collector.ps1`, a wrapper that combines
-`winget-collector.ps1` and `brew-collector.ps1` (Homebrew on WSL2): it runs
-both as separate bounded processes and emits one combined JSON array — a
-failed provider never suppresses the other provider's rows.
+`winget-collector.ps1`, `choco-collector.ps1` (Chocolatey) and
+`brew-collector.ps1` (Homebrew on WSL2) in that order: it runs them as
+separate bounded processes and emits one combined JSON array — a failed or
+not-yet-staged provider never suppresses the other providers' rows.
+`PkgMgr LIN` covers apt, apk, pacman/yay, flatpak, snap, nix, dnf, pkg and
+brew (Linuxbrew); `PkgMgr MAC` covers macOS brew.
 
 Each collector emits one JSON row per installed/upgradeable package plus
 machine-level state, mapped to template fields `PACKAGE_ID`, `NAME`,
@@ -74,9 +77,10 @@ python manage.py pkgmgr_setup --assign-to-group <asset_group_id>
 ```
 
 This creates one deployment package per OS assigned to the chosen asset
-group. The WIN bootstrap stages **both collectors** (`winget-collector.ps1`,
-`brew-collector.ps1`), **both runners** (`winget-runner.ps1`,
-`brew-runner.ps1`) **and the wrapper** (`pkgmgr-collector.ps1`) into
+group. The WIN bootstrap stages **every collector** (`winget-collector.ps1`,
+`choco-collector.ps1`, `brew-collector.ps1`), **both runners**
+(`winget-runner.ps1` — it also runs `-Manager choco` — and `brew-runner.ps1`)
+**and the wrapper** (`pkgmgr-collector.ps1`) into
 `C:\ProgramData\OCSInventory\pkgmgr\`; LIN stages `collector.sh` +
 `runner.sh`, MAC stages `brew-collector.sh` + `brew-runner.sh` into
 `/usr/local/lib/ocs-pkgmgr/`. Alternatively ship the scripts through any
@@ -161,18 +165,24 @@ duration of that action only, and released afterwards (also on failure):
 | provider | mechanism | released with |
 | --- | --- | --- |
 | winget | `winget pin add --id <id> --blocking` | `winget pin remove` |
+| choco | `choco pin add -n=<id>` | `choco pin remove -n=<id>` |
 | apt | `apt-mark hold <id>` | `apt-mark unhold` |
 | flatpak | `flatpak mask <id>` | `flatpak unmask` |
 | snap | `snap refresh --hold=<id>` | `snap refresh --unhold=<id>` |
 | dnf | `dnf versionlock add <id>` | `dnf versionlock delete` |
 | brew | `brew pin <id>` (formulae) | `brew unpin` |
 | pacman | `--ignore <ids>` on the upgrade line | nothing to release |
+| apk | no exclusion flag: the runner upgrades the non-blacklisted ids one by one (`apk add --upgrade`) | nothing to release |
+| nix | no exclusion flag: the runner upgrades the non-blacklisted names one by one (`nix profile upgrade <name>` / `nix-env -u <name>`) | nothing to release |
 
 A lock an operator already set is never touched, and a package is only
 locked when that provider actually has it installed. Where a provider offers
 no usable exclusion — FreeBSD `pkg`, `dnf` without the versionlock plugin, a
 `brew` cask — the runner refuses that provider's upgrade with a precise
-message instead of upgrading a blacklisted package. An unreadable policy file
+message instead of upgrading a blacklisted package. apk and nix have no
+exclusion mechanism at all, so their UpgradeAll path enumerates the installed,
+non-blacklisted packages and upgrades exactly those (a blacklisted id is never
+passed to the upgrade command). An unreadable policy file
 fails the action closed.
 
 ## Scheduling

@@ -5,9 +5,9 @@
 <p align="center">
   <strong>One extension, every package manager.</strong><br>
   Inventory, deploy, update and automate software across a mixed-OS fleet
-  from the native OCS v3 console — winget on Windows, apt / pacman / yay /
-  flatpak / snap / dnf / pkg on Linux and FreeBSD, Homebrew on Linux,
-  macOS and Windows (through WSL2).
+  from the native OCS v3 console — winget and Chocolatey on Windows, apt /
+  apk / pacman / yay / flatpak / snap / nix / dnf on Linux, FreeBSD `pkg` on
+  BSD, Homebrew and nix on Linux, macOS and Windows (through WSL2).
 </p>
 
 <p align="center">
@@ -41,31 +41,34 @@
 | Provider | OS | Status | Search source |
 |---|---|---|---|
 | winget | Windows | stable | cached community index |
+| choco | Windows | stable | community.chocolatey.org OData feed |
 | apt | Debian / Ubuntu | stable | packages.debian.org (binary packages) |
+| apk | Alpine | stable | — (no public search API) |
 | pacman + yay | Arch | stable | AUR RPC |
 | flatpak | Linux | stable | Flathub |
 | snap | Linux | stable | Snap Store |
-| dnf | Fedora / RHEL | beta | src.fedoraproject.org |
-| pkg | FreeBSD | beta | FreeBSD ports |
-| brew | Linux, macOS, Windows (WSL2) | beta | cached formulae.brew.sh index |
+| nix | Linux, macOS | stable | — (no public search API; `nix search` needs the local registry) |
+| dnf | Fedora / RHEL | stable | src.fedoraproject.org |
+| pkg | FreeBSD | stable | FreeBSD ports |
+| brew | Linux, macOS, Windows (WSL2) | stable | cached formulae.brew.sh index |
 
 Every provider can be disabled in Settings — its tabs and dashboard/search choices disappear. Enabled providers keep their tabs even when they have no inventory data yet.
 
-Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* and the automatic upgrade. The runner applies each provider's own lock (winget pin, apt-mark hold, brew pin, flatpak mask, snap hold, pacman `--ignore`) for that run and releases it afterwards, so nothing stays pinned on the machine.
+Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* and the automatic upgrade. Where the provider has a lock, the runner applies that provider's own one (winget pin, `choco pin`, apt-mark hold, brew pin, flatpak mask, snap hold, pacman `--ignore`) for that run and releases it afterwards, so nothing stays pinned on the machine. apk, nix and FreeBSD pkg have no per-package exclusion: there the runner upgrades the non-blacklisted packages explicitly, one by one, and never touches a blacklisted id (see the footnotes).
 
 ### Provider feature matrix
 
-| Feature | winget | apt | pacman + yay | flatpak | snap | dnf | pkg | brew |
-|---|---|---|---|---|---|---|---|---|
-| Inventory + pending upgrades | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
-| Install / upgrade / uninstall | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
-| Upgrade all + schedule | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
-| Reinstall | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 ¹ | 🟢 | 🟡 ² | 🟢 |
-| Upstream search | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
-| Repository rollout | 🟢 | 🟢 | 🟢 | 🟢 | ⚪ | 🟢 | ⚪ | ⚪ |
-| UpgradeAll blacklist lock | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 ³ | 🟡 ⁴ | 🔴 ⁵ | 🟡 ⁶ |
-| Per-user packages | 🟢 | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | 🟡 ⁷ |
-| Reboot-required signal | 🟢 | 🟢 | 🟢 | ⚪ | ⚪ | 🟢 | 🟢 | 🟢 |
+| Feature | winget | choco | apt | apk | pacman + yay | flatpak | snap | nix | dnf | pkg | brew |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Inventory + pending upgrades | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟡 ⁹ | 🟢 | 🟢 | 🟢 |
+| Install / upgrade / uninstall | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Upgrade all + schedule | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Reinstall | 🟢 | 🟡 ¹² | 🟢 | 🟡 ¹⁰ | 🟢 | 🟢 | 🟡 ¹ | 🟢 | 🟢 | 🟡 ² | 🟢 |
+| Upstream search | 🟢 | 🟢 | 🟢 | ⚪ | 🟢 | 🟢 | 🟢 | ⚪ | 🟢 | 🟢 | 🟢 |
+| Repository rollout | 🟢 | ⚪ | 🟢 | ⚪ | 🟢 | 🟢 | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ |
+| UpgradeAll blacklist lock | 🟢 | 🟢 | 🟢 | 🟡 ⁸ | 🟢 | 🟢 | 🟡 ³ | 🟡 ⁹ | 🟡 ⁴ | 🔴 ⁵ | 🟡 ⁶ |
+| Per-user packages | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ | 🟢 | ⚪ | 🟡 ¹¹ | ⚪ | ⚪ | 🟡 ⁷ |
+| Reboot-required signal | 🟢 | 🟢 | 🟢 | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | 🟢 | 🟢 | 🟢 |
 
 | Legend | Meaning |
 |---|---|
@@ -80,9 +83,22 @@ Settings → **UpgradeAll blacklist** keeps named packages out of *Upgrade all* 
 the upgrade-all is refused. ⁵ FreeBSD `pkg` has no per-package exclusion,
 ⁶ brew can pin formulas but never a cask: both refuse the upgrade-all instead of
 ignoring the blacklist. ⁷ brew on Windows is a per-user WSL2 distro (on
-macOS/Linux the host brew); winget scans and upgrades machine **and** user
-installs, flatpak deploys `--system` and retries with `--user`, apt/pacman/dnf/
-pkg/snap are system-wide.
+macOS/Linux the host brew); winget and choco scan and upgrade machine **and**
+user installs (winget) or machine-wide Chocolatey packages (choco), flatpak
+deploys `--system` and retries with `--user`, apt/apk/pacman/dnf/pkg/snap are
+system-wide, and nix reports the profile of the account the agent runs as.
+⁸ apk has no per-package exclusion and no ignore flag: the runner upgrades the
+non-blacklisted ids one by one (`apk add --upgrade`) and never touches a
+blacklisted id, so there is no lock to acquire or release. ⁹ nix has no
+exclusion flag either — the runner upgrades the installed, non-blacklisted
+names one by one (`nix profile upgrade <name>` / `nix-env -u <name>`). Nix also
+has no cheap "available version" query: pending upgrades are only known when
+nix's own dry run works, otherwise rows stay `is_upgradable=false` with an
+explaining `manager_error` instead of an invented version. ¹⁰ `apk fix`
+reinstalls/repairs the installed version. ¹¹ nix reports the calling user's
+profile (`~/.nix-profile`, classic `nix-env` environment) plus the default
+profile in `/nix/var/nix/profiles/default`; the agent's account decides which
+profile is inventoried. ¹² `choco uninstall` followed by `choco install`.
 
 `pin` / `hold` / `--ignore` / `mask` / `versionlock` are the locks the runner
 applies for one action and releases afterwards, so a blacklisted package stays
@@ -157,8 +173,8 @@ Tuning it: the scan package still waits for agent contact, so the real refresh
 interval is `min(quick scan age, agent frequency)`. Lower the core agent
 `frequency` when machines should report more often than the OCS default, and
 keep the package scan as the light path that does not re-run a full inventory.
-FreeBSD `pkg`, snappy `snap`, pacman and the rest are covered by the same
-script through the collector.
+Chocolatey, apk, nix, FreeBSD `pkg`, snappy `snap`, pacman and the rest are
+covered by the same script through the collector.
 
 Security model of the write endpoint (documented, not hidden): it is disabled
 unless the setting is on, authenticated with a per-install token that travels
@@ -249,13 +265,20 @@ but nothing else changes. Machines whose Store apps cannot be upgraded by
 winget are unaffected either way, and Store packages that *are* upgradeable
 stay addressable through the `winget` source when they carry an actionable id.
 
-Status notes: winget / apt / pacman / flatpak / snap are stable; dnf / pkg
-are beta; brew is beta on Linux, macOS and Windows (through WSL2). **Real
-WSL/brew, macOS and FreeBSD machines remain untested** — those providers are
-covered by fixture-based tests only. On Windows, jobs without an explicit
-manager stay winget-only; `manager=brew` explicitly selects the WSL2 brew
-runner, and WSL distros are per-user (the SYSTEM account may not access the
-user's distro).
+Status notes: every provider listed above ships as supported — dnf, pkg and
+brew graduated from beta, and choco (Chocolatey), apk (Alpine) and nix are new.
+Honest limits: **real FreeBSD `pkg` and real macOS `brew` machines remain
+untested here** (fixture-based tests only, plus real-Debian apt end-to-end);
+Chocolatey is verified against shims that emulate the documented CLI (`choco
+list/outdated/pin/upgrade`, pinned packages, 3010/reboot output, non-zero
+exits), not against a Windows host with a real Chocolatey install; apk is
+verified against `apk-tools` 2.11+ compatible fixtures (`apk info -v`, `apk list
+--installed`, `apk version -l '<'`) and never runs `apk update` itself, so it
+reports what the existing `/var/cache/apk` index says; nix is verified against
+both CLI families (flakes `nix profile` and classic `nix-env`) with fixtures.
+On Windows, jobs without an explicit manager stay winget-only; `manager=choco`
+selects the Chocolatey runner, `manager=brew` the WSL2 brew runner, and WSL
+distros are per-user (the SYSTEM account may not access the user's distro).
 
 ## Why it fits OCS v3
 
