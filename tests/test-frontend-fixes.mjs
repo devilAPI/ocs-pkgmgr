@@ -270,6 +270,125 @@ test("formatHour normalizes scheduler values and parsePositiveIdList is strict",
 // Installed table and request staleness
 // ---------------------------------------------------------------------------
 
+const INSTALLED_ROWS = [
+	{
+		id: 1,
+		asset: 7,
+		asset_name: "PPMX",
+		manager: "winget",
+		package_id: "Microsoft.Edge",
+		name: "Microsoft Edge",
+		installed_version: "159.0.4402.78",
+		available_version: "160.0.0.0",
+		is_upgradable: true,
+		scope: "machine",
+	},
+	{
+		id: 2,
+		asset: 8,
+		asset_name: "PPNB100",
+		manager: "winget",
+		package_id: "Microsoft.Edge",
+		name: "Microsoft Edge",
+		installed_version: "159.0.4402.78",
+		available_version: "160.0.0.0",
+		is_upgradable: true,
+		scope: "machine",
+	},
+]
+
+test("installed machine column lists one clickable link per machine", async () => {
+	const generic = makeGeneric({
+		get: async () => ({ results: INSTALLED_ROWS, next: null }),
+	})
+	const comp = await component("components/PkgInstalledTable.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+
+	// the (s) column replaced the plain machine column and keeps the order
+	const header = ctx.rowheader
+	assert.equal(header.includes("assets_label"), true)
+	assert.equal(header.includes("asset_name"), false)
+	// a grouped row carries every machine, so each name can be clicked
+	assert.deepEqual(ctx.rowdata[0].machines, [
+		{ id: 7, name: "PPMX" },
+		{ id: 8, name: "PPNB100" },
+	])
+	assert.equal(ctx.rowdata[0].assets_label, "PPMX, PPNB100")
+	assert.equal(ctx.rowdata[0].asset_name, "PPMX, PPNB100")
+	// the column set is fixed, so the positional width CSS stays correct
+	assert.equal(ctx.rowheader.length, 10)
+	assert.equal(ctx.rowheader[4], "is_upgradable")
+	assert.equal(ctx.rowheader[5], "manager")
+	assert.equal(ctx.rowheader[7], "assets_label")
+})
+
+test("clicking a machine narrows the table to that machine and can be undone", async () => {
+	const generic = makeGeneric({
+		get: async () => ({ results: INSTALLED_ROWS, next: null }),
+	})
+	const comp = await component("components/PkgInstalledTable.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	await ctx.load()
+	assert.equal(generic.calls.at(-1).arg.asset, undefined)
+
+	ctx.filterByAsset({ id: 7, name: "PPMX" })
+	await flush()
+	assert.deepEqual(ctx.assetFilter, { id: 7, name: "PPMX" })
+	assert.equal(generic.calls.at(-1).arg.asset, 7)
+
+	// a second click on the same machine removes the drilldown again
+	ctx.filterByAsset({ id: 7, name: "PPMX" })
+	await flush()
+	assert.equal(ctx.assetFilter, null)
+	assert.equal(generic.calls.at(-1).arg.asset, undefined)
+
+	// an unusable id never triggers a request
+	const before = generic.calls.length
+	ctx.filterByAsset({ id: 0, name: "broken" })
+	ctx.filterByAsset(null)
+	await flush()
+	assert.equal(generic.calls.length, before)
+})
+
+test("installed table keeps the machine drilldown when the search changes", async () => {
+	const generic = makeGeneric({
+		get: async () => ({ results: INSTALLED_ROWS, next: null }),
+	})
+	const comp = await component("components/PkgInstalledTable.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.assetFilter = { id: 8, name: "PPNB100" }
+	ctx.search = "edge"
+	await ctx.load()
+	const call = generic.calls.at(-1).arg
+	assert.equal(call.asset, 8)
+	assert.equal(call.search, "edge")
+})
+
+test("installed table renders the column geometry and a fixed column set", async () => {
+	const source = readFileSync(
+		join(FRONTEND, "components/PkgInstalledTable.js"),
+		"utf8"
+	)
+	// the core Datatable has no per-column width, so the widths are CSS
+	assert.match(source, /columnCss/, "the geometry CSS is rendered")
+	assert.match(source, /\.pkgmgr-installed-dt table thead th:nth-child\(5\)/)
+	// upgradable: narrow and centred
+	assert.match(
+		source,
+		/th:nth-child\(5\),[\s\S]{0,200}width: 5\.5rem;[\s\S]{0,120}text-align: center;/
+	)
+	// manager: 80% of its previous size
+	assert.match(
+		source,
+		/th:nth-child\(6\),[\s\S]{0,240}font-size: 0\.8em;/
+	)
+	// machines: the widest column of the two
+	assert.match(source, /th:nth-child\(8\),[\s\S]{0,160}width: 26%;/)
+	// positional widths only work with a column set the user cannot hide
+	assert.match(source, /:canshowhide="false"/)
+})
+
 test("installed row actions target row.asset, never the search term", async () => {
 	const comp = await component("components/PkgInstalledTable.js")
 	const ctx = instantiate(comp, { data: { search: "999" } })

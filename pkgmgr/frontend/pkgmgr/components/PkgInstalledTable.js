@@ -1,3 +1,42 @@
+// Column geometry of the installed table.
+//
+// The core Datatable builds its headers from the rowheader key list and offers
+// no per-column width, so the widths come from CSS keyed on the column
+// position - which is why this table renders a fixed column set
+// (canshowhide is off) and always shows the manager column: hiding a column
+// would shift every width onto its neighbour.
+//
+// Upgradable and Manager are the two columns that used to eat space they do
+// not need (a Yes/No and a short provider badge), while the machine column was
+// squeezed although it carries the most text.
+const COLUMN_CSS = `
+.pkgmgr-installed-dt table thead th:nth-child(5),
+.pkgmgr-installed-dt table tbody td:nth-child(5) {
+	width: 5.5rem;
+	white-space: nowrap;
+	text-align: center;
+}
+.pkgmgr-installed-dt table thead th:nth-child(6),
+.pkgmgr-installed-dt table tbody td:nth-child(6) {
+	/* 80% of its previous size: the provider badge never needs more */
+	font-size: 0.8em;
+	white-space: nowrap;
+}
+.pkgmgr-installed-dt table thead th:nth-child(8),
+.pkgmgr-installed-dt table tbody td:nth-child(8) {
+	/* the machine column carries every machine of a grouped row */
+	width: 26%;
+}
+.pkgmgr-installed-dt table thead th:nth-child(10),
+.pkgmgr-installed-dt table tbody td:nth-child(10) {
+	white-space: nowrap;
+}
+.pkgmgr-installed-dt .pkgmgr-machine-link {
+	cursor: pointer;
+	text-decoration: underline;
+}
+`
+
 export async function createComponent(api) {
 	const Alert = api.getComponent("Alert")
 	const Loader = api.getComponent("Loader")
@@ -55,6 +94,12 @@ export async function createComponent(api) {
 				jobType: "upgrade",
 				closeProcesses: [],
 				fixedTarget: null,
+				// machine drilldown: clicking a machine name in the machine
+				// column narrows the table to that machine (server side, so
+				// the pagination loop respects it)
+				assetFilter: null,
+				// rendered into the template so the geometry above applies
+				columnCss: COLUMN_CSS,
 			}
 		},
 
@@ -70,6 +115,10 @@ export async function createComponent(api) {
 					// raw flag survives the display mapping above
 					upgradable: !!row.is_upgradable,
 					asset_name: row.asset_name || `#${row.asset}`,
+					// the machine column is rendered from these, one link
+					// per machine, so a grouped row stays drillable
+					machines: row.machines || [],
+					assets_label: row.asset_name || `#${row.asset}`,
 					actions: "",
 				}))
 			},
@@ -90,17 +139,22 @@ export async function createComponent(api) {
 			},
 			// on the "All" sub-tab the rows mix providers: show the provider
 			// column right before the repository column
+			// fixed column set: the width CSS above is positional (see
+			// COLUMN_CSS), so the manager column is always rendered and the
+			// table does not let the operator hide columns
 			rowheader() {
-				const cols = [
+				return [
 					"package_id",
 					"name",
 					"installed_version",
 					"available_version",
 					"is_upgradable",
+					"manager",
+					"source",
+					"assets_label",
+					"scope",
+					"actions",
 				]
-				if (!this.manager) cols.push("manager")
-				cols.push("source", "asset_name", "scope", "actions")
-				return cols
 			},
 		},
 
@@ -115,6 +169,10 @@ export async function createComponent(api) {
 					return rows.map((row) => ({
 						...row,
 						asset_ids: row.asset === null || row.asset === undefined ? [] : [row.asset],
+						machines:
+							row.asset === null || row.asset === undefined
+								? []
+								: [{ id: row.asset, name: row.asset_name || `#${row.asset}` }],
 						machine_count: 1,
 					}))
 				}
@@ -152,6 +210,8 @@ export async function createComponent(api) {
 						...row,
 						asset: unique.length ? unique[0].id : row.asset,
 						asset_ids: unique.map((asset) => asset.id),
+						// one link per machine, in the same order as the label
+						machines: unique,
 						asset_name: unique.length
 							? unique.map((asset) => asset.name).join(", ")
 							: row.asset_name,
@@ -175,6 +235,8 @@ export async function createComponent(api) {
 					// the term is matched server-side across package id/name,
 					// both versions, provider, source and machine name
 					if (this.searchTerm) query.search = this.searchTerm
+					// machine drilldown from the machine column
+					if (this.assetFilter) query.asset = this.assetFilter.id
 					// the API paginates: follow every page so the table is
 					// not silently capped at the first 500 rows (hard
 					// ceiling below guards the browser against fleets with
@@ -232,6 +294,23 @@ export async function createComponent(api) {
 				this.load()
 			},
 
+			// clicking a machine name narrows the table to that machine;
+			// clicking the same machine again removes the drilldown
+			filterByAsset(machine) {
+				const id = Number(machine && machine.id)
+				if (!Number.isFinite(id) || id <= 0) return
+				if (this.assetFilter && this.assetFilter.id === id) {
+					this.clearAssetFilter()
+					return
+				}
+				this.assetFilter = { id, name: machine.name || `#${id}` }
+				this.load()
+			},
+			clearAssetFilter() {
+				this.assetFilter = null
+				this.load()
+			},
+
 			upgrade(row) {
 				this.openActionModal(row, "upgrade")
 			},
@@ -281,6 +360,7 @@ export async function createComponent(api) {
 
 		template: `
 			<div>
+				<component :is="'style'">{{ columnCss }}</component>
 				<div class="row g-2 mb-2 align-items-start">
 					<div class="col-md-6">
 						<div class="input-group">
@@ -340,6 +420,15 @@ export async function createComponent(api) {
 				</div>
 
 				<div class="text-muted small mb-2">
+					<span v-if="assetFilter" class="badge text-bg-secondary me-1">
+						{{ $t('pkgmgr.machine_filter', { machine: assetFilter.name }) }}
+						<button
+							type="button"
+							class="btn-close btn-close-white ms-1"
+							:aria-label="$t('pkgmgr.machine_filter_clear')"
+							@click="clearAssetFilter"
+						></button>
+					</span>
 					<span v-if="searchActive">
 						{{ $t('pkgmgr.search_results_for', { term: searchTerm }) }} ·
 					</span>
@@ -369,8 +458,10 @@ export async function createComponent(api) {
 				</div>
 				<Datatable
 					v-if="!loading || rowdata.length"
+					class="pkgmgr-installed-dt"
 					:rowdata="rowdata"
 					:rowheader="rowheader"
+					:canshowhide="false"
 					translationkey="pkgmgr."
 					:canrefresh="true"
 					:cansearch="false"
@@ -380,6 +471,23 @@ export async function createComponent(api) {
 					title="pkgmgr/installed"
 					@reload-datatable="load"
 				>
+					<template v-slot:cell(assets_label)="slotProps">
+						<template v-if="slotProps.row.item.machines && slotProps.row.item.machines.length">
+							<template
+								v-for="(machine, index) in slotProps.row.item.machines"
+								:key="machine.id"
+							>
+								<span v-if="index" class="text-muted">, </span>
+								<a
+									href="#"
+									class="pkgmgr-machine-link"
+									:title="$t('pkgmgr.machine_filter_hint', { machine: machine.name })"
+									@click.prevent="filterByAsset(machine)"
+								>{{ machine.name }}</a>
+							</template>
+						</template>
+						<span v-else>{{ slotProps.row.item.asset_name || '-' }}</span>
+					</template>
 					<template v-slot:cell(scope)="slotProps">
 					{{ slotProps.row.item.scope }}
 					<span
