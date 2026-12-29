@@ -12,6 +12,44 @@ export async function createComponent(api) {
 
 	// machines-by-update-status buckets; index = pie slice index. The
 	// backend counts the same buckets (no_updates, lt_5, ... gte_50).
+	// One fixed color per provider: apexcharts otherwise assigns colors by
+	// slice index, so a provider's color changed whenever another slice's
+	// count (or presence) changed.  Keys match the backend's by_manager keys
+	// plus the two legacy buckets for machines without a provider.
+	const MANAGER_COLORS = {
+		winget: "#0d6efd",
+		apt: "#dc3545",
+		pacman: "#6f42c1",
+		flatpak: "#0dcaf0",
+		snap: "#e83e8c",
+		dnf: "#198754",
+		pkg: "#fd7e14",
+		brew: "#ffc107",
+		none: "#6c757d",
+		unknown: "#adb5bd",
+	}
+	// fixed slice order too: same providers in the same order every load
+	const MANAGER_ORDER = [
+		"winget",
+		"apt",
+		"pacman",
+		"flatpak",
+		"snap",
+		"dnf",
+		"pkg",
+		"brew",
+		"none",
+		"unknown",
+	]
+	const FALLBACK_COLOR = "#6c757d"
+
+	function managerSortIndex(key) {
+		const index = MANAGER_ORDER.indexOf(key)
+		// unknown future providers keep a stable place at the end, ordered
+		// by name instead of by data arrival
+		return index === -1 ? MANAGER_ORDER.length : index
+	}
+
 	// pie height: the pies are supporting detail next to the headline
 	// numbers (340px -> 255px -> 190px as the cards were still too tall)
 	const PIE_HEIGHT = 190
@@ -152,14 +190,26 @@ export async function createComponent(api) {
 				return this.coverage.machines_without_manager ? "text-warning" : "text-success"
 			},
 			managerPieOptions() {
-				return { ...this.pieOptions, labels: this.managerLabels }
+				return {
+					...this.pieOptions,
+					labels: this.managerLabels,
+					// color follows the provider, never the slice index
+					colors: this.managerKeys.map(
+						(key) => MANAGER_COLORS[key] || FALLBACK_COLOR
+					),
+				}
 			},
 			managerSeries() {
+				// same order as the labels/colors arrays
 				const bm = this.stats?.by_manager || {}
-				return Object.values(bm)
+				return this.managerKeys.map((key) => Number(bm[key]) || 0)
 			},
 			managerKeys() {
-				return Object.keys(this.stats?.by_manager || {})
+				const bm = this.stats?.by_manager || {}
+				return Object.keys(bm).sort((a, b) => {
+					const delta = managerSortIndex(a) - managerSortIndex(b)
+					return delta || a.localeCompare(b)
+				})
 			},
 			managerLabels() {
 				return this.managerKeys.map((m) => this.$t(`pkgmgr.manager_${m}`))

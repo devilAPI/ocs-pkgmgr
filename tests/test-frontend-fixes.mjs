@@ -1267,6 +1267,41 @@ test("machines tab aggregates one row per machine and sums available providers",
 	assert.equal(empty.errored, false)
 })
 
+test("provider pie keeps a fixed color and order per package manager", async () => {
+	// apexcharts assigns colors by slice index, so a provider used to change
+	// color whenever another provider's count/presence changed.
+	const comp = await component("components/PkgDashboard.js")
+	const ctx = instantiate(comp)
+
+	ctx.stats = { by_manager: { apt: 3, winget: 5 } }
+	assert.deepEqual(ctx.managerKeys, ["winget", "apt"], "canonical order")
+	const firstColors = ctx.managerPieOptions.colors
+	assert.equal(firstColors.length, 2)
+	assert.equal(ctx.managerSeries.length, 2)
+
+	// a new provider appears with a bigger count: existing colors must hold
+	ctx.stats = { by_manager: { flatpak: 99, winget: 1, apt: 1 } }
+	assert.deepEqual(ctx.managerKeys, ["winget", "apt", "flatpak"])
+	const colors = ctx.managerPieOptions.colors
+	assert.deepEqual(colors.slice(0, 2), firstColors)
+	assert.equal(colors[2], "#0dcaf0")
+	assert.deepEqual(ctx.managerSeries, [1, 1, 99], "series follows the keys")
+
+	// colors travel with the provider, not with the position
+	ctx.stats = { by_manager: { apt: 7, flatpak: 2 } }
+	const byKey = Object.fromEntries(
+		ctx.managerKeys.map((key, index) => [key, ctx.managerPieOptions.colors[index]])
+	)
+	assert.equal(byKey.apt, firstColors[1])
+	assert.equal(byKey.flatpak, "#0dcaf0")
+
+	// an unknown future provider is stable too, never undefined
+	ctx.stats = { by_manager: { zypper: 4, winget: 1 } }
+	assert.deepEqual(ctx.managerKeys, ["winget", "zypper"])
+	assert.equal(ctx.managerPieOptions.colors[1], "#6c757d")
+	assert.equal(ctx.managerPieOptions.labels.length, 2)
+})
+
 test("machines tab opens the machine's inventory page", async () => {
 	const pushed = []
 	const comp = await component("components/PkgMachines.js")
