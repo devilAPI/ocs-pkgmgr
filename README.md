@@ -187,6 +187,32 @@ status is the fastest triage:
 server, including the JSON body of an error response, so the table above is
 visible directly in the deployment result.
 
+### "Not available — secure logging unavailable; scan refused"
+
+Windows collectors refuse to write logs into a directory that anyone in
+`BUILTIN\Users` may write to, because a log file in a shared directory can be
+tampered with. A directory created under `C:\ProgramData` **inherits** an ACE
+that grants exactly that, so a fresh install used to fail the check with:
+
+```
+unsafe write ACE for SID S-1-5-32-545
+```
+
+(`S-1-5-32-545` is `BUILTIN\Users`; the message is locale-independent by
+design.) Since 1.4.1 the collectors and the bootstrap **repair** the directory
+instead of failing: inheritance is removed and only `SYSTEM`,
+`Administrators` and the scanning account are granted, using SIDs so it works
+on a German Windows as well:
+
+```powershell
+icacls "C:\ProgramData\OCSInventory\pkgmgr" /inheritance:r /T /C `
+  /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F"
+```
+
+If a hardening is impossible (a genuinely hostile ACL), the scan continues with
+its log in a freshly hardened directory under `%TEMP%` instead of reporting no
+packages at all, and the deployment output says which directory it used.
+
 ### Microsoft Store source and its terms of acceptance
 
 The Windows collector inventories two winget sources: the community `winget`

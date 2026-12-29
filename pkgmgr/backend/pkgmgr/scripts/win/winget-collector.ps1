@@ -135,11 +135,68 @@ function Test-SecureDirectory {
     }
 }
 
+function Repair-SecureDirectoryAcl {
+    # A freshly created directory inherits its parent's ACEs, and
+    # C:\ProgramData grants BUILTIN\Users "create files/folders" on
+    # subdirectories.  Test-SecureDirectory therefore refused the log
+    # directory on every machine where the pkgmgr tree was created by the
+    # deployment engine or the bootstrap (symptom: "unsafe write ACE for SID
+    # S-1-5-32-545").  Removing the inheritance and granting only SYSTEM,
+    # Administrators and the scanning account is the fix, and it is safe to
+    # run repeatedly.
+    param([string]$Path)
+    if (-not $script:IsWindowsPlatform) { return $false }
+    try {
+        $currentSid = "$([Security.Principal.WindowsIdentity]::GetCurrent().User)"
+        # SIDs, never localized names: this must also work on a German box.
+        $grants = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+        if ($currentSid -notmatch '^(S-1-5-18|S-1-5-32-544)$') {
+            $grants += "*$($currentSid):(OI)(CI)M"
+        }
+        $arguments = @($Path, '/inheritance:r', '/T', '/C')
+        foreach ($grant in $grants) {
+            $arguments += '/grant:r'
+            $arguments += $grant
+        }
+        $null = & icacls @arguments 2>&1
+        if ($LASTEXITCODE -ne 0) { return $false }
+        return (Test-SecureDirectory -Path $Path)
+    } catch {
+        return $false
+    }
+}
+
+function Get-SecureLogDirectory {
+    # Resolve a directory the collector may log into.  The configured one is
+    # repaired first (see Repair-SecureDirectoryAcl); if that is impossible a
+    # freshly created, hardened subdirectory next to it is used instead, so an
+    # inherited ACE can never turn into "no package data at all".
+    param([string]$Directory, [string]$Prefix)
+    if (Test-SecureDirectory -Path $Directory) { return $Directory }
+    $reason = $script:SecureDirReason
+    if (Repair-SecureDirectoryAcl -Path $Directory) {
+        Write-Host "pkgmgr: hardened the log directory $Directory (was: $reason)"
+        return $Directory
+    }
+    try {
+        $fallback = Join-Path ([System.IO.Path]::GetTempPath()) ("ocs-pkgmgr-logs-" + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $fallback -Force -ErrorAction Stop
+        if (Repair-SecureDirectoryAcl -Path $fallback) {
+            Write-Host "pkgmgr: $Directory is unusable ($reason); logging to $fallback instead"
+            return $fallback
+        }
+    } catch {
+        # fall through to the explicit failure below
+    }
+    $hint = "fix: icacls `"$Directory`" /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)F`" `"*S-1-5-32-544:(OI)(CI)F`""
+    throw "secure log directory is unavailable or unsafe: $Directory ($reason) and no hardened fallback could be created; $hint"
+}
+
 function Initialize-Logging {
     param([string]$Directory, [string]$Prefix)
-    if (-not (Test-SecureDirectory -Path $Directory)) {
-        throw "secure log directory is unavailable or unsafe: $Directory ($($script:SecureDirReason))"
-    }
+    # Repairing an inherited ACE is normal on a fresh install, so this only
+    # fails when the directory is genuinely hostile.
+    $Directory = Get-SecureLogDirectory -Directory $Directory -Prefix $Prefix
     $name = '{0}-{1:yyyyMMdd-HHmmss}-{2}-{3}.log' -f $Prefix, (Get-Date), $PID, ([guid]::NewGuid().ToString('N'))
     $path = Join-Path $Directory $name
     $stream = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew,

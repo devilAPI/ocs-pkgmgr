@@ -28,6 +28,26 @@ $state = Join-Path $StageDir 'state'
 foreach ($directory in @($StageDir, $logs, $state)) {
     if (-not (Test-Path -LiteralPath $directory)) {
         $null = New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop
+        # A fresh directory inherits C:\ProgramData's ACEs, which grant
+        # BUILTIN\Users create rights on subfolders - the collectors refuse to
+        # log into such a directory ("unsafe write ACE for SID S-1-5-32-545")
+        # and would report no package data at all.  Harden every directory we
+        # create, with SIDs rather than localized group names.
+        try {
+            $grants = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+            $currentSid = "$([Security.Principal.WindowsIdentity]::GetCurrent().User)"
+            if ($currentSid -notmatch '^(S-1-5-18|S-1-5-32-544)$') {
+                $grants += "*$($currentSid):(OI)(CI)M"
+            }
+            $icaclsArgs = @($directory, '/inheritance:r', '/T', '/C')
+            foreach ($grant in $grants) {
+                $icaclsArgs += '/grant:r'
+                $icaclsArgs += $grant
+            }
+            $null = & icacls @icaclsArgs 2>&1
+        } catch {
+            Write-Warning "could not harden ${directory}: $($_.Exception.Message)"
+        }
     }
     $item = Get-Item -LiteralPath $directory -Force -ErrorAction Stop
     if (-not $item.PSIsContainer -or $item.LinkType -or

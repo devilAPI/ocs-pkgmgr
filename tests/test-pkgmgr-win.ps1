@@ -928,6 +928,46 @@ finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $scanDir
 }
 
+Write-Host "== inherited-ACL repair (fresh install) =="
+# C:\ProgramData grants BUILTIN\Users create rights on subfolders, so a
+# directory created by the deployment engine inherits a write ACE for
+# S-1-5-32-545. The collectors used to refuse that ("unsafe write ACE for SID
+# S-1-5-32-545") and reported no package data at all. They must repair the ACL
+# instead, and only refuse a genuinely hostile directory.
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$winScripts = @(
+    'pkgmgr/backend/pkgmgr/scripts/win/winget-collector.ps1',
+    'pkgmgr/backend/pkgmgr/scripts/win/winget-runner.ps1',
+    'pkgmgr/backend/pkgmgr/scripts/win/brew-collector.ps1',
+    'pkgmgr/backend/pkgmgr/scripts/win/bootstrap.ps1'
+)
+foreach ($relative in $winScripts) {
+    $source = Get-Content -LiteralPath (Join-Path $repoRoot $relative) -Raw
+    $leaf = Split-Path -Leaf $relative
+    Assert-That ($source -match 'icacls') "$leaf hardens directories with icacls"
+    Assert-That ($source -match '/inheritance:r') "$leaf drops inherited ACEs"
+    # SIDs, not localized group names - this has to work on a German Windows
+    Assert-That ($source -match '\*S-1-5-18') "$leaf grants SYSTEM by SID"
+    Assert-That ($source -match '\*S-1-5-32-544') "$leaf grants Administrators by SID"
+    Assert-That ($source -notmatch '/grant:r\s+"?(VORDEFINIERT|BUILTIN)') "$leaf never grants by group name"
+}
+foreach ($relative in @(
+    'pkgmgr/backend/pkgmgr/scripts/win/winget-collector.ps1',
+    'pkgmgr/backend/pkgmgr/scripts/win/winget-runner.ps1'
+)) {
+    $source = Get-Content -LiteralPath (Join-Path $repoRoot $relative) -Raw
+    $leaf = Split-Path -Leaf $relative
+    Assert-That ($source -match 'function Repair-SecureDirectoryAcl') "$leaf defines the ACL repair"
+    Assert-That ($source -match 'function Get-SecureLogDirectory') "$leaf resolves a usable log directory"
+    Assert-That ($source -match 'Get-SecureLogDirectory -Directory') "$leaf repairs before it gives up"
+    Assert-That ($source -match 'and no hardened fallback') "$leaf explains the failure and how to fix it"
+    Assert-That ($source -match 'icacls') "$leaf prints the exact fix command"
+    # the current account keeps access when it is neither SYSTEM nor an admin
+    Assert-That ($source -match '\$currentSid -notmatch') "$leaf keeps the scanning account's access"
+}
+$brewSource = Get-Content -LiteralPath (Join-Path $repoRoot 'pkgmgr/backend/pkgmgr/scripts/win/brew-collector.ps1') -Raw
+Assert-That ($brewSource -match 'Repair-SecureDirectoryAcl -Path \$directory') 'the brew cache hardens its directory instead of skipping it'
+
 if ($script:Failures -gt 0) {
     Write-Host "`n$($script:Passes) passed, $($script:Failures) failed" -ForegroundColor Red
     exit 1

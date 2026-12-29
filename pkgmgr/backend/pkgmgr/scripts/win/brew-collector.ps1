@@ -592,6 +592,32 @@ function Test-SecureDirectory {
     }
 }
 
+function Repair-SecureDirectoryAcl {
+    # See the winget collector: a directory created under C:\ProgramData
+    # inherits BUILTIN\Users write rights, which makes Test-SecureDirectory
+    # refuse it and the scan cache silently useless.  Drop the inheritance and
+    # grant only trusted SIDs, then re-test.  Safe to run repeatedly.
+    param([string]$Path)
+    if ($env:OS -ne 'Windows_NT') { return $false }
+    try {
+        $currentSid = "$([Security.Principal.WindowsIdentity]::GetCurrent().User)"
+        $grants = @('*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
+        if ($currentSid -notmatch '^(S-1-5-18|S-1-5-32-544)$') {
+            $grants += "*$($currentSid):(OI)(CI)M"
+        }
+        $arguments = @($Path, '/inheritance:r', '/T', '/C')
+        foreach ($grant in $grants) {
+            $arguments += '/grant:r'
+            $arguments += $grant
+        }
+        $null = & icacls @arguments 2>&1
+        if ($LASTEXITCODE -ne 0) { return $false }
+        return (Test-SecureDirectory -Path $Path)
+    } catch {
+        return $false
+    }
+}
+
 function Read-ScanCache {
     param([string]$Path)
     if ($NoCache -or -not (Test-Path $Path)) { return $null }
@@ -635,8 +661,14 @@ function Write-ScanCache {
     try {
         $directory = Split-Path -Parent $Path
         if (-not (Test-SecureDirectory -Path $directory)) {
-            Write-Log "cache directory unsafe or unwritable; cache write skipped: $directory" 'Warning'
-            return
+            # an inherited ACE is the normal case on a fresh install, not a
+            # hostile directory: harden it once and retry
+            $reason = $script:SecureDirReason
+            if (-not (Repair-SecureDirectoryAcl -Path $directory)) {
+                Write-Log "cache directory unsafe or unwritable; cache write skipped: $directory ($reason)" 'Warning'
+                return
+            }
+            Write-Log "hardened the cache directory $directory (was: $reason)" 'Info'
         }
         if ((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path).LinkType) {
             Write-Log "cache file is a reparse point; cache write skipped: $Path" 'Warning'
