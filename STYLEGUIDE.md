@@ -184,6 +184,27 @@ sys.modules[f"automation.tasks.{TASK_NAME}"] = core_tasks
 
 A missing shim makes `manage.py automation` fail with `ModuleNotFoundError`.
 
+### Search sources
+
+A provider's catalog is served one of two ways, and it says which:
+
+1. **Console-built index** (`MEDIA_ROOT/<app>/<provider>-index.json`, built by
+   the extension's refresh-index action and the maintenance task) when the
+   upstream has no query API or the console must answer without asking a
+   client — winget, brew, apk. Index files are replaced atomically under
+   `index_lock`; a partial build preserves the previous file and reports
+   failure.
+2. **Live upstream source**, bounded and cached per query — apt
+   (packages.debian.org HTML), pacman (AUR RPC), flatpak, snap, dnf, pkg,
+   choco, nix (nixpkgs search backend).
+
+Rules that apply to both: never invent an identifier (the id is what the
+runner executes), dedupe by identifier, cap at 50 results, and **never let a
+broken/unbuilt source look like "no such package"** — an index reports
+`<provider>_index_available: false` + `partial: true`, a live source raises
+`UpstreamSearchUnavailable`, and the API surfaces both as `upstream_note` or
+the per-index flag so the console can explain the empty result set.
+
 ### Deployment path
 
 - Machine work is a core deployment package: `STORE` action (file into

@@ -43,6 +43,15 @@ export async function createComponent(api) {
 					"brew",
 				],
 				indexAvailable: false,
+				// set when the provider's search source could not be
+				// queried: "backend unreachable" must never look like
+				// "no such package"
+				upstreamNote: "",
+				// the provider's own index was never built (refresh index)
+				indexMissing: false,
+				// a search has completed at least once: only then is an
+				// empty result set worth explaining
+				searched: false,
 				results: [],
 				// per-repository index state from the search response: a
 				// repository whose packages cannot be indexed must be
@@ -103,6 +112,7 @@ export async function createComponent(api) {
 				const token = this.gate.begin()
 				this.loading = true
 				this.errored = false
+				this.searched = false
 				try {
 					const res = await requestWithRetry(
 						this.$api.http,
@@ -117,6 +127,12 @@ export async function createComponent(api) {
 					this.results = data?.results ?? []
 					this.indexAvailable = data?.index_available ?? false
 					this.repositories = data?.repositories ?? []
+					this.upstreamNote = data?.upstream_note || ""
+					// per-manager index flag: brew_index_available,
+					// apk_index_available, ...
+					this.indexMissing =
+						data?.[this.manager + "_index_available"] === false
+					this.searched = true
 				} catch (e) {
 					if (!this.gate.isCurrent(token)) return
 					this.errormsg = formatApiError(e)
@@ -189,6 +205,24 @@ export async function createComponent(api) {
 								</li>
 							</ul>
 						</div>
+						<div
+							v-if="upstreamNote"
+							class="alert alert-warning py-2 mb-2"
+							role="status"
+						>
+							{{ upstreamNote }}
+						</div>
+						<div
+							v-if="indexMissing"
+							class="alert alert-warning py-2 mb-2"
+							role="status"
+						>
+							{{
+								$t('pkgmgr.search_index_missing', {
+									manager: $t('pkgmgr.manager_' + manager),
+								})
+							}}
+						</div>
 						<Loader v-if="loading" />
 						<table v-else-if="results.length" class="table table-striped">
 							<thead>
@@ -223,6 +257,23 @@ export async function createComponent(api) {
 								</tr>
 							</tbody>
 						</table>
+						<div
+							v-else-if="searched"
+							class="alert alert-secondary py-2 mb-0"
+							role="status"
+						>
+							<div>
+								{{
+									$t('pkgmgr.search_no_results', {
+										term: query,
+										manager: $t('pkgmgr.manager_' + manager),
+									})
+								}}
+							</div>
+							<div class="small text-muted mt-1">
+								{{ $t('pkgmgr.search_no_results_hint') }}
+							</div>
+						</div>
 						<div v-if="deployRepository" class="alert alert-info py-2 mb-0 mt-2" role="status">
 							{{ $t('pkgmgr.search_repo_deploy_hint', { repo: deployRepository }) }}
 						</div>

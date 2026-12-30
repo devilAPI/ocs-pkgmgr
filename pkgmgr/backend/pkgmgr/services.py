@@ -26,6 +26,7 @@ Package layout (verified live against the v3 agent):
 from collections import defaultdict
 import json
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -1520,6 +1521,108 @@ def refresh_brew_index():
     return True, f"brew index refreshed: {len(entries)} entries"
 
 
+# Alpine: the official download CDN serves APKINDEX tarballs, a documented
+# format, so the index is built from them instead of scraping the
+# pkgs.alpinelinux.org web UI (which is paged and has no query API).
+# Only x86_64 is read: Alpine package *names* are architecture independent and
+# each machine resolves its own architecture when it installs.  edge comes
+# first so a package that exists in both branches appears once, at the newest
+# version.
+APK_INDEX_SOURCE = (
+    "https://dl-cdn.alpinelinux.org/alpine/{branch}/{repo}/x86_64/APKINDEX.tar.gz"
+)
+APK_INDEX_BRANCHES = ("edge", "latest-stable")
+APK_INDEX_REPOS = ("main", "community")
+APK_INDEX_MAX_ENTRIES = 60000
+
+
+def apk_index_path():
+    """Path of the cached Alpine index (built by refresh_apk_index)."""
+    from django.conf import settings as django_settings
+
+    return Path(django_settings.MEDIA_ROOT) / "pkgmgr" / "apk-index.json"
+
+
+def _parse_apkindex(text, limit=APK_INDEX_MAX_ENTRIES):
+    """Return (name, version) pairs from an APKINDEX file body.
+
+    APKINDEX is a blank-line separated list of stanzas with one-letter keys;
+    P is the package name, V the version.  Stanzas without both are skipped.
+    """
+
+    pairs = []
+    for stanza in text.split("\n\n"):
+        if len(pairs) >= limit:
+            break
+        name = version = ""
+        for line in stanza.splitlines():
+            if line.startswith("P:"):
+                name = line[2:].strip()
+            elif line.startswith("V:"):
+                version = line[2:].strip()
+        if name and version:
+            pairs.append((name, version))
+    return pairs
+
+
+def refresh_apk_index():
+    """Build apk's index, preserving the old file on any partial failure."""
+
+    import tarfile
+    import tempfile
+
+    out = apk_index_path()
+    entries = []
+    seen = set()
+    try:
+        with index_lock(out):
+            with tempfile.TemporaryDirectory() as tmp:
+                for branch in APK_INDEX_BRANCHES:
+                    for repo in APK_INDEX_REPOS:
+                        label = f"Alpine {branch} {repo}"
+                        url = APK_INDEX_SOURCE.format(branch=branch, repo=repo)
+                        dest = Path(tmp) / f"{branch}-{repo}.tar.gz"
+                        try:
+                            _download_file(url, dest)
+                            with tarfile.open(dest, "r:gz") as archive:
+                                member = archive.extractfile("APKINDEX")
+                                if member is None:
+                                    raise ValueError("APKINDEX member is missing")
+                                text = member.read().decode("utf-8", "replace")
+                            for name, version in _parse_apkindex(text):
+                                if name in seen or not is_safe_token(name):
+                                    continue
+                                if len(entries) >= APK_INDEX_MAX_ENTRIES:
+                                    break
+                                seen.add(name)
+                                entries.append(
+                                    {
+                                        "PackageIdentifier": name,
+                                        "Name": name,
+                                        "Version": version,
+                                        "Publisher": label,
+                                    }
+                                )
+                        except Exception as exc:
+                            # Never write a partial index and never report a
+                            # partial refresh as success: the old file stays.
+                            logger.exception("pkgmgr: apk index %s failed", label)
+                            return False, (
+                                f"apk index partial failure in {label}: {exc}; "
+                                "previous index preserved"
+                            )
+            if not entries:
+                return False, "apk index refresh produced no entries; previous index preserved"
+            atomic_write_json(out, entries)
+    except IndexLockUnavailable:
+        raise
+    except Exception as exc:
+        logger.exception("pkgmgr: apk index refresh failed")
+        return False, f"apk index refresh failed; previous index preserved: {exc}"
+    logger.info("pkgmgr: apk index refreshed: %d entries", len(entries))
+    return True, f"apk index refreshed: {len(entries)} entries"
+
+
 # ---------------------------------------------------------------- repositories
 # custom repository rollout: one deployment package per repository, carrying
 # the definition JSON + the per-OS register script, one Result per target.
@@ -1676,6 +1779,15 @@ def build_repository_rollout(repos, asset_ids, override=False):
 UPSTREAM_TIMEOUT = 10  # seconds
 
 
+class UpstreamSearchUnavailable(Exception):
+    """A provider's search source could not be queried.
+
+    This is deliberately not an empty result list: "the search backend is
+    down/refusing us" and "no package matches" must never look the same in
+    the console, or an operator concludes the package does not exist.
+    """
+
+
 def _http_get_json(url, headers=None):
     import urllib.request
 
@@ -1688,14 +1800,16 @@ def _http_get_json(url, headers=None):
         return None
 
 
-def _http_post_json(url, body):
+def _http_post_json(url, body, headers=None):
     import urllib.request
 
     data = json.dumps(body).encode("utf-8")
+    request_headers = {"Content-Type": "application/json"}
+    request_headers.update(headers or {})
     req = urllib.request.Request(  # nosec
         url,
         data=data,
-        headers={"Content-Type": "application/json"},
+        headers=request_headers,
         method="POST",
     )
     try:
@@ -1720,6 +1834,94 @@ def _http_get_text(url, headers=None, max_bytes=MAX_HTTP_BYTES):
 
 APT_SEARCH_MAX_HTML_BYTES = 1024 * 1024
 UPSTREAM_SEARCH_RESULT_LIMIT = 50
+
+# nix: the Elasticsearch backend that powers search.nixos.org.  nixpkgs has no
+# documented query API, so this is treated as a best-effort source rather than
+# a contract: one bounded request per uncached query (the shared search cache
+# and the per-user throttle bound the rate), no retries, and a failure raises
+# UpstreamSearchUnavailable instead of pretending "no such package".  The
+# index name is wildcarded on the mapping schema version and the only channel
+# this console deploys from (nixpkgs-unstable), so a schema bump does not
+# silently empty the catalog.  The upstream console also rotates its read-only
+# credentials, so the whole URL and the credentials can be overridden without
+# a code change (OCS_PKGMGR_NIX_SEARCH_URL / _USER / _PASSWORD).
+NIX_SEARCH_URL = os.environ.get(
+    "OCS_PKGMGR_NIX_SEARCH_URL",
+    "https://search.nixos.org/backend/latest-*-nixos-unstable/_search",
+)
+NIX_SEARCH_USER = os.environ.get("OCS_PKGMGR_NIX_SEARCH_USER", "aWVSALXpZv")
+NIX_SEARCH_PASSWORD = os.environ.get(
+    "OCS_PKGMGR_NIX_SEARCH_PASSWORD", "X8gPHnzL52wFEekuxsfQ9cSh"
+)
+
+
+def _nix_search(query):
+    """Query the nixpkgs search backend; returns nixpkgs attribute names.
+
+    An attribute name is exactly what the runner acts on
+    (``nix profile install nixpkgs#<attr>`` / ``nix-env -iA nixpkgs.<attr>``),
+    so it is the package identifier here - never the pname or the store name.
+    """
+
+    import base64
+
+    body = {
+        "from": 0,
+        # The index name is wildcarded, so the same package can come back from
+        # several index snapshots; ask for more than the result cap and dedupe
+        # by attribute name below.
+        "size": UPSTREAM_SEARCH_RESULT_LIMIT * 4,
+        "query": {
+            "bool": {
+                "filter": [{"term": {"type": "package"}}],
+                "must": [
+                    {
+                        "multi_match": {
+                            "query": query,
+                            "fields": [
+                                "package_attr_name^9",
+                                "package_attr_name.*",
+                                "package_pname^6",
+                                "package_description",
+                                "package_longDescription",
+                            ],
+                        }
+                    }
+                ],
+            }
+        },
+    }
+    token = base64.b64encode(
+        f"{NIX_SEARCH_USER}:{NIX_SEARCH_PASSWORD}".encode("utf-8")
+    ).decode("ascii")
+    data = _http_post_json(
+        NIX_SEARCH_URL, body, headers={"Authorization": f"Basic {token}"}
+    )
+    if data is None:
+        raise UpstreamSearchUnavailable(
+            "the nixpkgs search backend could not be queried; deploy a nix "
+            "package by naming its attribute in Deploy by Package ID "
+            "(e.g. nixpkgs#firefox)"
+        )
+    entries = []
+    seen = set()
+    for hit in (data.get("hits") or {}).get("hits") or []:
+        source = hit.get("_source") or {}
+        attr = str(source.get("package_attr_name") or "").strip()
+        if not attr or attr in seen or not is_safe_token(attr):
+            continue
+        if len(entries) >= UPSTREAM_SEARCH_RESULT_LIMIT:
+            break
+        seen.add(attr)
+        entries.append(
+            {
+                "PackageIdentifier": attr,
+                "Name": source.get("package_pname") or attr,
+                "Version": source.get("package_pversion") or "",
+                "Publisher": "nixpkgs",
+            }
+        )
+    return entries
 
 
 def _parse_debian_binary_names(html):
@@ -1791,14 +1993,12 @@ def upstream_search(manager, query):
     dnf searches source projects (Pagure) and pkg the FreeBSD ports tree;
     those source/port names are not represented as resolved binary versions.
     brew uses the cached formulae.brew.sh index (see refresh_brew_index).
-    choco queries the community OData v2 feed (latest versions only).
-    apk has no supported upstream search: packages.alpinelinux.org is a web
-    UI over APKINDEX tarballs, not a query API, so the apk catalog is filled
-    from inventory only - deploy an apk package by naming it.
-    nix has no supported upstream search: nixpkgs has no stable public search
-    API (search.nixos.org is an undocumented Elasticsearch backend with no
-    rate-limit contract), so the nix catalog is filled from inventory only -
-    deploy a nix package by naming its attribute (nixpkgs#<attr>).
+    apk uses the cached APKINDEX index (see refresh_apk_index) - the Alpine
+    web UI is not a query API and APKINDEX is a documented format, so the
+    index carries the catalog and nothing is fetched live here.
+    nix queries the nixpkgs search backend and returns attribute names (see
+    _nix_search); it raises UpstreamSearchUnavailable when that backend
+    cannot be reached, so a refused request never reads as "no such package".
 
     Returns entries in the same shape as the local winget index:
     {PackageIdentifier, Name, Version, Publisher}.
@@ -1985,12 +2185,12 @@ def upstream_search(manager, query):
         # the view. Nothing to do live here.
         return []
     if manager == "nix":
-        # Deliberately no upstream search: nixpkgs exposes no stable public
-        # search API.  A nix package is deployed by naming its attribute.
-        return []
+        # Attribute-name search against the nixpkgs search backend; failures
+        # surface as UpstreamSearchUnavailable, never as an empty catalog.
+        return _nix_search(query)
     if manager == "apk":
-        # Deliberately no upstream search: the Alpine index is APKINDEX
-        # tarballs behind a web UI, not a query API.
+        # Index-based like brew: the catalog comes from the official APKINDEX
+        # tarballs (refresh_apk_index) and is searched in the view.
         return []
     return []
 

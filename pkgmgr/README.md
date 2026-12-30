@@ -343,9 +343,17 @@ someone meant a tag.
   runner use the invoking account's profile (`~/.nix-profile`) plus
   `/nix/var/nix/profiles/default` (override with
   `OCS_PKGMGR_NIX_PROFILE`). A machine without nix reports
-  `manager_available=false`. Repositories/channels are out of scope for nix,
-  and there is no upstream search (nix has no stable public query API —
-  `nix search` requires the local registry/network and is not used).
+  `manager_available=false`. Repositories/channels are out of scope for nix.
+  Search & deploy queries the nixpkgs search backend (the Elasticsearch
+  service behind search.nixos.org) and returns **nixpkgs attribute names** —
+  exactly what the runner acts on (`nix profile install nixpkgs#<attr>`), e.g.
+  `firefox` or `python3Packages.requests`. nixpkgs publishes no documented
+  query API, so this source is best-effort: one bounded, cached request per
+  query, no retries, and a failure is reported as "the nixpkgs search backend
+  could not be queried" instead of an empty result. The URL and credentials
+  can be overridden without a code change
+  (`OCS_PKGMGR_NIX_SEARCH_URL`, `OCS_PKGMGR_NIX_SEARCH_USER`,
+  `OCS_PKGMGR_NIX_SEARCH_PASSWORD`).
 - **dnf** — Fedora/RHEL/Alma/Rocky; `dnf list installed` +
   `dnf check-update`.
 - **pkg** — FreeBSD `pkg` with `pkg audit -F` for pending updates.
@@ -438,18 +446,21 @@ not reuse the v2 plugin's agent scripts.
   the PkgMgr page target picker or the machine detail section instead.
 - `DeploymentAction.command` is limited to 200 chars by the core model;
   runner paths/arguments are kept minimal for this reason.
-- Server-side winget search uses a locally refreshed JSON index (winget
-  can only search on clients). The other providers search the ingested
-  catalog plus a live upstream source — packages.debian.org **binary**
-  packages (apt, not sources.debian.org source packages), AUR RPC
-  (pacman), Flathub (flatpak), Snap Store (snap), src.fedoraproject.org
-  (dnf), FreeBSD ports (pkg), the Chocolatey OData feed (choco) — brew uses a cached
-  formulae.brew.sh index. apk and nix have no upstream search (no stable
-  public query API), so their Search & deploy results come from the ingested
-  catalog only. Upstream results are cached in PostgreSQL
-  (shared across all workers, short TTL) and the per-user search throttle
-  is DB-backed too; concurrent cache misses can still duplicate upstream
-  I/O.
+- Three providers search a **cached index built by this console**
+  (Settings → Refresh index, and the hourly maintenance task): winget (winget
+  can only search on clients), brew (formulae.brew.sh) and apk (the official
+  Alpine `APKINDEX.tar.gz` for `edge` and `latest-stable`, main + community).
+  The rest search the ingested catalog plus a live upstream source —
+  packages.debian.org **binary** packages (apt, not sources.debian.org source
+  packages), AUR RPC (pacman), Flathub (flatpak), Snap Store (snap),
+  src.fedoraproject.org (dnf), FreeBSD ports (pkg), the Chocolatey OData feed
+  (choco) and the nixpkgs search backend (nix, attribute names). An index that
+  was never built is reported as such (`apk_index_available: false`,
+  `partial: true`) instead of looking like "no such package", and a failed nix
+  lookup returns `upstream_note` for the same reason. Upstream results are
+  cached in PostgreSQL (shared across all workers, short TTL) and the per-user
+  search throttle is DB-backed too; concurrent cache misses can still
+  duplicate upstream I/O.
 - FreeBSD, macOS, real WSL/brew and real Chocolatey machines have not been
   live-tested — no such machine is available on the test rig. They are
   covered by fixture-based tests with fake managers

@@ -3359,6 +3359,57 @@ test("the export buttons call the backend export endpoints, not a local export",
 	assert.match(source, /:canexport="false"/)
 })
 
+test("search explains an empty result set instead of showing nothing", async () => {
+	const generic = makeGeneric({
+		get: () => ({
+			results: [],
+			index_available: true,
+			upstream_note: "the nixpkgs search backend could not be queried",
+			apk_index_available: false,
+			partial: true,
+		}),
+	})
+	const comp = await component("components/PkgSearch.js")
+	const ctx = instantiate(comp, { mocks: { $api: { generic } } })
+	ctx.query = "ripgrep"
+	ctx.manager = "apk"
+
+	// nothing is announced before a search has run
+	assert.equal(ctx.searched, false)
+	assert.equal(ctx.upstreamNote, "")
+	assert.equal(ctx.indexMissing, false)
+
+	await ctx.search()
+	assert.equal(ctx.searched, true)
+	assert.equal(ctx.upstreamNote, "the nixpkgs search backend could not be queried")
+	// the per-manager index flag (apk_index_available) reaches the component
+	assert.equal(ctx.indexMissing, true)
+
+	// a manager without that key is not reported as "index missing"
+	generic.get = () => ({ results: [{ PackageIdentifier: "curl" }] })
+	ctx.manager = "pacman"
+	await ctx.search()
+	assert.equal(ctx.indexMissing, false)
+	assert.equal(ctx.upstreamNote, "")
+
+	const source = readFileSync(join(FRONTEND, "components/PkgSearch.js"), "utf8")
+	assert.match(source, /pkgmgr\.search_no_results/)
+	assert.match(source, /pkgmgr\.search_no_results_hint/)
+	assert.match(source, /pkgmgr\.search_index_missing/)
+	assert.match(source, /v-else-if="searched"/)
+	assert.match(source, /data\?\.\[this\.manager \+ "_index_available"\]/)
+})
+
+test("nix and apk advertise a working upstream search in the docs and locales", () => {
+	const en = JSON.parse(readFileSync(join(FRONTEND, "locales/en.json"), "utf8")).pkgmgr
+	for (const key of ["search_no_results", "search_no_results_hint", "search_index_missing"]) {
+		assert.equal(typeof en[key], "string", key)
+	}
+	// the hint no longer claims every provider is index-only
+	assert.match(en.search_index_hint, /upstream/)
+	assert.match(en.search_no_results_hint, /nixpkgs#firefox/)
+})
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

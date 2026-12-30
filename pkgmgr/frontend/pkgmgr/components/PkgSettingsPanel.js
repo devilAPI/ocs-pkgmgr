@@ -265,9 +265,10 @@ export async function createComponent(api) {
 				}
 			},
 
-			// update all package sources: refreshes the local package index
-			// used by Search & deploy (the other providers resolve their
-			// sources on the machines during each scan)
+			// update all package sources: rebuilds the console-side indexes
+			// (winget, Homebrew, Alpine APKINDEX) used by Search & deploy (the
+			// other providers resolve their sources on the machines during
+			// each scan)
 			async refreshSources() {
 				if (this.refreshing) return
 				this.refreshing = true

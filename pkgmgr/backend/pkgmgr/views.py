@@ -54,6 +54,8 @@ from .services import (
     ManualTargetLimitExceeded,
     PendingResultsError,
     TargetResolutionError,
+    UpstreamSearchUnavailable,
+    apk_index_path,
     brew_index_path,
     build_repository_rollout,
     cached_upstream_search,
@@ -1013,28 +1015,34 @@ class PkgmgrRefreshIndexView(APIView):
     queryset = PkgSettings.objects.all()
 
     def post(self, request):
-        from .services import refresh_brew_index, refresh_package_index
+        from .services import (
+            refresh_apk_index,
+            refresh_brew_index,
+            refresh_package_index,
+        )
         from .storage import IndexLockUnavailable
 
         try:
             winget_ok, winget_message = refresh_package_index(force=True)
             brew_ok, brew_message = refresh_brew_index()
+            apk_ok, apk_message = refresh_apk_index()
         except IndexLockUnavailable:
             # A concurrent refresh holds the index lock; this is neither an
             # upstream failure nor a stale index - report it as a conflict.
             return Response(
                 {"detail": "an index refresh is already running"}, status=409
             )
-        partial = winget_ok != brew_ok
+        ok = winget_ok and brew_ok and apk_ok
         payload = {
-            "detail": f"{winget_message}; {brew_message}",
+            "detail": f"{winget_message}; {brew_message}; {apk_message}",
             "winget_ok": winget_ok,
             "brew_ok": brew_ok,
-            "partial": partial,
+            "apk_ok": apk_ok,
+            "partial": not ok and (winget_ok or brew_ok or apk_ok),
             "last_index_refresh": PkgSettings.load().last_index_refresh,
         }
-        # Never turn a failed/partial brew refresh into a green success.
-        return Response(payload, status=200 if winget_ok and brew_ok else 502)
+        # Never turn a failed/partial refresh into a green success.
+        return Response(payload, status=200 if ok else 502)
 
 
 def _truthy_flag(raw):
@@ -1762,6 +1770,35 @@ def _merge_repository_hits(results, seen, repo_entries, limit=SEARCH_RESULT_LIMI
     return results
 
 
+# Providers whose searchable catalog is a file this console builds itself
+# (Settings -> refresh index).  An empty result set for them can mean "the
+# index was never built", which the console must be able to tell apart from
+# "no package matches".
+_INDEX_BACKED_MANAGERS = {
+    "brew": brew_index_path,
+    "apk": apk_index_path,
+}
+
+
+def _merge_index_hits(results, seen, index_entries, query, limit=SEARCH_RESULT_LIMIT):
+    """Append matches from a cached provider index, deduped and bounded."""
+
+    for entry in index_entries or []:
+        if len(results) >= limit:
+            break
+        package_id = str(entry.get("PackageIdentifier") or "")
+        if not package_id or package_id in seen:
+            continue
+        if query not in package_id.lower() and not (
+            query in str(entry.get("Name") or "").lower()
+            or query in str(entry.get("Publisher") or "").lower()
+        ):
+            continue
+        seen.add(package_id)
+        results.append(entry)
+    return results
+
+
 class PkgmgrSearchView(APIView):
     permission_classes = [DefaultModelPermissions]
     queryset = PkgPackage.objects.all()
@@ -1824,9 +1861,17 @@ class PkgmgrSearchView(APIView):
         # looking for, and it keeps the 50-result cap honest.
         _merge_repository_hits(results, seen, repo_entries)
         upstream = []
-        if len(query) >= 2 and manager != "brew":
+        # Index-backed providers build their own catalog file (Settings ->
+        # refresh index); everything else is queried live.
+        index_path_fn = _INDEX_BACKED_MANAGERS.get(manager)
+        upstream_note = ""
+        if len(query) >= 2 and index_path_fn is None:
             try:
                 upstream = cached_upstream_search(manager, query)
+            except UpstreamSearchUnavailable as exc:
+                # The source refused/could not be reached: say so, do not let
+                # it look like "this package does not exist".
+                upstream_note = str(exc)
             except Exception:
                 logger.exception("pkgmgr: cached upstream search failed")
         for entry in upstream:
@@ -1836,26 +1881,19 @@ class PkgmgrSearchView(APIView):
                 continue
             results.append(entry)
             seen.add(entry["PackageIdentifier"])
-        brew_available = True
-        if manager == "brew":
-            brew_path = brew_index_path()
-            brew_available = brew_path.exists()
-            if brew_available:
-                brew_index = _load_index(str(brew_path), brew_path.stat().st_mtime)
-                for entry in brew_index or []:
-                    if len(results) >= SEARCH_RESULT_LIMIT:
-                        break
-                    pid = entry.get("PackageIdentifier", "")
-                    if not pid or pid in seen:
-                        continue
-                    if not (
-                        query in pid.lower()
-                        or query in entry.get("Name", "").lower()
-                        or query in entry.get("Publisher", "").lower()
-                    ):
-                        continue
-                    results.append(entry)
-                    seen.add(pid)
+        index_available = True
+        index_key = ""
+        if index_path_fn is not None:
+            index_key = f"{manager}_index_available"
+            index_path = index_path_fn()
+            index_available = index_path.exists()
+            if index_available:
+                _merge_index_hits(
+                    results,
+                    seen,
+                    _load_index(str(index_path), index_path.stat().st_mtime),
+                    query,
+                )
         payload = {
             "results": results[:SEARCH_RESULT_LIMIT],
             "index_available": True,
@@ -1863,9 +1901,11 @@ class PkgmgrSearchView(APIView):
             # whose packages are not searchable (and never a silent hole).
             "repositories": repo_statuses,
         }
-        if manager == "brew":
-            payload["brew_index_available"] = brew_available
-            payload["partial"] = not brew_available
+        if index_key:
+            payload[index_key] = index_available
+            payload["partial"] = not index_available
+        if upstream_note:
+            payload["upstream_note"] = upstream_note
         return Response(payload)
 
 

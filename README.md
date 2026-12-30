@@ -7,7 +7,7 @@
 winget and Chocolatey on Windows, apt / apk / pacman / yay / flatpak / snap / nix / dnf on Linux, FreeBSD `pkg`, Homebrew on macOS/Linux and through WSL2 on Windows — one extension, every package manager.
 
 [![OCS Inventory 3.x](https://img.shields.io/badge/OCS%20Inventory-3.x-blueviolet)](https://www.ocsinventory-ng.org/)
-[![Version](https://img.shields.io/badge/version-1.8.1-blue)](#releases)
+[![Version](https://img.shields.io/badge/version-1.9.0-blue)](#releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Backend](https://img.shields.io/badge/backend-Django%20%2B%20DRF-092e20)](https://www.django.com/)
 [![Frontend](https://img.shields.io/badge/frontend-Vue%203-42b883)](https://vuejs.org/)
@@ -77,7 +77,7 @@ repositories in the same change set.
 | ⬆️ **Update management** | One-click *upgrade all* per machine / asset group / multi-group / tag / multi-tag, idempotent by design |
 | ⏰ **Automation** | Scheduled auto-upgrades via v3 Automated actions with scope (machines, asset group(s) or administrative-data tag(s), chosen from a picker, not typed ids), recurrence and e-mail notification |
 | 📊 **Analytics** | Dashboard with headline numbers (machines reporting, machines with/without a package manager, provider coverage %, pending upgrades), semantic update-status buckets (no updates → 50+), per-provider split and top pending packages; the per-machine list is the Machines tab — sortable, filterable, and a click on a machine name opens its inventory page with the Package managers tab |
-| 🔎 **Search & deploy** | Real upstream search: packages.debian.org (binary packages), AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports and a cached Homebrew index — deploy straight from the results |
+| 🔎 **Search & deploy** | Real upstream search: packages.debian.org (binary packages), AUR RPC, Flathub, Snap Store, Fedora (Pagure), FreeBSD ports, the nixpkgs search backend (attribute names), and cached indexes for winget, Homebrew and Alpine APKINDEX — deploy straight from the results |
 | 🗂 **Repositories** | Roll out custom package repositories (apt / pacman / dnf / flatpak / winget) to a chosen scope — individual machines, one asset group, several groups, one tag, several tags, or the whole fleet — with a name-based picker and a searchable list; existing client configurations are never touched unless you explicitly override |
 | 🧹 **Retention** | Automatic cleanup of jobs, generated deployment packages and stale inventory rows |
 | 🌐 **i18n** | English, French and German |
@@ -89,11 +89,11 @@ repositories in the same change set.
 | winget | Windows | stable | cached community index |
 | choco | Windows | stable | community.chocolatey.org OData feed |
 | apt | Debian / Ubuntu | stable | packages.debian.org (binary packages) |
-| apk | Alpine | stable | — (no public search API) |
+| apk | Alpine | stable | cached official APKINDEX (edge + latest-stable) |
 | pacman + yay | Arch | stable | AUR RPC |
 | flatpak | Linux | stable | Flathub |
 | snap | Linux | stable | Snap Store |
-| nix | Linux, macOS | stable | — (no public search API; `nix search` needs the local registry) |
+| nix | Linux, macOS | stable | nixpkgs search backend (returns attribute names) |
 | dnf | Fedora / RHEL | stable | src.fedoraproject.org |
 | pkg | FreeBSD | stable | FreeBSD ports |
 | brew | Linux, macOS, Windows (WSL2) | stable | cached formulae.brew.sh index |

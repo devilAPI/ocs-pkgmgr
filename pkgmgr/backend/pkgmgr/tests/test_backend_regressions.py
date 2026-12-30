@@ -61,6 +61,22 @@ def user(db):
 
 
 @pytest.fixture
+def search_user(db):
+    """A fresh user per test keeps the fixed-window search throttle clean."""
+
+    return User.objects.create_user("backend-regression-search", password="x")
+
+
+def _search_request(api_rf, user, query, manager):
+    view = views.PkgmgrSearchView()
+    request = view.initialize_request(
+        api_rf.get("/pkgmgr/search/", {"q": query, "manager": manager})
+    )
+    request.user = user
+    return view.get(request)
+
+
+@pytest.fixture
 def assets(db):
     return [
         InventoryBase.objects.create(
@@ -2305,12 +2321,117 @@ def test_choco_search_escapes_the_odata_literal(monkeypatch):
     ]
 
 
-def test_apk_and_nix_have_no_upstream_search(monkeypatch):
-    """No invented search results for the two providers without a query API."""
+def test_nix_search_maps_attribute_names(monkeypatch):
+    """nix results are nixpkgs attribute names - what the runner acts on."""
 
-    def boom(*_args, **_kwargs):
-        raise AssertionError("apk/nix must not call an upstream search API")
+    def fake_post(url, body, headers=None):
+        assert "Authorization" in (headers or {}), "the backend needs the Basic auth header"
+        assert body["query"]["bool"]["filter"] == [{"term": {"type": "package"}}]
+        return {
+            "hits": {
+                "hits": [
+                    {
+                        "_source": {
+                            "package_attr_name": "firefox",
+                            "package_pname": "firefox",
+                            "package_pversion": "162.0.2",
+                        }
+                    },
+                    {
+                        "_source": {
+                            "package_attr_name": "python3Packages.requests",
+                            "package_pname": "requests",
+                            "package_pversion": "2.32.3",
+                        }
+                    },
+                    {"_source": {"package_attr_name": ""}},
+                    {"_source": {"package_attr_name": "firefox"}},
+                    {"_source": {"package_attr_name": "bad; rm -rf /"}},
+                ]
+            }
+        }
 
-    monkeypatch.setattr(services, "_http_get_json", boom)
-    assert services.upstream_search("apk", "curl") == []
-    assert services.upstream_search("nix", "ripgrep") == []
+    monkeypatch.setattr(services, "_http_post_json", fake_post)
+    results = services.upstream_search("nix", "firefox")
+    assert [row["PackageIdentifier"] for row in results] == [
+        "firefox",
+        "python3Packages.requests",
+    ]
+    assert results[0]["Version"] == "162.0.2"
+    assert results[0]["Publisher"] == "nixpkgs"
+
+
+def test_nix_search_backend_failure_is_not_an_empty_catalog(monkeypatch):
+    """A refused request must not read as "no such package"."""
+
+    monkeypatch.setattr(services, "_http_post_json", lambda *a, **k: None)
+    with pytest.raises(services.UpstreamSearchUnavailable) as excinfo:
+        services.upstream_search("nix", "firefox")
+    assert "attribute" in str(excinfo.value)
+
+
+def test_apk_index_parses_apkindex_and_dedupes(
+    db, tmp_path, monkeypatch, api_rf, search_user
+):
+    """apk search is served by an index built from the official APKINDEX."""
+
+    import io
+    import tarfile
+
+    media = tmp_path / "media"
+    index = media / "pkgmgr" / "apk-index.json"
+    index.parent.mkdir(parents=True)
+    index.write_text("[]", encoding="utf-8")
+
+    main = (
+        "C:abc\nP:musl\nV:1.2.5-r1\nT:the musl c library\n\n"
+        "C:def\nP:curl\nV:8.11.0-r0\nT:url transfer\n\n"
+        "C:ghi\nP:broken-without-version\nT:no version\n\n"
+    )
+    community = (
+        "C:jkl\nP:musl\nV:1.2.4-r0\nT:older, must not win\n\n"
+        "C:mno\nP:ripgrep\nV:14.1.1-r0\nT:search tool\n\n"
+    )
+
+    def fake_download(url, dest, max_bytes=None):
+        body = community if "community" in url else main
+        with tarfile.open(dest, "w:gz") as archive:
+            data = body.encode("utf-8")
+            info = tarfile.TarInfo("APKINDEX")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+
+    monkeypatch.setattr(services, "_download_file", fake_download)
+    with override_settings(MEDIA_ROOT=str(media)):
+        ok, message = services.refresh_apk_index()
+        assert ok, message
+        entries = json.loads(index.read_text(encoding="utf-8"))
+        by_name = {entry["PackageIdentifier"]: entry for entry in entries}
+        # edge is read first, so the newest version of a duplicate wins
+        assert by_name["musl"]["Version"] == "1.2.5-r1"
+        assert by_name["ripgrep"]["Version"] == "14.1.1-r0"
+        assert "broken-without-version" not in by_name
+        assert by_name["curl"]["Publisher"].startswith("Alpine edge")
+
+        # the search view then serves apk hits from that index
+        response = _search_request(api_rf, search_user, "ripgrep", "apk")
+        assert response.status_code == 200, response.data
+        assert response.data["apk_index_available"] is True
+        assert [row["PackageIdentifier"] for row in response.data["results"]] == [
+            "ripgrep"
+        ]
+
+
+def test_apk_search_without_index_says_so(
+    db, tmp_path, api_rf, search_user, monkeypatch
+):
+    """An unbuilt index must be visible instead of looking like "no package"."""
+
+    media = tmp_path / "media"
+    (media / "pkgmgr").mkdir(parents=True)
+    monkeypatch.setattr(views, "cached_upstream_search", lambda *a, **k: [])
+    with override_settings(MEDIA_ROOT=str(media)):
+        response = _search_request(api_rf, search_user, "ripgrep", "apk")
+    assert response.status_code == 200, response.data
+    assert response.data["apk_index_available"] is False
+    assert response.data["partial"] is True
